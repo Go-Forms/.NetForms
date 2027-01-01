@@ -25,7 +25,11 @@ public class Button : ButtonBase, IButtonControl
     public virtual DialogResult DialogResult
     {
         get => _dialogResult;
-        set => _dialogResult = value;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DialogResult));
+            _dialogResult = value;
+        }
     }
 
     public virtual void NotifyDefault(bool value) => IsDefault = value;
@@ -116,15 +120,9 @@ public class Button : ButtonBase, IButtonControl
         if (pressed) textRect.Offset(0, 0);
         var pad = Padding;
         textRect = new Rectangle(textRect.X + pad.Left, textRect.Y + pad.Top, Math.Max(0, textRect.Width - pad.Horizontal), Math.Max(0, textRect.Height - pad.Vertical));
-        if (Image is { } image)
-        {
-            var (imageRect, rest) = LayoutImageAndText(textRect, image.Size);
-            if (enabled) g.DrawImage(image, imageRect);
-            else ControlPaint.DrawImageDisabled(g, image, imageRect.X, imageRect.Y, face);
-            textRect = rest;
-        }
+        textRect = DrawButtonImage(g, textRect, face);
         var textColor = enabled ? ForeColor : Theme.DisabledText;
-        TextRenderer.DrawText(g, Text, Font, textRect, textColor, CreateTextFormatFlags() | TextFormatFlags.NoPadding);
+        CompatibleText.Draw(g, Text, Font, textRect, textColor, CreateTextFormatFlags() | TextFormatFlags.NoPadding, UseCompatibleTextRendering);
 
         if (Focused && ShowFocusCues)
         {
@@ -141,7 +139,6 @@ public class Button : ButtonBase, IButtonControl
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them
     // off the derived type, so they have to be re-declared here to be advertised differently.
 
-    private AutoSizeMode _autoSizeMode = AutoSizeMode.GrowOnly;
 
     /// <summary>
     /// Only Button has it (not ButtonBase): an AutoSize button keeps the size it was given if that is
@@ -155,16 +152,16 @@ public class Button : ButtonBase, IButtonControl
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
     public AutoSizeMode AutoSizeMode
     {
-        get => _autoSizeMode;
+        get => GetAutoSizeMode();
         set
         {
-            if (_autoSizeMode == value) return;
-            _autoSizeMode = value;
+            if (GetAutoSizeMode() == value) return;
+            SetAutoSizeMode(value);
             if (AutoSize) AdjustSizeToPreferred();
         }
     }
 
-    internal override AutoSizeMode AutoSizeModeCore => _autoSizeMode;
+    internal override AutoSizeMode AutoSizeModeCore => GetAutoSizeMode();
 
     [Category("Action")]
     [Localizable(false)]
@@ -187,4 +184,8 @@ public class Button : ButtonBase, IButtonControl
         add => base.MouseDoubleClick += value;
         remove => base.MouseDoubleClick -= value;
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void OnMouseEnter(EventArgs e) => base.OnMouseEnter(e);
+    protected override void OnMouseLeave(EventArgs e) => base.OnMouseLeave(e);
 }

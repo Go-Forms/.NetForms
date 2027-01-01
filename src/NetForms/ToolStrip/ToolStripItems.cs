@@ -6,36 +6,25 @@ using System.Drawing;
 
 namespace System.Windows.Forms;
 
-public class ToolStripItemCollection : IList, IList<ToolStripItem>
+public class ToolStripItemCollection : Layout.ArrangedElementCollection, IList, IList<ToolStripItem>
 {
     private readonly ToolStrip _owner;
     private readonly List<ToolStripItem> _items = new();
-    private readonly bool _readOnly;
+    private readonly bool _ownsItems;
 
+    // Only ToolStrip.Items adopts items. Auxiliary collections can contain the same
+    // item several times and must leave its owner, parent and notifications alone.
     public ToolStripItemCollection(ToolStrip owner, ToolStripItem[]? value)
     {
+        ArgumentNullException.ThrowIfNull(owner);
         _owner = owner;
         if (value != null) AddRange(value);
     }
 
-    /// <summary>
-    /// A read-only view (DisplayedItems, as in WinForms): the items are listed, not adopted. Adding them
-    /// the normal way would take each one out of the strip's real Items first.
-    /// </summary>
-    internal ToolStripItemCollection(ToolStrip owner, ToolStripItem[] value, bool isReadOnly)
-    {
-        _owner = owner;
-        _items.AddRange(value);
-        _readOnly = isReadOnly;
-    }
+    internal ToolStripItemCollection(ToolStrip owner) : this(owner, null) => _ownsItems = true;
 
-    public int Count => _items.Count;
-    public bool IsReadOnly => _readOnly;
-
-    private void CheckWritable()
-    {
-        if (_readOnly) throw new NotSupportedException("The collection is read-only.");
-    }
+    private protected override IList Elements => _items;
+    public override bool IsReadOnly => false;
 
     public virtual ToolStripItem this[int index] => _items[index];
 
@@ -80,7 +69,7 @@ public class ToolStripItemCollection : IList, IList<ToolStripItem>
 
     void ICollection<ToolStripItem>.Add(ToolStripItem item) => Add(item);
 
-    public void AddRange(ToolStripItem[] toolStripItems)
+    public void AddRange(params ToolStripItem[] toolStripItems)
     {
         ArgumentNullException.ThrowIfNull(toolStripItems);
         foreach (var i in toolStripItems) Add(i);
@@ -94,19 +83,27 @@ public class ToolStripItemCollection : IList, IList<ToolStripItem>
 
     public void Insert(int index, ToolStripItem value)
     {
-        CheckWritable();
         ArgumentNullException.ThrowIfNull(value);
+        if ((uint)index > _items.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        if (!_ownsItems)
+        {
+            _items.Insert(index, value);
+            return;
+        }
         value.Owner?.Items.Remove(value);
-        _items.Insert(Math.Clamp(index, 0, _items.Count), value);
+        _items.Insert(Math.Min(index, _items.Count), value);
         value.SetOwner(_owner);
         _owner.OnItemAdded(new ToolStripItemEventArgs(value));
         _owner.ItemsChanged();
     }
 
-    public bool Remove(ToolStripItem value)
+    public void Remove(ToolStripItem value) => RemoveCore(value);
+    bool ICollection<ToolStripItem>.Remove(ToolStripItem value) => RemoveCore(value);
+
+    private bool RemoveCore(ToolStripItem value)
     {
-        CheckWritable();
         if (value == null || !_items.Remove(value)) return false;
+        if (!_ownsItems) return true;
         value.SetOwner(null);
         _owner.OnItemRemoved(new ToolStripItemEventArgs(value));
         _owner.ItemsChanged();
@@ -123,7 +120,8 @@ public class ToolStripItemCollection : IList, IList<ToolStripItem>
 
     public virtual void Clear()
     {
-        foreach (var i in _items.ToArray()) Remove(i);
+        if (_ownsItems) foreach (var i in _items.ToArray()) Remove(i);
+        else _items.Clear();
     }
 
     public bool Contains(ToolStripItem value) => _items.Contains(value);
@@ -154,8 +152,8 @@ public class ToolStripItemCollection : IList, IList<ToolStripItem>
 
     public void CopyTo(ToolStripItem[] array, int index) => _items.CopyTo(array, index);
     public ToolStripItem[] ToArray() => _items.ToArray();
-    public IEnumerator<ToolStripItem> GetEnumerator() => _items.GetEnumerator();
-    IEnumerator IEnumerable.GetEnumerator() => _items.GetEnumerator();
+    public override IEnumerator GetEnumerator() => _items.GetEnumerator();
+    IEnumerator<ToolStripItem> IEnumerable<ToolStripItem>.GetEnumerator() => _items.GetEnumerator();
 
     bool IList.IsFixedSize => false;
     bool ICollection.IsSynchronized => false;
@@ -169,6 +167,7 @@ public class ToolStripItemCollection : IList, IList<ToolStripItem>
     void ICollection.CopyTo(Array array, int index) => ((ICollection)_items).CopyTo(array, index);
 }
 
+[Design.ToolStripItemDesignerAvailability(Design.ToolStripItemDesignerAvailability.ToolStrip)]
 public class ToolStripButton : ToolStripItem
 {
     private bool _checked;
@@ -227,13 +226,11 @@ public class ToolStripButton : ToolStripItem
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
     public override bool CanSelect => true;
 
-    protected override Padding DefaultPadding => new Padding(2, 0, 2, 0);
-
-    /// <summary>An image-only button is the default square (23x23), as WinForms sizes tool bar buttons.</summary>
+    /// <summary>Buttons keep the minimum width of a toolbar icon, including single-letter labels.</summary>
     public override Size GetPreferredSize(Size constrainingSize)
     {
         var size = base.GetPreferredSize(constrainingSize);
-        if (AutoSize && Text.Length == 0) size.Width = Math.Max(size.Width, DefaultSize.Width);
+        if (AutoSize) size.Width = Math.Max(size.Width, DefaultSize.Width);
         return size;
     }
 
@@ -370,8 +367,32 @@ public class ToolStripLabel : ToolStripItem
     }
 }
 
+[Design.ToolStripItemDesignerAvailability(Design.ToolStripItemDesignerAvailability.ToolStrip | Design.ToolStripItemDesignerAvailability.ContextMenuStrip)]
 public class ToolStripSeparator : ToolStripItem
 {
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override Image? BackgroundImage { get => base.BackgroundImage; set => base.BackgroundImage = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override ImageLayout BackgroundImageLayout { get => base.BackgroundImageLayout; set => base.BackgroundImageLayout = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DefaultValue(ToolStripTextDirection.Horizontal)]
+    public override ToolStripTextDirection TextDirection { get => base.TextDirection; set => base.TextDirection = value; }
+
+    [Category("Behavior")]
+    [Description("Allows the item to receive double-click events.")]
+    [DefaultValue(false)]
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public new bool DoubleClickEnabled { get => base.DoubleClickEnabled; set => base.DoubleClickEnabled = value; }
+
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -537,9 +558,13 @@ public class ToolStripSeparator : ToolStripItem
         add => base.TextChanged += value;
         remove => base.TextChanged -= value;
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected internal override void SetBounds(Rectangle rect) => base.SetBounds(rect);
 }
 
-public class ToolStripStatusLabel : ToolStripLabel
+[Design.ToolStripItemDesignerAvailability(Design.ToolStripItemDesignerAvailability.StatusStrip)]
+public class ToolStripStatusLabel : ToolStripLabel, Automation.IAutomationLiveRegion
 {
     public ToolStripStatusLabel() { }
     public ToolStripStatusLabel(string? text) : base(text) { }
@@ -547,6 +572,19 @@ public class ToolStripStatusLabel : ToolStripLabel
     public ToolStripStatusLabel(string? text, Image? image) : base(text, image) { }
     public ToolStripStatusLabel(string? text, Image? image, EventHandler? onClick) : base(text, image, false, onClick) { }
     public ToolStripStatusLabel(string? text, Image? image, EventHandler? onClick, string? name) : base(text, image, false, onClick, name) { }
+
+    [Category("Accessibility")]
+    [Description("How the label announces changes to the status text.")]
+    [DefaultValue(Automation.AutomationLiveSetting.Off)]
+    [EditorBrowsable(EditorBrowsableState.Advanced)]
+    public virtual Automation.AutomationLiveSetting LiveSetting { get; set; }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        base.OnTextChanged(e);
+        if (LiveSetting != Automation.AutomationLiveSetting.Off && Parent?.IsHandleCreated == true)
+            AccessibilityObject.RaiseLiveRegionChanged();
+    }
 
     private bool _spring;
 
@@ -623,8 +661,24 @@ public enum ToolStripStatusLabelBorderSides
 }
 
 /// <summary>Hosts an ordinary Control inside a strip (ToolStripComboBox, ToolStripTextBox, ToolStripProgressBar).</summary>
-public class ToolStripControlHost : ToolStripItem
+public partial class ToolStripControlHost : ToolStripItem
 {
+    public override Image? BackgroundImage { get => Control.BackgroundImage; set => Control.BackgroundImage = value; }
+    public override ImageLayout BackgroundImageLayout { get => Control.BackgroundImageLayout; set => Control.BackgroundImageLayout = value; }
+    public override RightToLeft RightToLeft { get => Control.RightToLeft; set => Control.RightToLeft = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DefaultValue(ToolStripTextDirection.Horizontal)]
+    public override ToolStripTextDirection TextDirection { get => base.TextDirection; set => base.TextDirection = value; }
+
+    [Category("Behavior")]
+    [Description("Allows the item to receive double-click events.")]
+    [DefaultValue(false)]
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public new bool DoubleClickEnabled { get => base.DoubleClickEnabled; set => base.DoubleClickEnabled = value; }
+
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -636,7 +690,8 @@ public class ToolStripControlHost : ToolStripItem
     {
         Control = c ?? throw new ArgumentNullException(nameof(c));
         Name = name ?? string.Empty;
-        Control.TabStop = false;
+        Size = c.Size;
+        OnSubscribeControlEvents(c);
     }
 
     [Browsable(false)]
@@ -721,27 +776,11 @@ public class ToolStripControlHost : ToolStripItem
     public override Size GetPreferredSize(Size constrainingSize)
     {
         if (!AutoSize) return ExplicitSize;
-        var pref = Control.AutoSize ? Control.GetPreferredSize(constrainingSize) : Control.Size;
-        return new Size(pref.Width + Padding.Horizontal, pref.Height + Padding.Vertical);
-    }
-
-    protected internal override void SetBounds(Rectangle bounds)
-    {
-        base.SetBounds(bounds);
-        var content = ContentRectangle;
-        var owner = Owner;
-        if (owner != null)
-        {
-            if (Control.Parent != owner) owner.Controls.Add(Control);
-            // The control gets the content height; one that keeps its own (a combo box, a single-line
-            // text box) is centred instead - a 23px combo sits at y=1 in a 25px strip, as in WinForms.
-            int x = bounds.X + content.X, y = bounds.Y + content.Y;
-            int h = Control.AutoSize && Control is TextBoxBase ? Control.Height : content.Height;
-            Control.SetBoundsFromLayout(new Rectangle(x, y + (content.Height - h) / 2, content.Width, h));
-            if (Control.Height != h)
-                Control.SetBoundsFromLayout(new Rectangle(x, y + (content.Height - Control.Height) / 2, content.Width, Control.Height));
-        }
-        Control.Visible = Available;
+        var pref = Control.AutoSize ? Control.GetPreferredSize(constrainingSize) : ExplicitSize;
+        // The layout can stretch the child (in particular inside an overflow menu).
+        // Keep the width selected by its caller for the next measurement.
+        int width = Control is TextBoxBase or ComboBox ? ExplicitSize.Width : pref.Width;
+        return new Size(width + Padding.Horizontal, pref.Height + Padding.Vertical);
     }
 
     internal void Detach()
@@ -822,9 +861,20 @@ public class ToolStripControlHost : ToolStripItem
 }
 
 [DefaultProperty("Items")]
-public class ToolStripComboBox : ToolStripControlHost
+[Design.ToolStripItemDesignerAvailability(Design.ToolStripItemDesignerAvailability.ToolStrip | Design.ToolStripItemDesignerAvailability.MenuStrip | Design.ToolStripItemDesignerAvailability.ContextMenuStrip)]
+public partial class ToolStripComboBox : ToolStripControlHost
 {
-    public ToolStripComboBox() : base(new ComboBox { Width = 121 }) { }
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override Image? BackgroundImage { get => base.BackgroundImage; set => base.BackgroundImage = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override ImageLayout BackgroundImageLayout { get => base.BackgroundImageLayout; set => base.BackgroundImageLayout = value; }
+
+    public ToolStripComboBox() : base(new ComboBox { Width = 121, FlatStyle = FlatStyle.Popup }) { }
     public ToolStripComboBox(string? name) : this() => Name = name ?? string.Empty;
 
     /// <summary>dotnet/winforms: (1,0,1,0) on a strip, 2 all round on a drop-down.</summary>
@@ -859,11 +909,7 @@ public class ToolStripComboBox : ToolStripControlHost
 
     [Category("Behavior")]
     [Description("Occurs when the value of the SelectedIndex property changes.")]
-    public event EventHandler? SelectedIndexChanged
-    {
-        add => ComboBox.SelectedIndexChanged += value;
-        remove => ComboBox.SelectedIndexChanged -= value;
-    }
+    public event EventHandler? SelectedIndexChanged;
 
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them
     // off the derived type, so they have to be re-declared here to be advertised differently.
@@ -880,8 +926,18 @@ public class ToolStripComboBox : ToolStripControlHost
     }
 }
 
-public class ToolStripTextBox : ToolStripControlHost
+public partial class ToolStripTextBox : ToolStripControlHost
 {
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override Image? BackgroundImage { get => base.BackgroundImage; set => base.BackgroundImage = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override ImageLayout BackgroundImageLayout { get => base.BackgroundImageLayout; set => base.BackgroundImageLayout = value; }
+
     public ToolStripTextBox() : base(new TextBox { Width = 100 }) { }
     public ToolStripTextBox(string? name) : this() => Name = name ?? string.Empty;
 
@@ -913,9 +969,19 @@ public class ToolStripTextBox : ToolStripControlHost
 }
 
 [DefaultProperty("Value")]
-public class ToolStripProgressBar : ToolStripControlHost
+public partial class ToolStripProgressBar : ToolStripControlHost
 {
-    public ToolStripProgressBar() : base(new ProgressBar { Size = new Size(100, 16) }) { }
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override Image? BackgroundImage { get => base.BackgroundImage; set => base.BackgroundImage = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override ImageLayout BackgroundImageLayout { get => base.BackgroundImageLayout; set => base.BackgroundImageLayout = value; }
+
+    public ToolStripProgressBar() : base(new ProgressBar { Size = new Size(100, 15) }) { }
     public ToolStripProgressBar(string? name) : this() => Name = name ?? string.Empty;
 
     [Description("Displays a bar that fills to indicate to the user the progress of an operation.")]
@@ -951,7 +1017,8 @@ public class ToolStripProgressBar : ToolStripControlHost
     public void PerformStep() => ProgressBar.PerformStep();
     public void Increment(int value) => ProgressBar.Increment(value);
 
-    protected internal override Padding DefaultMargin => new Padding(1, 2, 1, 1);
+    protected internal override Padding DefaultMargin => Owner is StatusStrip
+        ? new Padding(1, 3, 1, 3) : new Padding(1, 2, 1, 1);
 
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them
     // off the derived type, so they have to be re-declared here to be advertised differently.

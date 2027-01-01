@@ -8,6 +8,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../NetForms/NetForms.csproj" />
+    <ProjectReference Include="../NetForms.WindowsForms.Design/NetForms.WindowsForms.Design.csproj" />
     <ProjectReference Include="../NetForms.Design.Serialization/NetForms.Design.Serialization.csproj" />
   </ItemGroup>
   <ItemGroup>

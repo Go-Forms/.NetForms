@@ -1,4 +1,5 @@
 using System.Drawing;
+using System;
 using NetForms.Platform;
 
 namespace System.Windows.Forms;
@@ -24,11 +25,10 @@ public class Screen
     {
         get
         {
-            foreach (var s in AllScreens)
-            {
+            var screens = AllScreens;
+            foreach (var s in screens)
                 if (s.Primary) return s;
-            }
-            return AllScreens[0];
+            return screens[0];
         }
     }
 
@@ -38,27 +38,31 @@ public class Screen
     public bool Primary => _info.Primary;
     public int BitsPerPixel => _info.BitsPerPixel;
 
-    public static Screen FromPoint(Point point)
-    {
-        foreach (var s in AllScreens)
-        {
-            if (s.Bounds.Contains(point)) return s;
-        }
-        return PrimaryScreen;
-    }
+    public static Screen FromPoint(Point point) => FromRectangle(new Rectangle(point, new Size(1, 1)));
 
     public static Screen FromRectangle(Rectangle rect)
     {
+        // A rectangle outside the virtual desktop still belongs to the
+        // nearest monitor. Use wide coordinates for negative screen origins
+        // and for a point at int.MaxValue.
+        long left = rect.X, top = rect.Y;
+        long right = left + Math.Max(1, rect.Width), bottom = top + Math.Max(1, rect.Height);
         Screen? best = null;
         long bestArea = -1;
+        double bestDistance = double.PositiveInfinity;
         foreach (var s in AllScreens)
         {
-            var i = Rectangle.Intersect(s.Bounds, rect);
-            long area = (long)i.Width * i.Height;
-            if (area > bestArea)
+            var bounds = s.Bounds;
+            long x = Math.Min((long)bounds.X + bounds.Width, right) - Math.Max(bounds.X, left);
+            long y = Math.Min((long)bounds.Y + bounds.Height, bottom) - Math.Max(bounds.Y, top);
+            long area = Math.Max(0, x) * Math.Max(0, y);
+            double dx = Math.Min(0, x), dy = Math.Min(0, y);
+            double distance = dx * dx + dy * dy;
+            if (area > bestArea || (area == bestArea && distance < bestDistance))
             {
                 best = s;
                 bestArea = area;
+                bestDistance = distance;
             }
         }
         return best ?? PrimaryScreen;
@@ -68,6 +72,14 @@ public class Screen
     {
         ArgumentNullException.ThrowIfNull(control);
         return FromRectangle(control.RectangleToScreen(control.ClientRectangle));
+    }
+
+    public static Screen FromHandle(IntPtr hwnd)
+    {
+        if (Control.FromChildHandle(hwnd) is { } control) return FromControl(control);
+        if (hwnd != IntPtr.Zero && Application.Platform.Desktop is { } desktop &&
+            desktop.TryGetWindowBounds(hwnd, out var bounds)) return FromRectangle(bounds);
+        return PrimaryScreen;
     }
 
     public static Rectangle GetBounds(Point pt) => FromPoint(pt).Bounds;

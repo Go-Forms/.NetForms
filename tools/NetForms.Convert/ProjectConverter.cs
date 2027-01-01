@@ -318,7 +318,7 @@ public sealed class ProjectConverter
                 pos.Path, pos.StartLinePosition.Line + 1, pos.StartLinePosition.Character + 1));
         }
 
-        foreach (var tree in trees.Skip(implicitUsings ? 1 : 0)) ScanForWindowsOnly(tree, report, target);
+        foreach (var tree in trees.Skip(implicitUsings ? 1 : 0)) ScanForWindowsOnly(compilation.GetSemanticModel(tree), report, target);
 
         foreach (var resx in Directory.EnumerateFiles(projectDir, "*.resx", SearchOption.AllDirectories).Where(f => !IsBuildOutput(projectDir, f)))
         {
@@ -424,8 +424,9 @@ public sealed class ProjectConverter
         };
     }
 
-    private static void ScanForWindowsOnly(SyntaxTree tree, ConvertReport report, ConvertTarget target)
+    private static void ScanForWindowsOnly(SemanticModel model, ConvertReport report, ConvertTarget target)
     {
+        var tree = model.SyntaxTree;
         var root = tree.GetRoot();
         void Add(string severity, string category, string message, SyntaxNode at)
         {
@@ -440,14 +441,14 @@ public sealed class ProjectConverter
             if (name is not ("DllImport" or "DllImportAttribute" or "LibraryImport" or "LibraryImportAttribute")) continue;
             var dll = attr.ArgumentList?.Arguments.FirstOrDefault()?.Expression is LiteralExpressionSyntax lit ? lit.Token.ValueText : "";
             if (s_windowsDlls.IsMatch(dll))
-                Add(crossSeverity, "Windows API", $"P/Invoke into {dll}: works only on Windows, and handles/messages of NetForms controls are not Win32 ones.", attr);
+                Add(crossSeverity, "Windows API", $"P/Invoke into {dll} requires Windows. Most child controls use message-only handles on Windows.", attr);
         }
         foreach (var m in root.DescendantNodes().OfType<MethodDeclarationSyntax>())
             if (m.Identifier.ValueText is "WndProc" or "DefWndProc" && m.Modifiers.Any(SyntaxKind.OverrideKeyword))
-                Add("warning", "Win32 messages", "WndProc override: NetForms controls have no window procedure; this code is never called.", m);
+                Add("warning", "Win32 messages", "A WndProc override receives native messages on Windows. Input and painting of managed child controls use the form surface.", m);
         foreach (var p in root.DescendantNodes().OfType<PropertyDeclarationSyntax>())
             if (p.Identifier.ValueText == "CreateParams" && p.Modifiers.Any(SyntaxKind.OverrideKeyword))
-                Add("warning", "Win32 messages", "CreateParams override: there is no native window class to configure in NetForms.", p);
+                Add("warning", "Win32 messages", "A CreateParams override can affect a native handle on Windows. It does not configure the shared drawing surface.", p);
         // Paths written for Windows: "\\Picture\\closed.png", @"C:\Data". NetForms' own file APIs read them on Linux
         // too (decision 112); File.*, StreamReader and the rest of the BCL do not.
         foreach (var node in root.DescendantNodes().Where(n => n is LiteralExpressionSyntax { RawKind: (int)SyntaxKind.StringLiteralExpression } or InterpolatedStringExpressionSyntax))
@@ -471,13 +472,22 @@ public sealed class ProjectConverter
                 Add(crossSeverity, "Windows path", $"A path with backslashes (\"{text}\"): on Linux '\\' is not a separator for {(callee.Length > 0 ? callee : "the BCL")}; use Path.Combine or '/'.", node);
         }
 
+        var reported = new HashSet<string>(StringComparer.Ordinal);
         foreach (var id in root.DescendantNodes().OfType<IdentifierNameSyntax>())
         {
             var name = id.Identifier.ValueText;
             if (name == "Registry" && id.Parent is MemberAccessExpressionSyntax)
                 Add(crossSeverity, "Windows only", "Microsoft.Win32.Registry exists only on Windows.", id);
-            else if (name == "AxHost")
-                Add("error", "ActiveX", "ActiveX controls (AxHost) cannot be hosted by NetForms.", id);
+            else if (name is "AxHost" or "WebBrowser" && !reported.Contains(name) &&
+                model.GetSymbolInfo(id).Symbol is INamedTypeSymbol type &&
+                type.ContainingNamespace.ToDisplayString() == "System.Windows.Forms")
+            {
+                reported.Add(name);
+                if (name == "AxHost")
+                    Add(crossSeverity, "ActiveX", "Native AxHost controls need Windows, an STA thread and a registered ActiveX component.", id);
+                else
+                    Add("warning", "WebBrowser", "WebBrowser uses a portable HTML viewer. Check pages that depend on JavaScript, Internet Explorer or external stylesheets.", id);
+            }
         }
     }
 
@@ -490,7 +500,8 @@ public sealed class ProjectConverter
             var bytes = Convert.FromBase64String(((string?)data.Element("value"))?.Trim() ?? "");
             var name = System.Formats.Nrbf.NrbfDecoder.Decode(new MemoryStream(bytes)).TypeName.AssemblyQualifiedName;
             var type = Type.GetType(name, throwOnError: false);
-            return type != null && type.IsSerializable && (type.Assembly == typeof(System.Windows.Forms.Control).Assembly || type.Assembly == typeof(System.Drawing.Bitmap).Assembly);
+            return type != null && type.IsDefined(typeof(SerializableAttribute), inherit: false)
+                && (type.Assembly == typeof(System.Windows.Forms.Control).Assembly || type.Assembly == typeof(System.Drawing.Bitmap).Assembly);
         }
         catch (Exception)
         {

@@ -430,6 +430,7 @@ public class DataGridViewEditingTests
         }
 
         // Implements the IDataGridViewEditingControl.EditingControlFormattedValue property.
+        [System.Diagnostics.CodeAnalysis.AllowNull]
         public object EditingControlFormattedValue
         {
             get => Value.ToShortDateString();
@@ -456,7 +457,7 @@ public class DataGridViewEditingTests
         // Changes the control's user interface (UI) to be consistent with the specified cell style.
         public void ApplyCellStyleToEditingControl(DataGridViewCellStyle dataGridViewCellStyle)
         {
-            Font = dataGridViewCellStyle.Font;
+            Font = dataGridViewCellStyle.Font ?? Control.DefaultFont;
             CalendarForeColor = dataGridViewCellStyle.ForeColor;
             CalendarMonthBackground = dataGridViewCellStyle.BackColor;
         }

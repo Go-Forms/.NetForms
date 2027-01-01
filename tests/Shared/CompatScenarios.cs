@@ -36,7 +36,215 @@ public static class CompatScenarios
         AdoNetBinding(r);
         GridEditing(r);
         GridNewRow(r);
+        GridBoundRows(r);
+        GridSharing(r);
+        GridCells(r);
+        Transparency(r);
+        ControlCreation(r);
+        PreferredSizes(r);
         return r;
+    }
+
+    private static void PreferredSizes(SortedDictionary<string, string> r)
+    {
+        using var group = new GroupBox();
+        r["exact/preferred/empty-group"] = S(group.PreferredSize);
+        var child = new Control { Bounds = new Rectangle(50, 42, 70, 30) };
+        group.Controls.Add(child);
+        r["exact/preferred/group-child"] = S(group.PreferredSize);
+        child.Dock = DockStyle.Bottom;
+        r["text/preferred/group-bottom"] = S(group.GetPreferredSize(new Size(52, 200)));
+        child.Dock = DockStyle.Left;
+        r["exact/preferred/group-left-width"] = child.Width.ToString();
+        child.Dock = DockStyle.None;
+        r["exact/preferred/undocked"] = B(child.Bounds);
+
+        using var calendar = new MonthCalendar();
+        r["exact/preferred/month"] = S(calendar.Size) + " " + S(calendar.SingleMonthSize);
+        using var menu = new ContextMenuStrip();
+        r["exact/preferred/menu"] = S(menu.Size) + " " + S(menu.PreferredSize);
+        using var text = new TextBox { Multiline = true, Text = "Hello, world" };
+        r["text/preferred/paragraph"] = S(text.PreferredSize);
+        r["text/preferred/wrap"] = S(text.GetPreferredSize(new Size(52, 0)));
+        using var mask = new MaskedTextBox { Text = "12ab34" };
+        string events = "";
+        mask.MaskInputRejected += (_, e) => events += $"{e.Position}/{e.RejectionHint} ";
+        mask.MaskChanged += (_, _) => events += "mask ";
+        mask.TextChanged += (_, _) => events += "text";
+        mask.Mask = "000-000";
+        r["exact/preferred/mask"] = mask.Text + " " + events;
+        using var spin = new NumericUpDown { MinimumSize = new Size(140, 66) };
+        r["exact/preferred/spin-min"] = S(spin.MinimumSize);
+        r["text/preferred/spin-size"] = S(spin.PreferredSize);
+        using var combo = new ComboBox { Padding = new Padding(3), MinimumSize = new Size(20, 40) };
+        r["exact/preferred/combo-min"] = S(combo.MinimumSize);
+        r["text/preferred/combo"] = S(combo.PreferredSize);
+        using var grid = new DataGridView();
+        r["exact/preferred/empty-grid"] = S(grid.PreferredSize);
+        grid.ColumnCount = 3;
+        grid.RowCount = 3;
+        grid.CreateControl();
+        r["exact/preferred/grid"] = S(grid.GetPreferredSize(new Size(240, 150)));
+        grid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+        grid.PerformLayout();
+        r["exact/preferred/grid-fill"] = string.Join(",", grid.Columns.Cast<DataGridViewColumn>().Select(c => c.Width));
+    }
+
+    private static void GridBoundRows(SortedDictionary<string, string> r)
+    {
+        using var table = new System.Data.DataTable();
+        table.Columns.Add("Name");
+        table.Rows.Add("Ann");
+        table.Rows.Add("Bob");
+        using var grid = new DataGridView { BindingContext = new BindingContext(), Size = new Size(400, 200), DataSource = table };
+        void Record(string action)
+        {
+            r["exact/grid-binding/" + action] = $"{grid.RowCount} {grid.NewRowIndex} {grid.CurrentCellAddress} " +
+                $"{grid.CurrentCell?.Value} {grid.CurrentRow?.DataBoundItem != null} {grid.IsCurrentRowDirty} " +
+                $"{grid.IsCurrentCellInEditMode} {table.Rows.Count} {table.DefaultView.Count}";
+        }
+        Record("bound");
+        grid.CreateControl();
+        Record("created");
+        grid.DefaultValuesNeeded += (_, e) => e.Row.Cells[0].Value = "initial";
+        grid.CurrentCell = grid[0, grid.NewRowIndex];
+        Record("enter");
+        grid.CurrentCell = grid[0, 0];
+        Record("leave");
+        grid.CurrentCell = grid[0, grid.NewRowIndex];
+        grid.BeginEdit(true);
+        grid.EditingControl!.Text = "rejected";
+        grid.CancelEdit();
+        Record("cancel");
+        grid.CurrentCell = grid[0, grid.NewRowIndex];
+        grid.BeginEdit(true);
+        grid.EditingControl!.Text = "Eve";
+        Record("typed");
+        grid.EndEdit();
+        Record("end-cell");
+        grid.CurrentCell = grid[0, 0];
+        Record("end-row");
+        grid.Sort(grid.Columns[0], System.ComponentModel.ListSortDirection.Descending);
+        Record("sorted");
+        grid.Rows.RemoveAt(0);
+        Record("removed");
+        grid.DataSource = null;
+        Record("detached");
+    }
+
+    private static void Transparency(SortedDictionary<string, string> r)
+    {
+        using var form = new Form();
+        void Capture(string name) => r["exact/form-transparency/" + name] =
+            $"{form.AllowTransparency} {form.TransparencyKey.Name} {form.Opacity * 100:F0}";
+        form.TransparencyKey = Color.Coral;
+        Capture("key");
+        form.TransparencyKey = Color.Empty;
+        Capture("cleared");
+        form.Opacity = .5;
+        Capture("opacity");
+        form.AllowTransparency = false;
+        Capture("disabled");
+        form.IsMdiContainer = true;
+        form.TransparencyKey = Color.Green;
+        Capture("container");
+    }
+
+    private static void GridCells(SortedDictionary<string, string> r)
+    {
+        using var image = new Bitmap(26, 12);
+        using var grid = new DataGridView { AllowUserToAddRows = false, Size = new Size(780, 325) };
+        grid.DataError += (_, e) => e.ThrowException = false;
+        grid.Columns.AddRange(new DataGridViewTextBoxColumn(), new DataGridViewLinkColumn(),
+            new DataGridViewButtonColumn(), new DataGridViewCheckBoxColumn(true),
+            new DataGridViewComboBoxColumn { Items = { "open", "next" } }, new DataGridViewImageColumn());
+        grid.Rows.Add("open", "open", "open", null!, "open", image);
+        grid.Rows[0].Height = 25;
+        grid.CreateControl();
+        for (int i = 0; i < grid.ColumnCount; i++)
+        {
+            var cell = grid[i, 0];
+            r["exact/cell/alignment/" + i] = cell.InheritedStyle.Alignment.ToString();
+            r["text/cell/preferred/" + i] = S(cell.PreferredSize);
+        }
+        foreach (var value in new object[] { DBNull.Value, false, true, 0, 1, 2 })
+        {
+            var cell = grid[3, 0];
+            cell.Value = value;
+            r["exact/cell/checkbox/" + (value == DBNull.Value ? "null" : value)] = cell.FormattedValue?.ToString() ?? "(null)";
+        }
+        void RecordBounds(string key)
+        {
+            foreach (var i in new[] { 2, 3, 5 })
+                r["exact/cell/" + key + "/" + i] = B(grid[i, 0].ContentBounds);
+        }
+        RecordBounds("center");
+        grid.Rows[0].DefaultCellStyle.Alignment = DataGridViewContentAlignment.BottomRight;
+        grid.Rows[0].DefaultCellStyle.Padding = new Padding(5, 2, 7, 3);
+        grid.Rows[0].Height = 46;
+        RecordBounds("padded");
+        grid.CellBorderStyle = DataGridViewCellBorderStyle.None;
+        grid.RightToLeft = RightToLeft.Yes;
+        RecordBounds("rtl");
+    }
+
+    private static void GridSharing(SortedDictionary<string, string> r)
+    {
+        using var grid = new DataGridView { ColumnCount = 3, AllowUserToAddRows = false, RowCount = 6 };
+        string State() => string.Join(",", Enumerable.Range(0, grid.RowCount).Select(i => grid.Rows.SharedRow(i).Index));
+        r["exact/grid-sharing/new"] = State();
+        var unshared = new List<int>();
+        grid.RowUnshared += (_, e) => unshared.Add(e.Row.Index);
+        grid[1, 2].Value = "test";
+        r["exact/grid-sharing/set"] = State();
+        grid.SelectAll();
+        r["exact/grid-sharing/select"] = $"{State()} {grid.GetCellCount(DataGridViewElementStates.Selected)}";
+        grid.ClearSelection();
+        grid[1, 3].Selected = true;
+        grid.Rows.Insert(2, 1);
+        grid.Columns.RemoveAt(0);
+        r["exact/grid-sharing/shift"] = $"{State()} {grid[0, 3].Value} {grid[0, 4].Selected}";
+        r["exact/grid-sharing/events"] = string.Join(",", unshared);
+    }
+
+    private static void ControlCreation(SortedDictionary<string, string> r)
+    {
+        using var parent = new Panel { ClientSize = new Size(200, 100) };
+        var body = new Control { Dock = DockStyle.Fill };
+        var hidden = new Button { Visible = false };
+        parent.Controls.AddRange([body, hidden, new Panel { Dock = DockStyle.Left, Width = 300 }]);
+        parent.CreateControl();
+        r["exact/creation/fill"] = $"{body.Width} {body.Created} {body.CanFocus}";
+        r["exact/creation/hidden"] = $"{hidden.Created} {hidden.IsHandleCreated} {hidden.Invoke(() => 42)}";
+        hidden.Visible = true;
+        r["exact/creation/visible"] = $"{hidden.Created} {hidden.IsHandleCreated} {hidden.CanFocus}";
+        using var added = new Label();
+        parent.Controls.Add(added);
+        r["exact/creation/added"] = $"{added.Created} {added.IsHandleCreated}";
+        parent.Controls.Remove(added);
+        r["exact/creation/removed"] = $"{added.Created} {added.IsHandleCreated}";
+        using var list = new ListBox { Height = 117, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 20 };
+        r["exact/list-height/before"] = list.Height.ToString();
+        list.CreateControl();
+        r["exact/list-height/after"] = list.Height.ToString();
+        list.Height = 126;
+        r["exact/list-height/resized"] = list.Height.ToString();
+        list.IntegralHeight = false;
+        r["exact/list-height/restored"] = list.Height.ToString();
+        list.Height = 133;
+        list.IntegralHeight = true;
+        list.BorderStyle = BorderStyle.FixedSingle;
+        r["exact/list-height/border"] = list.Height.ToString();
+        list.DrawMode = DrawMode.OwnerDrawVariable;
+        r["exact/list-height/variable"] = list.Height.ToString();
+        foreach (var box in new ListBox[] { new ListBox(), new CheckedListBox() })
+        {
+            using (box)
+            {
+                box.CreateControl();
+                r["exact/list-height/" + box.GetType().Name] = $"{(box.Height - 4) % box.ItemHeight} {box.Height <= 96}";
+            }
+        }
     }
 
     /// <summary>
@@ -249,7 +457,7 @@ public static class CompatScenarios
         r["exact/binding/position-1"] = State();
         masterGrid.CurrentCell = masterGrid.Rows[2].Cells[1];
         r["exact/binding/grid-row-2"] = State();
-        r["exact/binding/context-manager"] = $"{ReferenceEquals(form.BindingContext[master], form.BindingContext[ds, "Customers"])} "
+        r["exact/binding/context-manager"] = $"{ReferenceEquals(form.BindingContext![master], form.BindingContext[ds, "Customers"])} "
             + $"{form.BindingContext[master].Position} {form.BindingContext[ds, "Customers"].Position}";
         r["exact/binding/combo-items"] = Items(combo, combo.Items.Cast<object>()) + $" selected {combo.SelectedIndex} value {combo.SelectedValue}";
         combo.SelectedValue = 2;
@@ -315,8 +523,9 @@ public static class CompatScenarios
     private static void RichText(SortedDictionary<string, string> r)
     {
         static string Esc(string s) => s.Replace("\\", "\\\\").Replace("\r", "\\r").Replace("\n", "\\n");
-        static string Rtf(string rtf)
+        static string Rtf(string? rtf)
         {
+            if (rtf == null) return "<null>";
             // What differs between machines and builds of RichEdit: the generator, the ANSI code page, languages.
             rtf = System.Text.RegularExpressions.Regex.Replace(rtf, @"\{\\\*\\generator [^}]*\}", "");
             rtf = System.Text.RegularExpressions.Regex.Replace(rtf, @"\\(ansicpg|deflang|lang)\d+", "");
@@ -1295,6 +1504,34 @@ public static class CompatScenarios
             r["exact/autoscroll/position"] = panel.AutoScrollPosition.X + "," + panel.AutoScrollPosition.Y;
             r["exact/autoscroll/near"] = B(near.Bounds);
             r["exact/autoscroll/far"] = B(far.Bounds);
+        }
+
+        using (var host = new Panel { Size = new Size(500, 200) })
+        {
+            var check = new CheckBox
+            {
+                Location = new Point(150, 80), Anchor = AnchorStyles.Bottom | AnchorStyles.Right,
+                Text = "Check me", AutoSize = true
+            };
+            r["exact/autosize/unparented"] = B(check.Bounds);
+            host.SuspendLayout();
+            host.Controls.Add(check);
+            r["exact/autosize/suspended"] = B(check.Bounds);
+            host.ResumeLayout();
+            r["exact/autosize/anchored"] = $"{check.Right},{check.Bottom},{check.Size == check.PreferredSize}";
+            check.Text = "x";
+            r["exact/autosize/short"] = $"{check.Right},{check.Bottom},{check.Size == check.PreferredSize}";
+            host.Size = new Size(550, 250);
+            r["exact/autosize/resized"] = $"{check.Right},{check.Bottom}";
+            check.AutoSize = false;
+            r["exact/autosize/manual"] = B(check.Bounds);
+            check.CheckAlign = ContentAlignment.TopCenter;
+            using var image = new Bitmap(38, 25);
+            check.Image = image;
+            r["exact/autosize/check-image"] = S(check.PreferredSize);
+            check.FlatStyle = FlatStyle.Flat;
+            r["exact/autosize/flat-check-image"] = S(check.PreferredSize);
+            check.Image = null;
         }
 
         using (var panel = new Panel { Size = new Size(50, 50), AutoSize = true, Padding = new Padding(5) })

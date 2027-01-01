@@ -55,6 +55,7 @@ public abstract class TextBoxBase : Control
 
     private string _text = string.Empty;
     private int _selectionAnchor;
+    private bool _pendingReverseSelection;
     private int _caret;
     private bool _multiline;
     private bool _readOnly;
@@ -298,10 +299,28 @@ public abstract class TextBoxBase : Control
         set
         {
             if (_readOnly == value) return;
+            var mode = ImeModeBase;
             _readOnly = value;
+            UpdateImeRestriction(mode);
             OnReadOnlyChanged(EventArgs.Empty);
             Invalidate();
         }
+    }
+
+    internal bool PasswordProtected => this is TextBox { EffectivePasswordChar: not '\0' }
+        or MaskedTextBox { UseSystemPasswordChar: true } or MaskedTextBox { PasswordChar: not '\0' };
+
+    protected override bool CanEnableIme => !ReadOnly && !PasswordProtected;
+
+    protected override ImeMode ImeModeBase
+    {
+        get => CanEnableIme || DesignMode ? base.ImeModeBase : ImeMode.Disable;
+        set => base.ImeModeBase = value;
+    }
+
+    private protected void UpdateImeRestriction(ImeMode previous)
+    {
+        if (previous != ImeModeBase) OnImeModeChanged(EventArgs.Empty);
     }
 
     [Category("Behavior")]
@@ -359,8 +378,9 @@ public abstract class TextBoxBase : Control
             if (_borderStyle == value) return;
             _borderStyle = value;
             InvalidateLines();
+            UpdateScrollBars();
             OnBorderStyleChanged(EventArgs.Empty);
-            AdjustHeightToFont();
+            if (IsHandleCreated) AdjustHeightToFont();
             Invalidate();
         }
     }
@@ -385,7 +405,7 @@ public abstract class TextBoxBase : Control
     [Category("Behavior")]
     [Description("Indicates whether shortcuts defined for the control are enabled.")]
     [DefaultValue(true)]
-    public bool ShortcutsEnabled { get; set; } = true;
+    public virtual bool ShortcutsEnabled { get; set; } = true;
 
     [Category("Behavior")]
     [Description("Indicates if the edit control can undo the previous action.")]
@@ -395,17 +415,40 @@ public abstract class TextBoxBase : Control
 
     public virtual bool CanRedo => _redo.Count > 0;
 
-    /// <summary>Single-line height for the current font: text plus 3px padding and the border.</summary>
-    /// <summary>
-    /// WinForms' formula (TextBoxBase.PreferredHeight): the font height plus a fixed 7 pixels for a
-    /// bordered box, 3 without a border. Verified against real WinForms by the compat diff -
-    /// deriving it from our own padding gave 26 where WinForms gives 23.
-    /// </summary>
+    /// <summary>WinForms adds seven pixels to the font height when the edit has a border.</summary>
     [Category("Layout")]
     [Description("The preferred height of this control.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int PreferredHeight => Font.Height + (_borderStyle == BorderStyle.None ? 3 : 7);
+    public int PreferredHeight => Font.Height + (_borderStyle == BorderStyle.None ? 0 : 7);
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size extra = Padding.Size;
+        if (_borderStyle != BorderStyle.None) extra += new Size(4, 7);
+        if (this is RichTextBox && _borderStyle == BorderStyle.FixedSingle) extra += new Size(2, 2);
+        if (Multiline)
+        {
+            ScrollBars bars = this switch
+            {
+                TextBox box => box.ScrollBars,
+                RichTextBox rich => (ScrollBars)((int)rich.ScrollBars & (int)ScrollBars.Both),
+                _ => ScrollBars.None
+            };
+            if ((bars & ScrollBars.Vertical) != 0) extra.Width += SystemInformation.VerticalScrollBarWidth;
+            if ((bars & ScrollBars.Horizontal) != 0 && !WordWrap) extra.Height += SystemInformation.HorizontalScrollBarHeight;
+        }
+
+        // Measure the edit buffer so a mask's prompts and literals count even if
+        // TextMaskFormat excludes them from the public Text property.
+        var flags = TextFormatFlags.NoPrefix;
+        if (!Multiline) flags |= TextFormatFlags.SingleLine;
+        else if (WordWrap) flags |= TextFormatFlags.WordBreak;
+        int width = proposedSize.Width <= 0 ? int.MaxValue : Math.Max(1, proposedSize.Width - extra.Width);
+        var text = TextRenderer.MeasureText(_text, Font, new Size(width, 0), flags);
+        text.Height = Math.Max(text.Height, Font.Height);
+        return ConstrainPreferredSize(text + extra);
+    }
 
     internal int BorderSize => _borderStyle == BorderStyle.None ? 0 : _borderStyle == BorderStyle.FixedSingle ? 1 : 2;
 
@@ -417,7 +460,7 @@ public abstract class TextBoxBase : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int SelectionStart
     {
-        get => Math.Min(_caret, _selectionAnchor);
+        get => PendingReverseSelection ? _selectionAnchor : Math.Min(_caret, _selectionAnchor);
         set
         {
             if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
@@ -431,7 +474,7 @@ public abstract class TextBoxBase : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public virtual int SelectionLength
     {
-        get => Math.Abs(_caret - _selectionAnchor);
+        get => PendingReverseSelection ? _caret - _selectionAnchor : Math.Abs(_caret - _selectionAnchor);
         set
         {
             if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
@@ -449,12 +492,16 @@ public abstract class TextBoxBase : Control
         set => ReplaceSelection(value ?? string.Empty, recordUndo: true, fromUser: false);
     }
 
+    // Before creation WinForms exposes the requested direction. A created edit control reports
+    // the normalized endpoints, while the caret itself remains at the end of the drag.
+    private bool PendingReverseSelection => _pendingReverseSelection && !Created && _caret < _selectionAnchor;
+
     public void Select(int start, int length)
     {
-        start = Math.Clamp(start, 0, _text.Length);
-        length = Math.Clamp(length, 0, _text.Length - start);
-        _selectionAnchor = start;
-        _caret = start + length;
+        ArgumentOutOfRangeException.ThrowIfNegative(start);
+        _selectionAnchor = Math.Min(start, _text.Length);
+        _caret = (int)Math.Clamp((long)start + length, 0, _text.Length);
+        _pendingReverseSelection = !Created && length < 0;
         EnsureCaretVisible();
         Invalidate();
         OnSelectionMaybeChanged();
@@ -481,17 +528,29 @@ public abstract class TextBoxBase : Control
 
     public void Copy()
     {
-        if (SelectionLength == 0) return;
+        if (SelectionLength == 0 || PasswordProtected) return;
+        if (!Application.Platform.SupportsNestedMessageLoops && Clipboard.TryAsyncText(SelectedText)) return;
         CopyCore();
     }
 
     /// <summary>Puts the (non-empty) selection on the clipboard; RichTextBox adds its RTF.</summary>
-    internal virtual void CopyCore() => Clipboard.SetText(SelectedText);
+    internal virtual void CopyCore()
+    {
+        // A selected range of mask literals or unassigned positions can have no text.
+        string text = SelectedText;
+        if (text.Length != 0) Clipboard.SetText(text);
+    }
 
     public void Cut()
     {
-        if (SelectionLength == 0 || _readOnly) return;
-        Copy();
+        if (SelectionLength == 0 || _readOnly || PasswordProtected) return;
+        if (TryAsyncClipboardEdit(paste: false)) return;
+        CopyCore();
+        RemoveCutSelection();
+    }
+
+    private void RemoveCutSelection()
+    {
         _pendingAction = UndoAction.Cut;
         ReplaceSelection(string.Empty, recordUndo: true, fromUser: true);
     }
@@ -499,7 +558,31 @@ public abstract class TextBoxBase : Control
     public void Paste()
     {
         if (_readOnly) return;
+        if (TryAsyncClipboardEdit(paste: true)) return;
         PasteCore();
+    }
+
+    private int _clipboardEdit;
+
+    internal bool TryAsyncClipboardEdit(bool paste)
+    {
+        if (Application.Platform.SupportsNestedMessageLoops) return false;
+        int request = ++_clipboardEdit;
+        int start = SelectionStart, length = SelectionLength;
+        string before = _text;
+        bool focused = Focused;
+        return Clipboard.TryAsyncText(paste ? null : SelectedText, value =>
+        {
+            // Permission prompts and asynchronous reads may outlive either
+            // the field itself or the selection the user intended to replace.
+            if (request != _clipboardEdit || IsDisposed || _readOnly || !Enabled || (focused && !Focused) ||
+                _text != before || start != SelectionStart || length != SelectionLength) return;
+            if (!paste)
+            {
+                if (!PasswordProtected) RemoveCutSelection();
+            }
+            else if (!string.IsNullOrEmpty(value)) Paste(value);
+        });
     }
 
     /// <summary>Pastes what the clipboard holds; RichTextBox prefers its RTF.</summary>
@@ -601,6 +684,7 @@ public abstract class TextBoxBase : Control
     /// <summary>Replace the selection with <paramref name="replacement"/>, honouring ReadOnly (for user edits), MaxLength and Multiline.</summary>
     internal void ReplaceSelection(string replacement, bool recordUndo, bool fromUser)
     {
+        _pendingReverseSelection = false;
         var action = _pendingAction;
         _pendingAction = UndoAction.Unknown;
         if (fromUser && _readOnly) return;
@@ -871,6 +955,10 @@ public abstract class TextBoxBase : Control
 
     public int GetFirstCharIndexOfCurrentLine() => GetFirstCharIndexFromLine(GetLineFromCharIndex(_caret));
 
+    // Managed controls draw their own non-client border. RichEdit exposes positions
+    // relative to the inner client area, while mouse and paint use surface positions.
+    internal virtual Size TextClientOrigin => Size.Empty;
+
     public virtual Point GetPositionFromCharIndex(int index)
     {
         var lines = GetLines();
@@ -880,11 +968,12 @@ public abstract class TextBoxBase : Control
         var tops = LineTops;
         int x = area.X + (int)Math.Round(XOf(l, index)) - _scrollX;
         int y = area.Y + tops[line] - tops[Math.Min(_topLine, tops.Length - 1)];
-        return new Point(x, y);
+        return new Point(x, y) - TextClientOrigin;
     }
 
     public virtual int GetCharIndexFromPosition(Point pt)
     {
+        pt += TextClientOrigin;
         var lines = GetLines();
         var area = TextArea;
         int line = LineAtY(pt.Y - area.Y);
@@ -1021,6 +1110,12 @@ public abstract class TextBoxBase : Control
     /// <summary>Called when the text scrolled (RichTextBox raises VerticalBar/HorizontalBar).</summary>
     internal virtual void OnScrolled(bool vertical) { }
 
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        AdjustHeightToFont();
+        base.OnHandleCreated(e);
+    }
+
     private void AdjustHeightToFont()
     {
         if (AutoSize && !_multiline)
@@ -1089,11 +1184,11 @@ public abstract class TextBoxBase : Control
         }
     }
 
-    private Rectangle CaretRectangle
+    internal Rectangle CaretRectangle
     {
         get
         {
-            var p = GetPositionFromCharIndex(_caret);
+            var p = GetPositionFromCharIndex(_caret) + TextClientOrigin;
             int line = GetLineFromCharIndex(_caret);
             return new Rectangle(p.X, p.Y, 1, LineHeightOf(line, GetLines()[line]));
         }
@@ -1130,7 +1225,7 @@ public abstract class TextBoxBase : Control
                 return;
             }
 
-            int index = GetCharIndexFromPosition(e.Location);
+            int index = GetCharIndexFromPosition(e.Location - TextClientOrigin);
             if (e.Clicks >= 2 && index == _lastClickIndex)
             {
                 SelectWordAt(index);
@@ -1170,7 +1265,7 @@ public abstract class TextBoxBase : Control
         HorizontalBar?.MouseMove(e.Location, (e.Button & MouseButtons.Left) != 0);
         if (_dragging && (e.Button & MouseButtons.Left) != 0)
         {
-            int index = GetCharIndexFromPosition(e.Location);
+            int index = GetCharIndexFromPosition(e.Location - TextClientOrigin);
             if (index != _caret)
             {
                 _caret = index;
@@ -1182,15 +1277,15 @@ public abstract class TextBoxBase : Control
         base.OnMouseMove(e);
     }
 
-    protected override void OnMouseUp(MouseEventArgs e)
+    protected override void OnMouseUp(MouseEventArgs mevent)
     {
-        if (e.Button == MouseButtons.Left)
+        if (mevent.Button == MouseButtons.Left)
         {
-            VerticalBar?.MouseUp(e.Location);
-            HorizontalBar?.MouseUp(e.Location);
+            VerticalBar?.MouseUp(mevent.Location);
+            HorizontalBar?.MouseUp(mevent.Location);
             _dragging = false;
         }
-        base.OnMouseUp(e);
+        base.OnMouseUp(mevent);
     }
 
     protected override void OnMouseLeave(EventArgs e)
@@ -1261,12 +1356,14 @@ public abstract class TextBoxBase : Control
 
     // --- keyboard ------------------------------------------------------------------
 
+    protected bool ContainsNavigationKeyCode(Keys keyCode) =>
+        keyCode is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown;
+
     protected override bool IsInputKey(Keys keyData)
     {
         var code = keyData & Keys.KeyCode;
         // The edit control asks for every arrow key (DLGC_WANTARROWS), one-line too: Up and Down never move the focus.
-        if (code is Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown
-            or Keys.Back or Keys.Delete or Keys.Insert) return true;
+        if (ContainsNavigationKeyCode(code) || code is Keys.Back or Keys.Delete or Keys.Insert) return true;
         if (code == Keys.Return && _multiline && AcceptsReturnCore) return true;
         if (code == Keys.Tab && _acceptsTab && _multiline && (keyData & Keys.Control) == 0) return true;
         return base.IsInputKey(keyData);

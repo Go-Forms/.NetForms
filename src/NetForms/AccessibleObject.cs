@@ -1,61 +1,56 @@
 using System.ComponentModel;
+using NetForms.Platform;
 using System.Drawing;
 using System.Windows.Forms.Automation;
 
 namespace System.Windows.Forms;
 
-/// <summary>
-/// What an accessibility client (a screen reader, UI automation, a test driver) sees of a user interface element.
-/// WinForms serves it to MSAA/UI Automation through COM; here it is the managed model - the same members and the
-/// same answers - that a platform bridge (Avalonia's automation peers, decision 154) reads.
-/// The base object describes nothing; <see cref="Control.ControlAccessibleObject"/> describes a control.
-/// </summary>
-public class AccessibleObject : MarshalByRefObject
+/// <summary>The accessible view of a UI element, shared by MSAA and the platform's automation peers.</summary>
+public partial class AccessibleObject
 {
     public AccessibleObject()
     {
     }
 
     /// <summary>The element's rectangle in screen coordinates.</summary>
-    public virtual Rectangle Bounds => Rectangle.Empty;
+    public virtual Rectangle Bounds => StandardBounds();
 
-    public virtual string? DefaultAction => null;
+    public virtual string? DefaultAction => _standard?.get_accDefaultAction(_standardId);
 
-    public virtual string? Description => null;
+    public virtual string? Description => _standard?.get_accDescription(_standardId);
 
-    public virtual string? Help => null;
+    public virtual string? Help => _standard?.get_accHelp(_standardId);
 
-    public virtual string? KeyboardShortcut => null;
+    public virtual string? KeyboardShortcut => _standard?.get_accKeyboardShortcut(_standardId);
 
     public virtual string? Name
     {
-        get => null;
-        set { }
+        get => _standard?.get_accName(_standardId);
+        set => _standard?.set_accName(_standardId, value);
     }
 
-    public virtual AccessibleObject? Parent => null;
+    public virtual AccessibleObject? Parent => Wrap(_standard?.accParent);
 
-    public virtual AccessibleRole Role => AccessibleRole.None;
+    public virtual AccessibleRole Role => _standard?.get_accRole(_standardId) is int role ? (AccessibleRole)role : AccessibleRole.None;
 
-    public virtual AccessibleStates State => AccessibleStates.None;
+    public virtual AccessibleStates State => _standard?.get_accState(_standardId) is int state ? (AccessibleStates)state : AccessibleStates.None;
 
     public virtual string? Value
     {
-        get => string.Empty;
-        set { }
+        get => _standard?.get_accValue(_standardId) ?? string.Empty;
+        set => _standard?.set_accValue(_standardId, value);
     }
 
-    public virtual void DoDefaultAction()
-    {
-    }
+    public virtual void DoDefaultAction() => _standard?.accDoDefaultAction(_standardId);
 
     /// <summary>The child at <paramref name="index"/>, or null. -1 from <see cref="GetChildCount"/> means "no children of this object's own".</summary>
-    public virtual AccessibleObject? GetChild(int index) => null;
+    public virtual AccessibleObject? GetChild(int index) => StandardChild(index);
 
-    public virtual int GetChildCount() => -1;
+    public virtual int GetChildCount() => _standard == null ? -1 : _standardId is 0 ? _standard.accChildCount : 0;
 
     public virtual AccessibleObject? GetFocused()
     {
+        if (_standard != null) return Wrap(_standard.accFocus);
         int count = GetChildCount();
         if (count < 0) return (State & AccessibleStates.Focused) != 0 ? this : null;
         for (int i = 0; i < count; i++)
@@ -69,11 +64,12 @@ public class AccessibleObject : MarshalByRefObject
     public virtual int GetHelpTopic(out string? fileName)
     {
         fileName = null;
-        return -1;
+        return _standard?.get_accHelpTopic(out fileName, _standardId) ?? -1;
     }
 
     public virtual AccessibleObject? GetSelected()
     {
+        if (_standard != null) return Wrap(_standard.accSelection);
         int count = GetChildCount();
         if (count < 0) return (State & AccessibleStates.Selected) != 0 ? this : null;
         for (int i = 0; i < count; i++)
@@ -87,6 +83,7 @@ public class AccessibleObject : MarshalByRefObject
     /// <summary>The child under the screen point, this object when the point is on it but on no child, else null.</summary>
     public virtual AccessibleObject? HitTest(int x, int y)
     {
+        if (_standard != null) return Wrap(_standard.accHitTest(x, y));
         int count = GetChildCount();
         for (int i = 0; i < count; i++)
         {
@@ -98,6 +95,7 @@ public class AccessibleObject : MarshalByRefObject
 
     public virtual AccessibleObject? Navigate(AccessibleNavigation navdir)
     {
+        if (_standard != null) return Wrap(_standard.accNavigate((int)navdir, _standardId));
         int count = GetChildCount();
         switch (navdir)
         {
@@ -123,35 +121,40 @@ public class AccessibleObject : MarshalByRefObject
         };
     }
 
-    public virtual void Select(AccessibleSelection flags)
-    {
-    }
+    public virtual void Select(AccessibleSelection flags) => _standard?.accSelect((int)flags, _standardId);
 
     /// <summary>A UI Automation notification (a screen reader announces <paramref name="notificationText"/>).</summary>
     public bool RaiseAutomationNotification(AutomationNotificationKind notificationKind, AutomationNotificationProcessing notificationProcessing, string notificationText)
     {
         AutomationNotificationRaised?.Invoke(this, notificationText);
-        return AutomationNotificationRaised != null;
+        return NotifyPlatform(AccessibilityChange.Notification, notificationText) || AutomationNotificationRaised != null;
     }
 
     public virtual bool RaiseLiveRegionChanged() => throw new NotSupportedException("The object does not implement IAutomationLiveRegion.");
 
-    /// <summary>MSAA's standard proxies of a window; NetForms' objects answer for themselves.</summary>
-    protected void UseStdAccessibleObjects(IntPtr handle)
-    {
-    }
+    protected void UseStdAccessibleObjects(IntPtr handle) => AttachStandard(handle, -4);
 
-    protected void UseStdAccessibleObjects(IntPtr handle, int objid)
-    {
-    }
+    protected void UseStdAccessibleObjects(IntPtr handle, int objid) => AttachStandard(handle, objid);
 
     /// <summary>What the platform bridge listens to: notifications and events raised through this object.</summary>
     internal static event Action<AccessibleObject, string>? AutomationNotificationRaised;
 
     internal static event Action<AccessibleObject, AccessibleEvents, int>? ClientsNotified;
 
-    internal static void RaiseClientsNotified(AccessibleObject source, AccessibleEvents accEvent, int childID) =>
+    internal static void RaiseClientsNotified(AccessibleObject source, AccessibleEvents accEvent, int childID)
+    {
         ClientsNotified?.Invoke(source, accEvent, childID);
+        source.NotifyPlatform(accEvent switch
+        {
+            AccessibleEvents.Focus => AccessibilityChange.Focus,
+            AccessibleEvents.NameChange => AccessibilityChange.Name,
+            AccessibleEvents.ValueChange => AccessibilityChange.Value,
+            AccessibleEvents.Reorder or AccessibleEvents.Create or AccessibleEvents.Destroy or
+                AccessibleEvents.Show or AccessibleEvents.Hide => AccessibilityChange.Children,
+            (AccessibleEvents)0x8019 => AccessibilityChange.Notification,
+            _ => AccessibilityChange.State
+        });
+    }
 }
 
 public class QueryAccessibilityHelpEventArgs : EventArgs
@@ -235,6 +238,7 @@ public partial class Control
     protected void AccessibilityNotifyClients(AccessibleEvents accEvent, int objectID, int childID)
     {
         if (_accessibilityObject != null) AccessibleObject.RaiseClientsNotified(_accessibilityObject, accEvent, childID);
+        NotifyNativeClient(accEvent, objectID, childID);
     }
 
     /// <summary>The role a control of this kind reports when <see cref="AccessibleRole"/> is Default (the system proxy's answer).</summary>
@@ -257,12 +261,12 @@ public partial class Control
         TabPage => AccessibleRole.Client,
         DataGridView => AccessibleRole.Table,
         MenuStrip => AccessibleRole.MenuBar,
-        StatusStrip => AccessibleRole.StatusBar,
+        StatusStrip or StatusBar => AccessibleRole.StatusBar,
         ToolStripDropDown => AccessibleRole.MenuPopup,
-        ToolStrip => AccessibleRole.ToolBar,
+        ToolStrip or ToolBar => AccessibleRole.ToolBar,
         PictureBox => AccessibleRole.Graphic,
         UpDownBase => AccessibleRole.SpinButton,
-        DateTimePicker => AccessibleRole.DropList,
+        DateTimePicker => AccessibleRole.ComboBox,
         MonthCalendar => AccessibleRole.Table,
         Form => AccessibleRole.Client,
         _ => AccessibleRole.Client,
@@ -334,7 +338,7 @@ public partial class Control
             get
             {
                 // The mnemonic of the control's text, or of the label before it (a text box after "&Name:").
-                char mnemonic = Mnemonic(Owner.Text);
+                char mnemonic = UsesOwnText ? Mnemonic(Owner.Text) : '\0';
                 if (mnemonic == '\0' && PreviousLabel() is { } label) mnemonic = Mnemonic(label.Text);
                 return mnemonic == '\0' ? null : "Alt+" + char.ToUpperInvariant(mnemonic);
             }
@@ -348,7 +352,7 @@ public partial class Control
                 // What the system proxy reads: the window text, or for a control that shows none (a text box,
                 // a list) the text of the label just before it in tab order.
                 if (UsesOwnText && Owner.Text.Length > 0) return StripMnemonic(Owner.Text);
-                return PreviousLabel() is { } label ? StripMnemonic(label.Text) : (Owner.Text.Length > 0 ? StripMnemonic(Owner.Text) : null);
+                return PreviousLabel() is { } label ? StripMnemonic(label.Text) : (Owner is not TextBoxBase && Owner.Text.Length > 0 ? StripMnemonic(Owner.Text) : null);
             }
             set => Owner.AccessibleName = value;
         }
@@ -369,13 +373,14 @@ public partial class Control
                 if (Owner is CheckBox { CheckState: CheckState.Checked } or RadioButton { Checked: true }) state |= AccessibleStates.Checked;
                 if (Owner is CheckBox { CheckState: CheckState.Indeterminate }) state |= AccessibleStates.Mixed;
                 if (Owner is TextBoxBase { ReadOnly: true }) state |= AccessibleStates.ReadOnly;
+                if (ProtectedText) state |= AccessibleStates.Protected;
                 return state;
             }
         }
 
         public override string? Value
         {
-            get => Owner is TextBoxBase or ComboBox or UpDownBase ? Owner.Text : base.Value;
+            get => ProtectedText ? string.Empty : Owner is TextBoxBase or ComboBox or UpDownBase ? Owner.Text : base.Value;
             set
             {
                 if (Owner is TextBoxBase or ComboBox or UpDownBase) Owner.Text = value ?? string.Empty;
@@ -447,9 +452,11 @@ public partial class Control
 
         public override string ToString() => $"ControlAccessibleObject: Owner = {Owner}";
 
+        private bool ProtectedText => Owner is TextBoxBase { PasswordProtected: true };
+
         private bool UsesOwnText => Owner is not (TextBoxBase or ListControl or UpDownBase or TreeView or ListView or DataGridView);
 
-        private Label? PreviousLabel()
+        internal Label? PreviousLabel()
         {
             var parent = Owner.Parent;
             if (parent == null) return null;
@@ -467,7 +474,7 @@ public partial class Control
             return best;
         }
 
-        private static char Mnemonic(string text)
+        internal static char Mnemonic(string text)
         {
             for (int i = 0; i < text.Length - 1; i++)
             {
@@ -478,7 +485,7 @@ public partial class Control
             return '\0';
         }
 
-        private static string StripMnemonic(string text)
+        internal static string StripMnemonic(string text)
         {
             var sb = new System.Text.StringBuilder(text.Length);
             for (int i = 0; i < text.Length; i++)

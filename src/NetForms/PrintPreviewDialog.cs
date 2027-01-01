@@ -181,13 +181,13 @@ public class PrintPreviewDialog : Form
 
     // These are redeclared without a default in WinForms, so a fresh dialog asks the designer for them: VS writes
     // AutoScrollMargin, AutoScrollMinSize, Enabled and Icon for every PrintPreviewDialog (checked by AttributeDiffTests).
-    private bool ShouldSerializeAutoScrollMargin() => true;
+    private new bool ShouldSerializeAutoScrollMargin() => true;
 
-    private bool ShouldSerializeAutoScrollMinSize() => true;
+    private new bool ShouldSerializeAutoScrollMinSize() => true;
 
-    private bool ShouldSerializeEnabled() => true;
+    private new bool ShouldSerializeEnabled() => true;
 
-    private bool ShouldSerializeIcon() => true;
+    private new bool ShouldSerializeIcon() => true;
 
     private void CheckZoomMenu(ToolStripMenuItem? toCheck)
     {

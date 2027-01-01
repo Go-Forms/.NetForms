@@ -81,7 +81,7 @@ public partial class ScrollableControl : Control
         set
         {
             _autoScrollMinSize = value;
-            if (!_autoScroll && !value.IsEmpty) _autoScroll = true;
+            if (!_autoScroll && !value.IsEmpty) AutoScroll = true;
             PerformLayout(this, nameof(AutoScrollMinSize));
         }
     }
@@ -102,7 +102,7 @@ public partial class ScrollableControl : Control
         {
             // As in WinForms (if (Created) ...): a control that is not created yet does not scroll -
             // set in a constructor it is ignored, in Load (the window exists) it works.
-            if (IsHandleCreated) SetDisplayRectLocation(-Math.Abs(value.X), -Math.Abs(value.Y));
+            if (Created) SetDisplayRectLocation(-Math.Abs(value.X), -Math.Abs(value.Y));
         }
     }
 
@@ -146,7 +146,7 @@ public partial class ScrollableControl : Control
             // Scroll bars take client area only from a created control: one not created yet reports
             // the whole client area, as WinForms does (autoscroll/display). A designed control counts
             // as created, as on a VS design surface. The bars' own geometry is not affected.
-            var r = IsHandleCreated || DesignMode ? ScrollClientRectangle : ClientRectangle;
+            var r = Created || DesignMode ? ScrollClientRectangle : ClientRectangle;
             var p = Padding;
             var display = new Rectangle(r.X + p.Left, r.Y + p.Top, Math.Max(0, r.Width - p.Horizontal), Math.Max(0, r.Height - p.Vertical));
             if (!_autoScroll) return display;
@@ -171,7 +171,7 @@ public partial class ScrollableControl : Control
         int dy = _scroll.Y - newY;
         if (dx == 0 && dy == 0) return;
         _scroll = new Point(newX, newY);
-        foreach (var child in Controls)
+        foreach (Control child in Controls)
         {
             child.SetBoundsFromLayout(new Rectangle(child.Left + dx, child.Top + dy, child.Width, child.Height));
         }
@@ -201,18 +201,55 @@ public partial class ScrollableControl : Control
         if (bounds.Left < client.Left) x += client.Left - bounds.Left;
         if (bounds.Bottom > client.Bottom) y -= bounds.Bottom - client.Bottom;
         if (bounds.Top < client.Top) y += client.Top - bounds.Top;
-        return new Point(x, y);
+        var offset = activeControl.AutoScrollOffset;
+        return new Point(x + offset.X, y + offset.Y);
     }
 
     protected virtual void OnScroll(ScrollEventArgs se) => Scroll?.Invoke(this, se);
 
     internal void ScrollByUser(int value, ScrollEventType type, bool vertical)
     {
-        int old = vertical ? _scroll.Y : _scroll.X;
+        var properties = vertical ? (ScrollProperties)_verticalScroll : _horizontalScroll;
+        int old = properties.Value;
         var e = new ScrollEventArgs(type, old, value, vertical ? ScrollOrientation.VerticalScroll : ScrollOrientation.HorizontalScroll);
         OnScroll(e);
+        if (!_autoScroll)
+        {
+            properties.Value = Math.Clamp(e.NewValue, properties.Minimum, properties.Maximum);
+            return;
+        }
         if (vertical) SetDisplayRectLocation(-_scroll.X, -e.NewValue);
         else SetDisplayRectLocation(-e.NewValue, -_scroll.Y);
+    }
+
+    internal void UpdateManualBar(bool vertical, bool? visible = null)
+    {
+        if (_autoScroll) return;
+        if (visible.HasValue)
+        {
+            if (vertical) _vVisible = visible.Value;
+            else _hVisible = visible.Value;
+        }
+        LayoutManualBars();
+        if (visible.HasValue) PerformLayout(this, "ScrollBars");
+        Invalidate();
+    }
+
+    private void LayoutManualBars()
+    {
+        var viewport = ScrollClientRectangle;
+        if (_vVisible)
+        {
+            _vbar ??= new ScrollBarCore(this, true, (value, type) => ScrollByUser(value, type, true));
+            _verticalScroll.ApplyTo(_vbar);
+            _vbar.Bounds = new Rectangle(viewport.Right, 0, ScrollBarCore.Thickness, viewport.Height);
+        }
+        if (_hVisible)
+        {
+            _hbar ??= new ScrollBarCore(this, false, (value, type) => ScrollByUser(value, type, false));
+            _horizontalScroll.ApplyTo(_hbar);
+            _hbar.Bounds = new Rectangle(0, viewport.Bottom, viewport.Width, ScrollBarCore.Thickness);
+        }
     }
 
     // --- layout --------------------------------------------------------------------
@@ -229,6 +266,7 @@ public partial class ScrollableControl : Control
         {
             base.OnLayout(levent);
             if (_autoScroll) UpdateScrollState(levent);
+            else if (_vVisible || _hVisible) LayoutManualBars();
         }
         finally
         {
@@ -239,14 +277,16 @@ public partial class ScrollableControl : Control
     private Size MeasureContent()
     {
         int right = 0, bottom = 0;
-        foreach (var child in Controls)
+        foreach (Control child in Controls)
         {
             if (!child.VisibleOwn) continue;
             // Docked and right/bottom anchored children follow the viewport; only the others define the extent.
             if (child.Dock != DockStyle.None) continue;
             var anchor = child.Anchor;
-            if ((anchor & AnchorStyles.Left) != 0 || (anchor & (AnchorStyles.Left | AnchorStyles.Right)) == 0) right = Math.Max(right, child.Right + _scroll.X);
-            if ((anchor & AnchorStyles.Top) != 0 || (anchor & (AnchorStyles.Top | AnchorStyles.Bottom)) == 0) bottom = Math.Max(bottom, child.Bottom + _scroll.Y);
+            if ((anchor & (AnchorStyles.Left | AnchorStyles.Right)) == AnchorStyles.Left)
+                right = Math.Max(right, child.Right + _scroll.X);
+            if ((anchor & (AnchorStyles.Top | AnchorStyles.Bottom)) == AnchorStyles.Top)
+                bottom = Math.Max(bottom, child.Bottom + _scroll.Y);
         }
         var p = Padding;
         var size = new Size(right + _autoScrollMargin.Width + p.Right, bottom + _autoScrollMargin.Height + p.Bottom);
@@ -380,75 +420,142 @@ public partial class ScrollableControl : Control
         }
         base.Dispose(disposing);
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void OnPaintBackground(PaintEventArgs e) => base.OnPaintBackground(e);
 }
 
 /// <summary>Read/write access to one of the container's scroll bars (WinForms' HorizontalScroll/VerticalScroll).</summary>
 public abstract class ScrollProperties
 {
-    private readonly ScrollableControl _owner;
     private readonly bool _vertical;
+    private int _minimum;
+    private int _maximum = 100;
+    private int _value;
+    private int _smallChange = 1;
+    private int _largeChange = 10;
+    private bool _enabled = true;
 
-    private protected ScrollProperties(ScrollableControl container, bool vertical)
+    protected ScrollProperties(ScrollableControl container)
     {
-        _owner = container;
-        _vertical = vertical;
+        ParentControl = container ?? throw new ArgumentNullException(nameof(container));
+        _vertical = this is VScrollProperties;
     }
 
-    private ScrollBarCore? Bar => _vertical ? _owner.VBar : _owner.HBar;
+    protected ScrollableControl ParentControl { get; }
+    private ScrollBarCore? AutomaticBar => ParentControl.AutoScroll && Visible
+        ? _vertical ? ParentControl.VBar : ParentControl.HBar : null;
+
+    // A programmatic Value may reach Maximum. The visible thumb stops at Maximum - LargeChange + 1.
+    internal void ApplyTo(ScrollBarCore bar)
+    {
+        bar.Enabled = _enabled && ParentControl.Enabled;
+        bar.Minimum = _minimum;
+        bar.Maximum = _maximum;
+        bar.SmallChange = SmallChange;
+        bar.LargeChange = LargeChange;
+        bar.Value = _value;
+    }
 
     public bool Enabled
     {
-        get => Bar?.Enabled ?? false;
-        set { if (Bar != null) Bar.Enabled = value; }
+        get => AutomaticBar?.Enabled ?? _enabled;
+        set
+        {
+            if (ParentControl.AutoScroll || _enabled == value) return;
+            _enabled = value;
+            ParentControl.UpdateManualBar(_vertical);
+        }
     }
 
     public bool Visible
     {
-        get => _vertical ? _owner.VBarVisible : _owner.HBarVisible;
-        set { }
+        get => _vertical ? ParentControl.VBarVisible : ParentControl.HBarVisible;
+        set
+        {
+            if (value != Visible) ParentControl.UpdateManualBar(_vertical, value);
+        }
     }
 
     public int Value
     {
-        get => _vertical ? _owner.ScrollOffset.Y : _owner.ScrollOffset.X;
+        get => !ParentControl.AutoScroll ? _value : _vertical ? ParentControl.ScrollOffset.Y : ParentControl.ScrollOffset.X;
         set
         {
-            var current = _owner.AutoScrollPosition;
-            _owner.AutoScrollPosition = _vertical ? new Point(-current.X, value) : new Point(value, -current.Y);
+            if (value < Minimum || value > Maximum) throw new ArgumentOutOfRangeException(nameof(value));
+            if (value == Value) return;
+            if (ParentControl.AutoScroll)
+            {
+                var current = ParentControl.ScrollOffset;
+                ParentControl.AutoScrollPosition = _vertical ? new Point(current.X, value) : new Point(value, current.Y);
+            }
+            else
+            {
+                _value = value;
+                ParentControl.UpdateManualBar(_vertical);
+            }
         }
     }
 
     public int Minimum
     {
-        get => Bar?.Minimum ?? 0;
-        set { }
+        get => AutomaticBar?.Minimum ?? _minimum;
+        set
+        {
+            if (ParentControl.AutoScroll) return;
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            if (_minimum == value) return;
+            _minimum = value;
+            _maximum = Math.Max(value, _maximum);
+            _value = Math.Max(value, _value);
+            ParentControl.UpdateManualBar(_vertical);
+        }
     }
 
     public int Maximum
     {
-        get => Bar?.Maximum ?? 0;
-        set { }
+        get => AutomaticBar?.Maximum ?? _maximum;
+        set
+        {
+            if (ParentControl.AutoScroll || _maximum == value) return;
+            _maximum = value;
+            _minimum = Math.Min(value, _minimum);
+            _value = Math.Min(value, _value);
+            ParentControl.UpdateManualBar(_vertical);
+        }
     }
 
     public int SmallChange
     {
-        get => Bar?.SmallChange ?? 1;
-        set { if (Bar != null) Bar.SmallChange = value; }
+        get => Math.Min(AutomaticBar?.SmallChange ?? _smallChange, LargeChange);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _smallChange = value;
+            if (AutomaticBar is { } bar) bar.SmallChange = value;
+            else ParentControl.UpdateManualBar(_vertical);
+        }
     }
 
     public int LargeChange
     {
-        get => Bar?.LargeChange ?? 10;
-        set { if (Bar != null) Bar.LargeChange = value; }
+        get => (int)Math.Min(AutomaticBar?.LargeChange ?? _largeChange, (long)Maximum - Minimum + 1);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _largeChange = value;
+            if (AutomaticBar is { } bar) bar.LargeChange = value;
+            else ParentControl.UpdateManualBar(_vertical);
+        }
     }
 }
 
 public class HScrollProperties : ScrollProperties
 {
-    public HScrollProperties(ScrollableControl container) : base(container, vertical: false) { }
+    public HScrollProperties(ScrollableControl container) : base(container) { }
 }
 
 public class VScrollProperties : ScrollProperties
 {
-    public VScrollProperties(ScrollableControl container) : base(container, vertical: true) { }
+    public VScrollProperties(ScrollableControl container) : base(container) { }
 }

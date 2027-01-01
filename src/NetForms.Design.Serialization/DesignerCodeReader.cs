@@ -175,6 +175,7 @@ public sealed class DesignerCodeReader
             }
 
             foreach (var statement in method.Body.Statements) Execute(statement);
+            _model.CaptureLocalizedValues();
             return _model;
         }
 
@@ -463,6 +464,8 @@ public sealed class DesignerCodeReader
                     return new ValueR(literal, literal?.GetType());
                 case ParenthesizedExpressionSyntax p:
                     return Resolve(p.Expression, expected);
+                case PostfixUnaryExpressionSyntax suppress when suppress.IsKind(SyntaxKind.SuppressNullableWarningExpression):
+                    return Resolve(suppress.Operand, expected);
                 case ThisExpressionSyntax or BaseExpressionSyntax:
                     return new ValueR(_root, _root.GetType());
                 case IdentifierNameSyntax id:
@@ -677,6 +680,10 @@ public sealed class DesignerCodeReader
                 }
             }
 
+            // Deserializing a URL must not read files or contact a remote site.
+            // The component is sited in design mode only after InitializeComponent has run.
+            if (instance is System.Windows.Forms.WebBrowser browser) browser.IsPreview = true;
+            if (instance is System.Windows.Forms.AxHost activeX) activeX.IsPreview = true;
             DesignerComponent? component = null;
             if (componentName != null || instance is IComponent)
             {
@@ -822,7 +829,24 @@ public sealed class DesignerCodeReader
                     ? $"'{target.Value.GetType().FullName}' has no method '{name}'."
                     : $"No overload of '{target.Value.GetType().FullName}.{name}' takes ({DescribeArgs(args)}).", at);
             var mi = (MethodInfo)method;
-            try { return new ValueR(mi.Invoke(target.Value, converted), mi.ReturnType); }
+            try
+            {
+                var result = mi.Invoke(target.Value, converted);
+                if (target.Value is ResxResources && name is "GetString" or "GetObject"
+                    && converted is [string key, ..] && result is string text)
+                    _model.ResourceStrings[key] = text;
+                if (target.Value is ResxResources resources && name == nameof(ComponentResourceManager.ApplyResources)
+                    && converted is [object instance, string prefix, ..])
+                {
+                    if (!_model.Localized.TryAdd(instance, new LocalizedTarget(prefix)))
+                        _model.Localized[instance].MultipleApplications = true;
+                    if (_model.Localized.Count == 1) _model.ResourceNames.UnionWith(resources.Names);
+                    if (ReferenceEquals(instance, _model.Root.Instance)
+                        && resources.GetObject(prefix + ".AutoScaleDimensions") is System.Drawing.SizeF dimensions)
+                        _model.ResourceDesignDimensions = dimensions;
+                }
+                return new ValueR(result, mi.ReturnType);
+            }
             catch (Exception ex) { throw Error($"'{name}' failed: {Unwrap(ex).Message}", at, Unwrap(ex)); }
         }
 

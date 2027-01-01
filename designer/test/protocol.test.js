@@ -72,6 +72,46 @@ test('the host opens a form, applies edits, and writes the file', { skip: !host 
 	}
 });
 
+test('switching languages edits only the chosen resources and undo restores the preview', { skip: !host && 'build tools/NetFormsDesigner.Host first' }, async (t) => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'netforms-languages-'));
+	const designer = path.join(dir, 'MainForm.Designer.cs');
+	const neutral = path.join(dir, 'MainForm.resx');
+	const russian = path.join(dir, 'MainForm.ru.resx');
+	const { proc, call } = startHost();
+	t.after(() => {
+		proc.kill();
+		for (const f of [designer, path.join(dir, 'MainForm.cs'), neutral, russian]) {
+			if (fs.existsSync(f)) fs.unlinkSync(f);
+		}
+		fs.rmdirSync(dir);
+	});
+	for (const f of ['MainForm.cs', 'MainForm.Designer.cs']) fs.copyFileSync(path.join(repo, 'samples', 'HelloForms', f), path.join(dir, f));
+	const set = async (prop, value) => {
+		const reply = await call('apply', { ops: [{ op: 'setProp', id: '', prop, value }] });
+		assert.ok(!reply.error, reply.error?.message);
+		return reply.result;
+	};
+	const original = (await call('open', { path: designer })).result;
+	assert.equal(original.language, undefined);
+	const localized = await set('Localizable', 'True');
+	assert.equal(localized.language, '');
+	assert.ok(localized.languages.includes('ru'));
+	const base = fs.readFileSync(neutral, 'utf8');
+	const code = fs.readFileSync(designer, 'utf8');
+	assert.match(code, /ApplyResources\(this, "\$this"\)/);
+	assert.equal((await set('Language', 'ru')).text, original.text);
+	assert.ok(!fs.existsSync(russian));
+	assert.equal((await set('Text', 'Главное окно')).text, 'Главное окно');
+	assert.match(fs.readFileSync(russian, 'utf8'), /Главное окно/);
+	assert.equal(fs.readFileSync(neutral, 'utf8'), base);
+	assert.equal(fs.readFileSync(designer, 'utf8'), code);
+	assert.equal((await set('Language', '(Default)')).text, original.text);
+	assert.equal((await call('undo')).result.language, 'ru');
+	assert.ok(!fs.existsSync(russian));
+	assert.equal((await call('redo')).result.text, 'Главное окно');
+	await call('close');
+});
+
 // Decision 157: the project's own controls. The fixture library (tests/Fixtures/ControlLibrary) stands for
 // a project: its build output is found, loaded, and its controls are in the toolbox and on the canvas.
 const fixture = path.join(repo, 'tests', 'Fixtures', 'ControlLibrary');

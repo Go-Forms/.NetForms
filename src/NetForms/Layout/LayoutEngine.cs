@@ -42,9 +42,11 @@ internal sealed class DefaultLayout : LayoutEngine
     public override bool Layout(object container, LayoutEventArgs layoutEventArgs)
     {
         var parent = (Control)container;
-        var displayRect = parent.DisplayRectangle;
-        LayoutDockedChildren(parent, displayRect);
-        LayoutAnchoredChildren(parent, displayRect);
+        // Reading DisplayRectangle can measure a caption or force a layout.
+        // Leave it alone for ordinary top-left anchored children.
+        Rectangle? display = null;
+        LayoutDockedChildren(parent, ref display);
+        LayoutAnchoredChildren(parent, display);
         return false;
     }
 
@@ -53,9 +55,9 @@ internal sealed class DefaultLayout : LayoutEngine
     private static bool NeedsAnchorLayout(Control c) =>
         c.Dock == DockStyle.None && c.ParticipatesInLayout && c.Anchor != (AnchorStyles.Top | AnchorStyles.Left);
 
-    private static void LayoutDockedChildren(Control parent, Rectangle displayRectangle)
+    private static void LayoutDockedChildren(Control parent, ref Rectangle? displayRectangle)
     {
-        var remainingBounds = displayRectangle;
+        var remainingBounds = Rectangle.Empty;
         var children = parent.Controls;
 
         // Docking layout is order dependent. WinForms uses z-order as the docking
@@ -64,13 +66,18 @@ internal sealed class DefaultLayout : LayoutEngine
         {
             var element = children[i];
             if (!NeedsDockLayout(element)) continue;
+            if (displayRectangle is null)
+            {
+                remainingBounds = parent.DisplayRectangle;
+                displayRectangle = remainingBounds;
+            }
 
             switch (element.Dock)
             {
                 case DockStyle.Top:
                     {
                         int h = DockedSize(element, new Size(remainingBounds.Width, 1)).Height;
-                        SetDockedBounds(element, new Rectangle(remainingBounds.X, remainingBounds.Y, remainingBounds.Width, h));
+                        element.SetBoundsFromLayout(new Rectangle(remainingBounds.X, remainingBounds.Y, remainingBounds.Width, h));
                         remainingBounds.Y += element.Height;
                         remainingBounds.Height -= element.Height;
                         break;
@@ -78,14 +85,14 @@ internal sealed class DefaultLayout : LayoutEngine
                 case DockStyle.Bottom:
                     {
                         int h = DockedSize(element, new Size(remainingBounds.Width, 1)).Height;
-                        SetDockedBounds(element, new Rectangle(remainingBounds.X, remainingBounds.Bottom - h, remainingBounds.Width, h));
+                        element.SetBoundsFromLayout(new Rectangle(remainingBounds.X, remainingBounds.Bottom - h, remainingBounds.Width, h));
                         remainingBounds.Height -= element.Height;
                         break;
                     }
                 case DockStyle.Left:
                     {
                         int w = DockedSize(element, new Size(1, remainingBounds.Height)).Width;
-                        SetDockedBounds(element, new Rectangle(remainingBounds.X, remainingBounds.Y, w, remainingBounds.Height));
+                        element.SetBoundsFromLayout(new Rectangle(remainingBounds.X, remainingBounds.Y, w, remainingBounds.Height));
                         remainingBounds.X += element.Width;
                         remainingBounds.Width -= element.Width;
                         break;
@@ -93,33 +100,38 @@ internal sealed class DefaultLayout : LayoutEngine
                 case DockStyle.Right:
                     {
                         int w = DockedSize(element, new Size(1, remainingBounds.Height)).Width;
-                        SetDockedBounds(element, new Rectangle(remainingBounds.Right - w, remainingBounds.Y, w, remainingBounds.Height));
+                        element.SetBoundsFromLayout(new Rectangle(remainingBounds.Right - w, remainingBounds.Y, w, remainingBounds.Height));
                         remainingBounds.Width -= element.Width;
                         break;
                     }
                 case DockStyle.Fill:
                     // Every Fill child gets whatever is left; WinForms does not reserve it for the first one.
-                    SetDockedBounds(element, remainingBounds);
+                    element.SetBoundsFromLayout(remainingBounds);
                     break;
             }
         }
     }
 
-    private static void SetDockedBounds(Control element, Rectangle bounds)
+    private static void LayoutAnchoredChildren(Control parent, Rectangle? displayRectangle)
     {
-        // A dock wider than the client leaves a negative remainder; a control cannot be
-        // negative-sized, so it collapses to zero (Win32 clamps the same way).
-        bounds.Width = Math.Max(0, bounds.Width);
-        bounds.Height = Math.Max(0, bounds.Height);
-        element.SetBoundsFromLayout(bounds);
-    }
-
-    private static void LayoutAnchoredChildren(Control parent, Rectangle displayRectangle)
-    {
-        foreach (var element in parent.Controls)
+        foreach (Control element in parent.Controls)
         {
-            if (!NeedsAnchorLayout(element)) continue;
-            element.SetBoundsFromLayout(GetAnchorDestination(element, displayRectangle));
+            bool anchored = NeedsAnchorLayout(element);
+            bool autoSize = element.LayoutAutoSize && element.SizedByParentLayout
+                && element.Dock == DockStyle.None && element.ParticipatesInLayout;
+            if (!anchored && !autoSize) continue;
+            var bounds = anchored ? GetAnchorDestination(element, displayRectangle ??= parent.DisplayRectangle) : element.Bounds;
+            if (autoSize)
+            {
+                var preferred = element.PreferredSize;
+                var anchor = element.Anchor;
+                if (IsAnchored(anchor, AnchorStyles.Right) && !IsAnchored(anchor, AnchorStyles.Left))
+                    bounds.X += bounds.Width - preferred.Width;
+                if (IsAnchored(anchor, AnchorStyles.Bottom) && !IsAnchored(anchor, AnchorStyles.Top))
+                    bounds.Y += bounds.Height - preferred.Height;
+                bounds.Size = preferred;
+            }
+            element.SetBoundsFromLayout(bounds);
         }
     }
 
@@ -131,15 +143,15 @@ internal sealed class DefaultLayout : LayoutEngine
     /// (<see cref="MeasureDockedChildren"/>) and what the anchored ones need (<see cref="MeasureAnchoredChildren"/>).
     /// The caller adds the container's own insets (padding, border).
     /// </summary>
-    internal static Size GetPreferredContentSize(Control container)
+    internal static Size GetPreferredContentSize(Control container, Point? contentOrigin = null)
     {
-        var display = container.DisplayRectangle;
+        var origin = contentOrigin ?? container.DisplayRectangle.Location;
         var docked = MeasureDockedChildren(container);
         var anchored = MeasureAnchoredChildren(container);
-        // WinForms subtracts Padding.Left/Top here; our display rectangle starts exactly there
-        // (and also after a border that lives inside the client area, see Panel).
-        anchored.Width -= display.X;
-        anchored.Height -= display.Y;
+        // A GroupBox accounts for its caption separately, while Panel also
+        // includes the border that lives inside its client area.
+        anchored.Width -= origin.X;
+        anchored.Height -= origin.Y;
         return new Size(Math.Max(docked.Width, anchored.Width), Math.Max(docked.Height, anchored.Height));
     }
 

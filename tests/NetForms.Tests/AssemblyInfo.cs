@@ -15,6 +15,8 @@ namespace NetForms.Tests
         [System.Runtime.CompilerServices.ModuleInitializer]
         internal static void Initialize()
         {
+            // Match the explicit startup configuration of NetForms.Compat.
+            Application.SetCompatibleTextRenderingDefault(false);
             System.Drawing.HermeticRendering.Palette = System.Drawing.HermeticRendering.WindowsDefaultPalette;
             System.Drawing.HermeticRendering.OutlineText = true;
             // The strings NetForms takes "from the OS" follow the UI language (decision 118): pinned for the tests.

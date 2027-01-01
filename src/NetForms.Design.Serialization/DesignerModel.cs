@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Linq;
 using System.Windows.Forms;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace NetForms.Design.Serialization;
 
@@ -63,6 +64,55 @@ public sealed class DesignerModel
 
     /// <summary>The statements of <c>InitializeComponent</c>, in source order.</summary>
     public IReadOnlyList<DesignerStatement> Statements => _statements;
+
+    /// <summary>Whether InitializeComponent applies properties from the neutral .resx.</summary>
+    public bool IsLocalizable => Localized.Count != 0;
+
+    internal bool? LocalizationChange { get; private set; }
+
+    /// <summary>Move the form's localizable properties between code and the neutral resource file on the next write.</summary>
+    public void SetLocalizable(bool enabled)
+    {
+        if (enabled == IsLocalizable) return;
+        LocalizationChange = enabled;
+        Localized.Clear();
+        if (!enabled) return;
+        NameInlineComponents();
+        foreach (var component in Components.Prepend(Root))
+            if (component.IsRoot || component.Instance is Control or ToolStripItem or DataGridViewColumn or ColumnHeader
+                or ToolBarButton or StatusBarPanel or MenuItem or DataGridTableStyle or DataGridColumnStyle)
+                Localized[component.Instance] = new LocalizedTarget(component.IsRoot ? "$this" : component.Name!);
+    }
+
+    /// <summary>The key used by ApplyResources or a direct GetString call, if this property can be translated.</summary>
+    public string? GetResourceKey(object instance, string property)
+    {
+        if (Localized.TryGetValue(instance, out var target) && target.Initial.ContainsKey(property))
+            return target.Key(property);
+        if (ResourceStrings.Count == 0) return null;
+        var assignment = FindByInstance(instance)?.Assignments.LastOrDefault(a => a.Path == property);
+        if (assignment == null) return null;
+        var call = SyntaxFactory.ParseExpression(assignment.Source).DescendantNodesAndSelf().OfType<InvocationExpressionSyntax>().FirstOrDefault();
+        if (call?.Expression is MemberAccessExpressionSyntax method && method.Name.Identifier.ValueText is "GetString" or "GetObject"
+            && call.ArgumentList.Arguments is [{ Expression: LiteralExpressionSyntax key }] && ResourceStrings.ContainsKey(key.Token.ValueText))
+            return key.Token.ValueText;
+        return null;
+    }
+
+    internal Dictionary<object, LocalizedTarget> Localized { get; } = new(ReferenceEqualityComparer.Instance);
+    internal System.Drawing.SizeF ResourceDesignDimensions { get; set; }
+    internal HashSet<string> ResourceNames { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, string> ResourceStrings { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Remember the effective values after layout. Loading and siting can change a size or
+    /// an inherited property without the designer having edited the corresponding resource.
+    /// </summary>
+    public void CaptureLocalizedValues()
+    {
+        foreach (var (instance, target) in Localized)
+            target.Capture(instance, FindByInstance(instance), ResourceNames);
+    }
 
     /// <summary>Every event binding of every component, root first, then in component order.</summary>
     public IEnumerable<DesignerEventBinding> Events =>
@@ -203,8 +253,19 @@ public sealed class DesignerModel
         foreach (var c in _components)
         {
             if (!c.IsInline) continue;
-            c.Name = CreateUniqueName(c.Type);
-            SetNameProperty(c.Instance, c.Name);
+            var requested = c.Instance switch
+            {
+                Control control => control.Name,
+                ToolStripItem item => item.Name,
+                ToolBarButton button => button.Name,
+                StatusBarPanel panel => panel.Name,
+                Menu item => item.Name,
+                _ => null
+            };
+            c.Name = !string.IsNullOrEmpty(requested) && SyntaxFacts.IsValidIdentifier(requested)
+                && SyntaxFacts.GetKeywordKind(requested) == SyntaxKind.None && IsNameFree(requested)
+                ? requested : CreateUniqueName(c.Type);
+            if (string.IsNullOrEmpty(requested)) SetNameProperty(c.Instance, c.Name);
             named.Add(c);
         }
         return named;
@@ -233,6 +294,9 @@ public sealed class DesignerModel
         {
             case Control control: control.Name = name; break;
             case ToolStripItem item: item.Name = name; break;
+            case ToolBarButton button: button.Name = name; break;
+            case StatusBarPanel panel: panel.Name = name; break;
+            case Menu menu: menu.Name = name; break;
         }
     }
 

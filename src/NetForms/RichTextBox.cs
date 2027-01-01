@@ -20,6 +20,7 @@ namespace System.Windows.Forms;
 /// and <see cref="RtfWriter"/>; lines have the height of their tallest run, runs share a baseline.
 /// </summary>
 [DefaultEvent("TextChanged")]
+[Docking(DockingBehavior.Ask)]
 public class RichTextBox : TextBoxBase
 {
     /// <summary>The width of the selection bar (ECO_SELECTIONBAR).</summary>
@@ -80,7 +81,7 @@ public class RichTextBox : TextBoxBase
     // --- properties ----------------------------------------------------------------
 
     [Browsable(false)]
-    public new bool AllowDrop
+    public override bool AllowDrop
     {
         get => base.AllowDrop;
         set => base.AllowDrop = value;
@@ -708,31 +709,24 @@ public class RichTextBox : TextBoxBase
     public bool CanPaste(DataFormats.Format clipFormat)
     {
         ArgumentNullException.ThrowIfNull(clipFormat);
-        return clipFormat.Name switch
-        {
-            DataFormats.Text or DataFormats.UnicodeText or DataFormats.OemText => Clipboard.ContainsText(),
-            _ => Clipboard.ContainsData(clipFormat.Name),
-        };
+        return IsPlainTextFormat(clipFormat.Name) ? Clipboard.ContainsText() : Clipboard.ContainsData(clipFormat.Name);
     }
+
+    private static bool IsPlainTextFormat(string format) =>
+        format == DataFormats.Text || format == DataFormats.UnicodeText || format == DataFormats.OemText;
 
     public void Paste(DataFormats.Format clipFormat)
     {
         ArgumentNullException.ThrowIfNull(clipFormat);
         if (ReadOnly) return;
-        switch (clipFormat.Name)
+        if (clipFormat.Name == DataFormats.Rtf)
         {
-            case DataFormats.Rtf:
-                if (Clipboard.GetData(DataFormats.Rtf) is string rtf && RtfReader.LooksLikeRtf(rtf))
-                {
-                    InsertFragment(RtfReader.Read(rtf, RtfDefault), UndoAction.Paste, fromUser: true);
-                }
-                break;
-            case DataFormats.Text:
-            case DataFormats.UnicodeText:
-            case DataFormats.OemText:
-                var text = Clipboard.GetText();
-                if (text.Length > 0) Paste(text);
-                break;
+            if (Clipboard.GetData(DataFormats.Rtf) is string rtf && RtfReader.LooksLikeRtf(rtf))
+                InsertFragment(RtfReader.Read(rtf, RtfDefault), UndoAction.Paste, fromUser: true);
+        }
+        else if (IsPlainTextFormat(clipFormat.Name))
+        {
+            if (!TryAsyncClipboardEdit(paste: true)) base.PasteCore();
         }
     }
 
@@ -840,6 +834,8 @@ public class RichTextBox : TextBoxBase
     }
 
     public override int GetLineFromCharIndex(int index) => base.GetLineFromCharIndex(index);
+
+    internal override Size TextClientOrigin => new Size(BorderSize, BorderSize == 0 ? 1 : BorderSize);
 
     public override Point GetPositionFromCharIndex(int index)
     {
@@ -1446,12 +1442,12 @@ public class RichTextBox : TextBoxBase
         var data = new DataObject();
         data.SetData(DataFormats.Text, SelectedText.Replace("\n", "\r\n"));
         data.SetData(DataFormats.Rtf, SelectedRtf);
-        Clipboard.SetDataObject(data);
+        Clipboard.SetDataObject(data, true);
     }
 
     internal override void PasteCore()
     {
-        if (Clipboard.GetDataObject()?.GetData(DataFormats.Rtf) is string rtf && RtfReader.LooksLikeRtf(rtf))
+        if (Clipboard.GetData(DataFormats.Rtf) is string rtf && RtfReader.LooksLikeRtf(rtf))
         {
             InsertFragment(RtfReader.Read(rtf, RtfDefault), UndoAction.Paste, fromUser: true);
             return;

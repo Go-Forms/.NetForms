@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <IsPackable>true</IsPackable>
+    <Description>Desktop bootstrap, windows and system integration for NetForms.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="NetForms.Tests" />
+    <InternalsVisibleTo Include="NetForms" />
+    <ProjectReference Include="../NetForms.Platform.Avalonia/NetForms.Platform.Avalonia.csproj" />
+    <PackageReference Include="Avalonia.Desktop" PrivateAssets="build;buildTransitive;analyzers;contentfiles" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
+    <Compile Include="../NetForms.Platform.Avalonia/AvaloniaPlatform.cs" Link="AvaloniaPlatform.cs" />
+    <Compile Include="../NetForms.Platform.Avalonia/AvaloniaWindow.cs" Link="AvaloniaWindow.cs" />
+    <Compile Include="../NetForms.Platform.Avalonia/AvaloniaTrayIcon.cs" Link="AvaloniaTrayIcon.cs" />
+    <Compile Include="../NetForms.Platform.Avalonia/NetFormsApp.cs" Link="NetFormsApp.cs" />
+  </ItemGroup>
+</Project>

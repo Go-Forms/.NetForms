@@ -128,6 +128,21 @@ public enum DataGridViewContentAlignment
     BottomRight = 1024,
 }
 
+public enum DataGridViewComboBoxDisplayStyle
+{
+    ComboBox = 0,
+    DropDownButton = 1,
+    Nothing = 2,
+}
+
+public enum DataGridViewImageCellLayout
+{
+    NotSet = 0,
+    Normal = 1,
+    Stretch = 2,
+    Zoom = 3,
+}
+
 public enum DataGridViewHitTestType
 {
     None = 0,
@@ -169,7 +184,7 @@ public enum DataGridViewTriStateWrapMode
 /// Colours, font, alignment and format of a cell. Styles cascade: cell → row → alternating row →
 /// column → grid default, and an unset member takes the next style's value (WinForms' InheritedStyle).
 /// </summary>
-public class DataGridViewCellStyle : ICloneable
+public partial class DataGridViewCellStyle : ICloneable
 {
     public DataGridViewCellStyle() { }
 
@@ -180,53 +195,81 @@ public class DataGridViewCellStyle : ICloneable
     }
 
     [Category("Appearance")]
-    public Color BackColor { get; set; } = Color.Empty;
+    public Color BackColor { get; set => Change(ref field, value); } = Color.Empty;
 
     [Category("Appearance")]
-    public Color ForeColor { get; set; } = Color.Empty;
+    public Color ForeColor { get; set => Change(ref field, value); } = Color.Empty;
 
     [Category("Appearance")]
-    public Color SelectionBackColor { get; set; } = Color.Empty;
+    public Color SelectionBackColor { get; set => Change(ref field, value); } = Color.Empty;
 
     [Category("Appearance")]
-    public Color SelectionForeColor { get; set; } = Color.Empty;
+    public Color SelectionForeColor { get; set => Change(ref field, value); } = Color.Empty;
 
     [Category("Appearance")]
-    public Font? Font { get; set; }
+    public Font? Font { get; set => Change(ref field, value); }
 
     [Category("Layout")]
     [Description("Indicates the position of the content within a cell.")]
     [DefaultValue(DataGridViewContentAlignment.NotSet)]
-    public DataGridViewContentAlignment Alignment { get; set; } = DataGridViewContentAlignment.NotSet;
+    public DataGridViewContentAlignment Alignment
+    {
+        get;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DataGridViewContentAlignment));
+            Change(ref field, value);
+        }
+    } = DataGridViewContentAlignment.NotSet;
 
     [Category("Layout")]
     [DefaultValue(DataGridViewTriState.NotSet)]
-    public DataGridViewTriState WrapMode { get; set; } = DataGridViewTriState.NotSet;
+    public DataGridViewTriState WrapMode
+    {
+        get;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DataGridViewTriState));
+            Change(ref field, value);
+        }
+    } = DataGridViewTriState.NotSet;
 
     [Category("Layout")]
-    public Padding Padding { get; set; } = Padding.Empty;
+    public Padding Padding { get; set => Change(ref field, new Padding(Math.Max(0, value.Left), Math.Max(0, value.Top), Math.Max(0, value.Right), Math.Max(0, value.Bottom))); } = Padding.Empty;
 
     [Category("Behavior")]
     [DefaultValue("")]
-    public string Format { get; set; } = string.Empty;
+    public string Format { get; set => Change(ref field, value ?? string.Empty); } = string.Empty;
 
     [Browsable(false)]
-    public IFormatProvider? FormatProvider { get; set; }
+    public IFormatProvider FormatProvider
+    {
+        get => _formatProvider ?? System.Globalization.CultureInfo.CurrentCulture;
+        set => Change(ref _formatProvider, value);
+    }
+
+    private IFormatProvider? _formatProvider;
 
     [Category("Data")]
     [DefaultValue(typeof(Object), "")]
-    public object? NullValue { get; set; } = string.Empty;
+    public object? NullValue { get; set => Change(ref field, value); } = string.Empty;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public object? DataSourceNullValue { get; set; } = DBNull.Value;
+    public object? DataSourceNullValue { get; set => Change(ref field, value); } = DBNull.Value;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public object? Tag { get; set; }
+    public object? Tag { get; set => Change(ref field, value); }
 
     [Browsable(false)]
-    public bool IsFormatProviderDefault => FormatProvider == null;
+    public bool IsFormatProviderDefault => _formatProvider == null;
+
+    [Browsable(false)]
+    public bool IsDataSourceNullValueDefault => DataSourceNullValue == DBNull.Value;
+
+    [Browsable(false)]
+    public bool IsNullValueDefault => NullValue is string { Length: 0 };
 
     // What the designer writes of a style: only what was set (the colors, font, padding and provider
     // have no [DefaultValue] in WinForms - these methods answer instead).
@@ -236,7 +279,7 @@ public class DataGridViewCellStyle : ICloneable
     internal bool ShouldSerializeSelectionForeColor() => !SelectionForeColor.IsEmpty;
     internal bool ShouldSerializeFont() => Font != null;
     internal bool ShouldSerializePadding() => Padding != Padding.Empty;
-    internal bool ShouldSerializeFormatProvider() => FormatProvider != null;
+    internal bool ShouldSerializeFormatProvider() => !IsFormatProviderDefault;
 
     /// <summary>Every member equal - what the designer compares against a default style before writing one.</summary>
     internal bool IsEquivalentTo(DataGridViewCellStyle other) =>
@@ -261,17 +304,19 @@ public class DataGridViewCellStyle : ICloneable
         if (s.WrapMode != DataGridViewTriState.NotSet) WrapMode = s.WrapMode;
         if (s.Padding != Padding.Empty) Padding = s.Padding;
         if (!string.IsNullOrEmpty(s.Format)) Format = s.Format;
-        if (s.FormatProvider != null) FormatProvider = s.FormatProvider;
+        if (!s.IsFormatProviderDefault) FormatProvider = s.FormatProvider;
         // "Unset" for the null placeholders means the defaults: an empty string and DBNull.
         if (s.NullValue is not string { Length: 0 }) NullValue = s.NullValue;
         if (s.DataSourceNullValue != DBNull.Value) DataSourceNullValue = s.DataSourceNullValue;
         if (s.Tag != null) Tag = s.Tag;
     }
 
-    public virtual object Clone() => new DataGridViewCellStyle(this);
+    public virtual DataGridViewCellStyle Clone() => new DataGridViewCellStyle(this);
 
-    public override bool Equals(object? obj) =>
-        obj is DataGridViewCellStyle s && s.BackColor == BackColor && s.ForeColor == ForeColor
+    object ICloneable.Clone() => Clone();
+
+    public override bool Equals(object? o) =>
+        o is DataGridViewCellStyle s && s.BackColor == BackColor && s.ForeColor == ForeColor
         && s.SelectionBackColor == SelectionBackColor && s.SelectionForeColor == SelectionForeColor
         && Equals(s.Font, Font) && s.Alignment == Alignment && s.WrapMode == WrapMode
         && s.Padding == Padding && s.Format == Format;
@@ -298,7 +343,7 @@ public class DataGridViewCellStyle : ICloneable
     }
 }
 
-// --- advanced border styles (accepted, drawn as a single line) ---------------------------------
+// --- advanced border styles -----------------------------------------------------------------
 
 public enum DataGridViewAdvancedCellBorderStyle
 {
@@ -310,23 +355,6 @@ public enum DataGridViewAdvancedCellBorderStyle
     Outset = 5,
     OutsetDouble = 6,
     OutsetPartial = 7,
-    OutsetPartialDouble = 8,
-}
-
-public sealed class DataGridViewAdvancedBorderStyle : ICloneable
-{
-    public DataGridViewAdvancedCellBorderStyle All
-    {
-        get => Left == Top && Top == Right && Right == Bottom ? Left : DataGridViewAdvancedCellBorderStyle.NotSet;
-        set => Left = Top = Right = Bottom = value;
-    }
-
-    public DataGridViewAdvancedCellBorderStyle Left { get; set; } = DataGridViewAdvancedCellBorderStyle.Single;
-    public DataGridViewAdvancedCellBorderStyle Right { get; set; } = DataGridViewAdvancedCellBorderStyle.Single;
-    public DataGridViewAdvancedCellBorderStyle Top { get; set; } = DataGridViewAdvancedCellBorderStyle.Single;
-    public DataGridViewAdvancedCellBorderStyle Bottom { get; set; } = DataGridViewAdvancedCellBorderStyle.Single;
-
-    public object Clone() => new DataGridViewAdvancedBorderStyle { Left = Left, Right = Right, Top = Top, Bottom = Bottom };
 }
 
 // --- event args -----------------------------------------------------------------------------------
@@ -348,6 +376,8 @@ public class DataGridViewCellEventArgs : EventArgs
 {
     public DataGridViewCellEventArgs(int columnIndex, int rowIndex)
     {
+        ArgumentOutOfRangeException.ThrowIfLessThan(columnIndex, -1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(rowIndex, -1);
         ColumnIndex = columnIndex;
         RowIndex = rowIndex;
     }
@@ -446,9 +476,14 @@ public class DataGridViewCellPaintingEventArgs : HandledEventArgs
     public DataGridViewPaintParts PaintParts { get; }
 
     public void PaintBackground(Rectangle clipBounds, bool cellsPaintSelectionBackground) =>
-        DataGridView.PaintCellBackground(this, clipBounds, cellsPaintSelectionBackground);
+        Paint(clipBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.Border |
+            (cellsPaintSelectionBackground ? DataGridViewPaintParts.SelectionBackground : DataGridViewPaintParts.None));
 
-    public void PaintContent(Rectangle clipBounds) => DataGridView.PaintCellContent(this, clipBounds);
+    public void PaintContent(Rectangle clipBounds) =>
+        Paint(clipBounds, DataGridViewPaintParts.ContentBackground | DataGridViewPaintParts.ContentForeground | DataGridViewPaintParts.ErrorIcon);
+
+    public void Paint(Rectangle clipBounds, DataGridViewPaintParts paintParts) =>
+        DataGridView.PaintCellParts(this, clipBounds, paintParts);
 }
 
 [Flags]
@@ -500,7 +535,7 @@ public class DataGridViewRowCancelEventArgs : CancelEventArgs
 {
     public DataGridViewRowCancelEventArgs(DataGridViewRow dataGridViewRow) => Row = dataGridViewRow;
 
-    public DataGridViewRow Row { get; }
+    public DataGridViewRow Row { get; set; }
 }
 
 public class DataGridViewSortCompareEventArgs : HandledEventArgs

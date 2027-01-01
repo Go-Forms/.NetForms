@@ -141,7 +141,7 @@ public class DataGridViewTextBoxEditingControl : TextBox, IDataGridViewEditingCo
     public virtual object EditingControlFormattedValue
     {
         get => GetEditingControlFormattedValue(DataGridViewDataErrorContexts.Formatting);
-        set => Text = (string?)value;
+        set => Text = (string?)value ?? string.Empty;
     }
 
     public virtual int EditingControlRowIndex

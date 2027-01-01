@@ -1,4 +1,6 @@
 using System;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using SkiaSharp;
 
 namespace System.Drawing.Drawing2D;
@@ -99,11 +101,11 @@ public enum HatchStyle
     SolidDiamond = 52,
     LargeGrid = Cross,
     Min = Horizontal,
-    Max = SolidDiamond,
+    Max = LargeGrid,
 }
 
 /// <summary>A 2D affine matrix (GDI+ layout: m11 m12 / m21 m22 / dx dy) over <see cref="SKMatrix"/>.</summary>
-public sealed class Matrix : IDisposable
+public sealed class Matrix : MarshalByRefObject, IDisposable
 {
     private SKMatrix _m;
 
@@ -112,9 +114,17 @@ public sealed class Matrix : IDisposable
     public Matrix(float m11, float m12, float m21, float m22, float dx, float dy) =>
         _m = new SKMatrix(m11, m21, dx, m12, m22, dy, 0, 0, 1);
 
-    public Matrix(Rectangle rect, Point[] plgpts) : this((RectangleF)rect, ToPointF(plgpts)) { }
+    public Matrix(Matrix3x2 matrix) => MatrixElements = matrix;
 
-    public Matrix(RectangleF rect, PointF[] plgpts)
+    public Matrix3x2 MatrixElements
+    {
+        get => new(_m.ScaleX, _m.SkewY, _m.SkewX, _m.ScaleY, _m.TransX, _m.TransY);
+        set => _m = new SKMatrix(value.M11, value.M21, value.M31, value.M12, value.M22, value.M32, 0, 0, 1);
+    }
+
+    public Matrix(Rectangle rect, params Point[] plgpts) : this((RectangleF)rect, ToPointF(plgpts)) { }
+
+    public Matrix(RectangleF rect, params PointF[] plgpts)
     {
         ArgumentNullException.ThrowIfNull(plgpts);
         if (plgpts.Length != 3) throw new ArgumentException("Three points are required.", nameof(plgpts));
@@ -152,11 +162,13 @@ public sealed class Matrix : IDisposable
     public void Multiply(Matrix matrix, MatrixOrder order)
     {
         ArgumentNullException.ThrowIfNull(matrix);
+        if (ReferenceEquals(matrix, this)) throw new InvalidOperationException("The matrix is already in use.");
         Combine(matrix._m, order);
     }
 
     private void Combine(SKMatrix other, MatrixOrder order)
     {
+        if (order is not (MatrixOrder.Prepend or MatrixOrder.Append)) throw new ArgumentException("Invalid matrix order.");
         // GDI+ "Prepend" applies `other` first: result = other × this in row-vector terms,
         // which is SKMatrix.Concat(this, other) in Skia's column-vector convention.
         _m = order == MatrixOrder.Prepend ? SKMatrix.Concat(_m, other) : SKMatrix.Concat(other, _m);
@@ -184,50 +196,77 @@ public sealed class Matrix : IDisposable
 
     public void Invert()
     {
-        if (_m.TryInvert(out var inv)) _m = inv;
+        if (!_m.TryInvert(out var inverse)) throw new ArgumentException("The matrix is not invertible.");
+        _m = inverse;
     }
 
-    public void TransformPoints(PointF[] pts)
+    // The span overloads modify the supplied point buffer in place, including the
+    // ReadOnlySpan signatures exposed by System.Drawing.Common.
+    private static Span<T> Destination<T>(ReadOnlySpan<T> pts) where T : unmanaged
     {
-        ArgumentNullException.ThrowIfNull(pts);
+        if (pts.IsEmpty) throw new ArgumentException("A point is required.");
+        return MemoryMarshal.CreateSpan(ref MemoryMarshal.GetReference(pts), pts.Length);
+    }
+
+    private void Map(ReadOnlySpan<PointF> pts, bool vectors)
+    {
+        var output = Destination(pts);
         for (int i = 0; i < pts.Length; i++)
         {
-            var p = _m.MapPoint(pts[i].X, pts[i].Y);
-            pts[i] = new PointF(p.X, p.Y);
+            var p = vectors ? _m.MapVector(pts[i].X, pts[i].Y) : _m.MapPoint(pts[i].X, pts[i].Y);
+            output[i] = new PointF(p.X, p.Y);
         }
     }
 
-    public void TransformPoints(Point[] pts)
+    private void Map(ReadOnlySpan<Point> pts, bool vectors)
     {
-        ArgumentNullException.ThrowIfNull(pts);
+        var output = Destination(pts);
         for (int i = 0; i < pts.Length; i++)
         {
-            var p = _m.MapPoint(pts[i].X, pts[i].Y);
-            pts[i] = new Point((int)Math.Round(p.X), (int)Math.Round(p.Y));
+            var p = vectors ? _m.MapVector(pts[i].X, pts[i].Y) : _m.MapPoint(pts[i].X, pts[i].Y);
+            output[i] = new Point((int)Math.Floor(p.X + .5d), (int)Math.Floor(p.Y + .5d));
         }
     }
 
-    public void TransformVectors(PointF[] pts)
+    public void TransformPoints(params PointF[] pts)
     {
         ArgumentNullException.ThrowIfNull(pts);
-        for (int i = 0; i < pts.Length; i++)
-        {
-            var v = _m.MapVector(pts[i].X, pts[i].Y);
-            pts[i] = new PointF(v.X, v.Y);
-        }
+        TransformPoints(pts.AsSpan());
     }
 
-    public void TransformVectors(Point[] pts)
+    public void TransformPoints(params ReadOnlySpan<PointF> pts) => Map(pts, vectors: false);
+
+    public void TransformPoints(params Point[] pts)
     {
         ArgumentNullException.ThrowIfNull(pts);
-        for (int i = 0; i < pts.Length; i++)
-        {
-            var v = _m.MapVector(pts[i].X, pts[i].Y);
-            pts[i] = new Point((int)Math.Round(v.X), (int)Math.Round(v.Y));
-        }
+        TransformPoints(pts.AsSpan());
     }
 
-    public void VectorTransformPoints(Point[] pts) => TransformVectors(pts);
+    public void TransformPoints(params ReadOnlySpan<Point> pts) => Map(pts, vectors: false);
+
+    public void TransformVectors(params PointF[] pts)
+    {
+        ArgumentNullException.ThrowIfNull(pts);
+        TransformVectors(pts.AsSpan());
+    }
+
+    public void TransformVectors(params ReadOnlySpan<PointF> pts) => Map(pts, vectors: true);
+
+    public void TransformVectors(params Point[] pts)
+    {
+        ArgumentNullException.ThrowIfNull(pts);
+        TransformVectors(pts.AsSpan());
+    }
+
+    public void TransformVectors(params ReadOnlySpan<Point> pts) => Map(pts, vectors: true);
+
+    public void VectorTransformPoints(params Point[] pts)
+    {
+        ArgumentNullException.ThrowIfNull(pts);
+        VectorTransformPoints(pts.AsSpan());
+    }
+
+    public void VectorTransformPoints(params ReadOnlySpan<Point> pts) => Map(pts, vectors: true);
 
     public override bool Equals(object? obj) => obj is Matrix m && m._m == _m;
 
@@ -235,11 +274,9 @@ public sealed class Matrix : IDisposable
 
     public void Dispose() { }
 
-    private static PointF[] ToPointF(Point[] pts)
+    private static PointF[] ToPointF(Point[] plgpts)
     {
-        ArgumentNullException.ThrowIfNull(pts);
-        var r = new PointF[pts.Length];
-        for (int i = 0; i < pts.Length; i++) r[i] = pts[i];
-        return r;
+        ArgumentNullException.ThrowIfNull(plgpts);
+        return Array.ConvertAll(plgpts, static p => (PointF)p);
     }
 }

@@ -21,6 +21,29 @@ public enum MdiLayout
 [DesignerCategory("")]
 public sealed class MdiClient : Control
 {
+    private int _previousHeight;
+
+    protected override Control.ControlCollection CreateControlsInstance() => new ControlCollection(this);
+
+    public new class ControlCollection : Control.ControlCollection
+    {
+        public ControlCollection(MdiClient owner) : base(owner) { }
+
+        public override void Add(Control? value)
+        {
+            if (value != null && (value is not Form { IsMdiChild: true } child || child.MdiParent?.MdiClientArea != Owner))
+                throw new ArgumentException("An MDI client accepts only its own MDI child forms.", nameof(value));
+            base.Add(value);
+        }
+
+        public override void Remove(Control? value)
+        {
+            if (value is not Form child || child.Parent != Owner) return;
+            base.Remove(value);
+            child.DetachedFromMdiClient((MdiClient)Owner);
+        }
+    }
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -32,7 +55,7 @@ public sealed class MdiClient : Control
         set => base.BackgroundImageLayout = value;
     }
 
-    internal MdiClient()
+    public MdiClient()
     {
         SetStyle(ControlStyles.ContainerControl | ControlStyles.Selectable, true);
         SetStyle(ControlStyles.Selectable, false);
@@ -45,7 +68,13 @@ public sealed class MdiClient : Control
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Content)]
-    public new ControlCollection Controls => base.Controls;
+    public new Control.ControlCollection Controls => base.Controls;
+
+    internal override bool ShouldSerializeBackColor() => BackColor != SystemColors.AppWorkspace;
+
+    public override void ResetBackColor() => BackColor = SystemColors.AppWorkspace;
+
+    public Form[] MdiChildren => Children.ToArray();
 
     /// <summary>The child forms, front-most first (their z-order).</summary>
     internal List<Form> Children
@@ -70,17 +99,19 @@ public sealed class MdiClient : Control
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
-        // A maximised child fills whatever the client area has become.
-        foreach (var child in Children) child.OnMdiClientResized();
+        int delta = Height - _previousHeight;
+        _previousHeight = Height;
+        foreach (var child in Children) child.OnMdiClientResized(delta);
     }
 
     /// <summary>Arranges the children the way <see cref="Form.LayoutMdi"/> was asked to.</summary>
-    internal void LayoutMdi(MdiLayout value)
+    public void LayoutMdi(MdiLayout value)
     {
         var children = new List<Form>();
         foreach (var child in Children)
         {
-            if (child.VisibleOwn && child.WindowState != FormWindowState.Minimized) children.Add(child);
+            bool minimized = child.WindowState == FormWindowState.Minimized;
+            if (child.VisibleOwn && minimized == (value == MdiLayout.ArrangeIcons)) children.Add(child);
         }
         if (children.Count == 0) return;
         // Children are stored front-most first; arrange them back to front so the active one ends up on top.
@@ -114,16 +145,15 @@ public sealed class MdiClient : Control
             case MdiLayout.ArrangeIcons:
                 {
                     int x = area.X;
-                    int y = area.Bottom - Form.MdiChildCaptionHeight - 4;
+                    int y = area.Bottom;
                     foreach (var child in children)
                     {
-                        child.RestoreForLayout();
-                        child.Bounds = new Rectangle(x, y, 160, Form.MdiChildCaptionHeight + 4);
+                        child.Location = new Point(x, y - child.Height);
                         x += 164;
                         if (x + 160 > area.Right)
                         {
                             x = area.X;
-                            y -= Form.MdiChildCaptionHeight + 8;
+                            y -= child.Height + 4;
                         }
                     }
                     break;

@@ -19,7 +19,7 @@ public enum ComboBoxStyle
 /// </summary>
 [DefaultEvent("SelectedIndexChanged")]
 [DefaultProperty("Items")]
-public class ComboBox : ListControl
+public partial class ComboBox : ListControl
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -73,6 +73,11 @@ public class ComboBox : ListControl
     private FlatStyle _flatStyle = FlatStyle.Standard;
     private DrawMode _drawMode = DrawMode.Normal;
     private int _itemHeight;
+    private int _simpleHeight = 150;
+    private MeasuredItemHeights? _heights;
+    private ListBox? _simpleList;
+    private bool _syncingList;
+    private int _updateCount;
     private bool _syncingText;
     private int _maxLength;
 
@@ -88,6 +93,18 @@ public class ComboBox : ListControl
         _edit.LostFocus += (_, _) => Invalidate();
         Controls.Add(_edit);
         LayoutEdit();
+    }
+
+    public override Size MinimumSize
+    {
+        get => base.MinimumSize;
+        set => base.MinimumSize = new Size(value.Width, 0);
+    }
+
+    public override Size MaximumSize
+    {
+        get => base.MaximumSize;
+        set => base.MaximumSize = new Size(value.Width, 0);
     }
 
     protected override Size DefaultSize => new Size(121, PreferredHeight);
@@ -150,6 +167,12 @@ public class ComboBox : ListControl
     protected virtual void OnDrawItem(DrawItemEventArgs e) => DrawItem?.Invoke(this, e);
     protected virtual void OnMeasureItem(MeasureItemEventArgs e) => MeasureItem?.Invoke(this, e);
 
+    protected virtual void OnSelectedItemChanged(EventArgs e)
+    {
+        if (_simpleList != null && _selectedIndex < _simpleList.Items.Count)
+            _simpleList.SelectedIndex = _selectedIndex;
+    }
+
     protected override void OnSelectedIndexChanged(EventArgs e)
     {
         base.OnSelectedIndexChanged(e);
@@ -178,9 +201,31 @@ public class ComboBox : ListControl
         get => _style;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(ComboBoxStyle));
             if (_style == value) return;
+            if (_droppedDown) CloseDropDown(false);
             _style = value;
-            _edit.Visible = value == ComboBoxStyle.DropDown || value == ComboBoxStyle.Simple;
+            if (value == ComboBoxStyle.Simple)
+            {
+                _simpleList = CreateList();
+                if (IsHandleCreated) Height = _simpleHeight;
+                _simpleList.SelectedIndexChanged += (_, _) =>
+                {
+                    if (_syncingList || _simpleList == null || _simpleList.SelectedIndex == _selectedIndex) return;
+                    SelectedIndex = _simpleList.SelectedIndex;
+                    OnSelectionChangeCommitted(EventArgs.Empty);
+                };
+                Controls.Add(_simpleList);
+                PopulateList(_simpleList);
+            }
+            else
+            {
+                var old = _simpleList;
+                _simpleList = null;
+                old?.Dispose();
+                Height = PreferredHeight;
+            }
+            _edit.Visible = value != ComboBoxStyle.DropDownList;
             OnDropDownStyleChanged(EventArgs.Empty);
             LayoutEdit();
             Invalidate();
@@ -202,6 +247,7 @@ public class ComboBox : ListControl
             _selectedIndex = value;
             SyncTextFromSelection();
             Invalidate();
+            OnSelectedItemChanged(EventArgs.Empty);
             OnSelectedIndexChanged(EventArgs.Empty);
         }
     }
@@ -224,7 +270,7 @@ public class ComboBox : ListControl
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
     public override string Text
     {
-        get => _style == ComboBoxStyle.DropDownList ? (SelectedItem != null ? GetItemText(SelectedItem) : string.Empty) : _edit.Text;
+        get => _style == ComboBoxStyle.DropDownList ? (SelectedItem != null ? GetItemText(SelectedItem) ?? string.Empty : string.Empty) : _edit.Text;
         set
         {
             value ??= string.Empty;
@@ -357,8 +403,13 @@ public class ComboBox : ListControl
         {
             if (_sorted == value) return;
             _sorted = value;
-            if (value) _items.SortInternal();
-            Invalidate();
+            if (value)
+            {
+                object? selected = SelectedItem;
+                _items.SortInternal();
+                if (selected != null) _selectedIndex = _items.IndexOf(selected);
+            }
+            ItemsChanged();
         }
     }
 
@@ -378,7 +429,14 @@ public class ComboBox : ListControl
     public DrawMode DrawMode
     {
         get => _drawMode;
-        set { _drawMode = value; Invalidate(); }
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DrawMode));
+            if (_drawMode == value) return;
+            _drawMode = value;
+            _heights = value == DrawMode.OwnerDrawVariable ? new MeasuredItemHeights() : null;
+            ItemsChanged();
+        }
     }
 
     [Category("Behavior")]
@@ -386,11 +444,13 @@ public class ComboBox : ListControl
     [Localizable(true)]
     public int ItemHeight
     {
-        get => _itemHeight > 0 ? _itemHeight : Font.Height;
+        get => _itemHeight > 0 && _drawMode != DrawMode.Normal ? _itemHeight
+            : IsHandleCreated ? TextRenderer.ComboCellHeight(Font, live: true) : Font.Height + 2;
         set
         {
             if (value < 1) throw new ArgumentOutOfRangeException(nameof(value));
             _itemHeight = value;
+            ItemsChanged();
         }
     }
 
@@ -400,7 +460,12 @@ public class ComboBox : ListControl
     [Description("The preferred height of this control.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int PreferredHeight => Font.Height + 7;
+    public int PreferredHeight => TextRenderer.ComboCellHeight(Font, live: false) + 8;
+
+    private int EditHeight => IsHandleCreated && _drawMode == DrawMode.Normal ? ItemHeight + 8 : PreferredHeight;
+
+    public override Size GetPreferredSize(Size proposedSize) => _style == ComboBoxStyle.Simple
+        ? Size : new Size(Width, PreferredHeight + Padding.Vertical);
 
     [Category("Behavior")]
     [Description("Indicates whether the combo box should resize to avoid showing partial items.")]
@@ -430,27 +495,64 @@ public class ComboBox : ListControl
         set => _autoCompleteCustomSource = value;
     }
 
-    public void BeginUpdate() { }
+    public int GetItemHeight(int index)
+    {
+        if (_heights == null) return ItemHeight;
+        if ((uint)index >= (uint)_items.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        if (!_heights.Complete(_items.Count)) _heights.Measure(_items.Count, ItemHeight, OnMeasureItem);
+        return _heights?.Complete(_items.Count) == true ? _heights.Height(index) : ItemHeight;
+    }
 
-    public void EndUpdate() => Invalidate();
+    protected virtual void AddItemsCore(object[]? value)
+    {
+        if (value != null) _items.AddRange(value);
+    }
+
+    public void BeginUpdate() => _updateCount++;
+
+    public void EndUpdate()
+    {
+        if (_updateCount > 0) _updateCount--;
+        if (_updateCount == 0) UpdateList();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        Height = _style == ComboBoxStyle.Simple ? _simpleHeight : EditHeight;
+        base.OnHandleCreated(e);
+    }
+
+    protected override void OnCreateControl()
+    {
+        base.OnCreateControl();
+        UpdateList();
+    }
+
+    private void UpdateList()
+    {
+        if (Created || MeasureItem != null) _heights?.Measure(_items.Count, ItemHeight, OnMeasureItem);
+        if (_simpleList != null && !_syncingList) PopulateList(_simpleList);
+        Invalidate();
+    }
 
     // --- items ---------------------------------------------------------------------
 
-    internal void ItemsChanged()
+    internal void ItemsChanged(int first = 0)
     {
+        _heights?.Invalidate(first);
         if (_selectedIndex >= _items.Count)
         {
             _selectedIndex = -1;
             SyncTextFromSelection();
         }
-        Invalidate();
+        if (_updateCount == 0) UpdateList();
     }
 
     /// <summary>The items of the data source; the selection takes the data source's position (WinForms).</summary>
-    protected override void SetItemsCore(IList items)
+    protected override void SetItemsCore(IList value)
     {
-        ArgumentNullException.ThrowIfNull(items);
-        _items.SetFromDataSource(items);
+        ArgumentNullException.ThrowIfNull(value);
+        _items.SetFromDataSource(value);
         if (DataManager != null)
         {
             _selectedIndex = DataManager.Position < _items.Count ? DataManager.Position : -1;
@@ -515,7 +617,7 @@ public class ComboBox : ListControl
         for (int n = 0; n < _items.Count; n++)
         {
             int i = (startIndex + 1 + n) % _items.Count;
-            if (GetItemText(_items[i]).StartsWith(s, StringComparison.CurrentCultureIgnoreCase)) return i;
+            if ((GetItemText(_items[i]) ?? string.Empty).StartsWith(s, StringComparison.CurrentCultureIgnoreCase)) return i;
         }
         return -1;
     }
@@ -536,7 +638,7 @@ public class ComboBox : ListControl
     private void SyncTextFromSelection()
     {
         _syncingText = true;
-        _edit.Text = SelectedItem != null ? GetItemText(SelectedItem) : string.Empty;
+        _edit.Text = SelectedItem != null ? GetItemText(SelectedItem) ?? string.Empty : string.Empty;
         _edit.SelectAll();
         _syncingText = false;
         OnTextChanged(EventArgs.Empty);
@@ -551,6 +653,7 @@ public class ComboBox : ListControl
         {
             _selectedIndex = i;
             Invalidate();
+            OnSelectedItemChanged(EventArgs.Empty);
             OnSelectedIndexChanged(EventArgs.Empty);
         }
         OnTextUpdate(EventArgs.Empty);
@@ -561,9 +664,11 @@ public class ComboBox : ListControl
 
     // --- geometry ------------------------------------------------------------------
 
-    private Rectangle ButtonRectangle => new Rectangle(Width - 1 - ButtonWidth, 1, ButtonWidth, Math.Max(0, Height - 2));
+    private Rectangle ButtonRectangle => _style == ComboBoxStyle.Simple ? Rectangle.Empty : new Rectangle(Width - 1 - ButtonWidth, 1, ButtonWidth, Math.Max(0, Height - 2));
 
-    private Rectangle TextRectangle => new Rectangle(1, 1, Math.Max(0, Width - 2 - ButtonWidth), Math.Max(0, Height - 2));
+    private Rectangle TextRectangle => _style == ComboBoxStyle.Simple
+        ? new Rectangle(1, 1, Math.Max(0, Width - 2), PreferredHeight - 2)
+        : new Rectangle(1, 1, Math.Max(0, Width - 2 - ButtonWidth), Math.Max(0, Height - 2));
 
     private void LayoutEdit()
     {
@@ -572,6 +677,8 @@ public class ComboBox : ListControl
         int h = _edit.PreferredHeight;
         _edit.Bounds = new Rectangle(r.X + 2, r.Y + Math.Max(0, (r.Height - h) / 2), Math.Max(0, r.Width - 3), h);
         _edit.Visible = _style != ComboBoxStyle.DropDownList;
+        if (_simpleList != null)
+            _simpleList.Bounds = new Rectangle(0, PreferredHeight, Width, Math.Max(0, Height - PreferredHeight));
     }
 
     protected override void OnResize(EventArgs e)
@@ -584,28 +691,64 @@ public class ComboBox : ListControl
     {
         base.OnFontChanged(e);
         _edit.Font = Font;
-        if (Height != PreferredHeight && _style != ComboBoxStyle.Simple) Height = PreferredHeight;
+        _heights?.Invalidate();
+        if (IsHandleCreated && _style != ComboBoxStyle.Simple) Height = EditHeight;
         LayoutEdit();
     }
 
     protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
     {
-        if (_style != ComboBoxStyle.Simple) height = PreferredHeight;
+        if (_style != ComboBoxStyle.Simple) height = EditHeight;
+        else if ((specified & BoundsSpecified.Height) != 0) _simpleHeight = height;
         base.SetBoundsCore(x, y, width, height, specified);
     }
 
     // --- drop-down -----------------------------------------------------------------
 
+    private ListBox CreateList()
+    {
+        var list = new ListBox { BorderStyle = BorderStyle.FixedSingle, TabStop = false };
+        list.MeasureItem += (_, e) =>
+        {
+            if ((uint)e.Index < (uint)_items.Count) e.ItemHeight = GetItemHeight(e.Index);
+        };
+        list.DrawItem += (_, e) => OnDrawItem(e);
+        return list;
+    }
+
+    private void PopulateList(ListBox list)
+    {
+        _syncingList = true;
+        list.BeginUpdate();
+        try
+        {
+            list.Items.Clear();
+            list.Font = Font;
+            list.DrawMode = _drawMode;
+            list.ItemHeight = Math.Clamp(ItemHeight, 1, 255);
+            list.DisplayMember = DisplayMember;
+            foreach (var item in _items) list.Items.Add(item);
+            list.SelectedIndex = _selectedIndex >= 0 && _selectedIndex < list.Items.Count ? _selectedIndex : -1;
+        }
+        finally
+        {
+            _syncingList = false;
+            list.EndUpdate();
+        }
+    }
+
     private void ShowDropDown()
     {
-        if (_droppedDown) return;
+        if (_droppedDown || _style == ComboBoxStyle.Simple) return;
         var form = FindForm();
         if (form == null || !form.IsWindowCreated) return;
         OnDropDown(EventArgs.Empty);
         _popup ??= new DropDownPopup(this);
         _popup.Populate();
         int rows = Math.Max(1, Math.Min(_items.Count, _maxDropDownItems));
-        int height = IntegralHeight ? rows * ItemHeight + 2 : Math.Min(_dropDownHeight, rows * ItemHeight + 2);
+        long content = 2L;
+        for (int i = 0; i < rows; i++) content += _items.Count == 0 ? ItemHeight : GetItemHeight(i);
+        int height = (int)Math.Min(IntegralHeight ? int.MaxValue : _dropDownHeight, content);
         var screen = PointToScreen(new Point(0, Height));
         _droppedDown = true;
         _popup.ShowAt(this, screen, new Size(DropDownWidth, height));
@@ -843,7 +986,8 @@ public class ComboBox : ListControl
             }
         }
 
-        PaintButton(g, ButtonRectangle, enabled);
+        if (_style == ComboBoxStyle.Simple) rect.Height = Math.Min(PreferredHeight, Height);
+        else PaintButton(g, ButtonRectangle, enabled);
 
         var border = !enabled ? Theme.ButtonBorderDisabled : focusWithin || _droppedDown ? Theme.WindowBorderFocused : MouseIsOverBox ? Theme.CheckBorder : Theme.WindowBorder;
         using (var pen = new Pen(border)) g.DrawRectangle(pen, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
@@ -890,7 +1034,8 @@ public class ComboBox : ListControl
         public DropDownPopup(ComboBox owner)
         {
             _owner = owner;
-            _list = new ListBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, TabStop = false };
+            _list = owner.CreateList();
+            _list.Dock = DockStyle.Fill;
             _list.MouseMove += (_, e) =>
             {
                 int i = _list.IndexFromPoint(e.Location);
@@ -907,18 +1052,7 @@ public class ComboBox : ListControl
 
         public int HighlightedIndex => _list.SelectedIndex;
 
-        public void Populate()
-        {
-            _list.Font = _owner.Font;
-            _list.ItemHeight = _owner.ItemHeight;
-            _list.BeginUpdate();
-            _list.Items.Clear();
-            foreach (var item in _owner._items) _list.Items.Add(item);
-            _list.EndUpdate();
-            _list.DisplayMember = _owner.DisplayMember;
-            if (_owner._selectedIndex >= 0 && _owner._selectedIndex < _list.Items.Count) _list.SelectedIndex = _owner._selectedIndex;
-            else _list.SelectedIndex = -1;
-        }
+        public void Populate() => _owner.PopulateList(_list);
 
         public void Navigate(Keys key)
         {
@@ -958,7 +1092,7 @@ public class ComboBox : ListControl
         public int Count => _items.Count;
         public bool IsReadOnly => false;
 
-        public object this[int index]
+        public virtual object this[int index]
         {
             get => _items[index];
             set
@@ -973,7 +1107,7 @@ public class ComboBox : ListControl
             ArgumentNullException.ThrowIfNull(value);
             _items[index] = value;
             if (index == _owner._selectedIndex) _owner.SyncTextFromSelection();
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
         }
 
         internal object[] ToArray() => _items.ToArray();
@@ -989,28 +1123,33 @@ public class ComboBox : ListControl
                 var text = _owner.GetItemText(item);
                 while (index < _items.Count && string.Compare(_owner.GetItemText(_items[index]), text, StringComparison.CurrentCultureIgnoreCase) <= 0) index++;
                 _items.Insert(index, item);
+                if (_owner._selectedIndex >= index) _owner._selectedIndex++;
             }
             else
             {
                 _items.Add(item);
                 index = _items.Count - 1;
             }
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
             return index;
         }
 
         void ICollection<object>.Add(object item) => Add(item);
 
-        public void AddRange(object[] items)
+        public void AddRange(params object[] items)
         {
             ArgumentNullException.ThrowIfNull(items);
-            foreach (var i in items) Add(i);
+            _owner.BeginUpdate();
+            try { foreach (var i in items) Add(i); }
+            finally { _owner.EndUpdate(); }
         }
 
         public void AddRange(IEnumerable<object> items)
         {
             ArgumentNullException.ThrowIfNull(items);
-            foreach (var i in items) Add(i);
+            _owner.BeginUpdate();
+            try { foreach (var i in items) Add(i); }
+            finally { _owner.EndUpdate(); }
         }
 
         public void Insert(int index, object item)
@@ -1019,7 +1158,8 @@ public class ComboBox : ListControl
             ArgumentNullException.ThrowIfNull(item);
             if (_owner._sorted) { Add(item); return; }
             _items.Insert(index, item);
-            _owner.ItemsChanged();
+            if (_owner._selectedIndex >= index) _owner._selectedIndex++;
+            _owner.ItemsChanged(index);
         }
 
         public void Clear()
@@ -1034,7 +1174,10 @@ public class ComboBox : ListControl
         public bool Contains(object value) => _items.Contains(value);
         public int IndexOf(object value) => _items.IndexOf(value);
 
-        public bool Remove(object value)
+        public void Remove(object value) => RemoveCore(value);
+        bool ICollection<object>.Remove(object value) => RemoveCore(value);
+
+        private bool RemoveCore(object value)
         {
             int i = _items.IndexOf(value);
             if (i < 0) return false;
@@ -1048,12 +1191,12 @@ public class ComboBox : ListControl
             _items.RemoveAt(index);
             if (_owner._selectedIndex == index) { _owner._selectedIndex = -1; _owner.SyncTextFromSelection(); }
             else if (_owner._selectedIndex > index) _owner._selectedIndex--;
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
         }
 
         public void CopyTo(object[] destination, int arrayIndex) => _items.CopyTo(destination, arrayIndex);
-        public IEnumerator<object> GetEnumerator() => _items.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _items.GetEnumerator();
+        public IEnumerator GetEnumerator() => ((IEnumerable<object>)this).GetEnumerator();
+        IEnumerator<object> IEnumerable<object>.GetEnumerator() => _items.GetEnumerator();
 
         internal void SortInternal() => _items.Sort((a, b) => string.Compare(_owner.GetItemText(a), _owner.GetItemText(b), StringComparison.CurrentCultureIgnoreCase));
 

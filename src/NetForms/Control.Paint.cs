@@ -102,6 +102,8 @@ public partial class Control
     [ThreadStatic]
     private static bool t_printing;
 
+    internal static bool IsPrinting => t_printing;
+
     /// <summary>
     /// Paints the control into a device that is not its window (WM_PRINTCLIENT): <see cref="DrawToBitmap"/> goes
     /// through it. As in WinForms, the background and then <see cref="OnPaint"/>; override it to print differently.

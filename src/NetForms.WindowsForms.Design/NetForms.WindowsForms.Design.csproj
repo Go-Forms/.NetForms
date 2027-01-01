@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>System.Windows.Forms.Design</AssemblyName>
+    <AssemblyVersion>10.0.0.0</AssemblyVersion>
+    <RootNamespace>System.Windows.Forms.Design</RootNamespace>
+    <IsPackable>true</IsPackable>
+    <PackageId>NetForms.WindowsForms.Design</PackageId>
+    <Description>Design-time components, editors and services for NetForms applications and designer extensions.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../NetForms/NetForms.csproj" />
+    <PackageReference Include="System.CodeDom" />
+  </ItemGroup>
+</Project>

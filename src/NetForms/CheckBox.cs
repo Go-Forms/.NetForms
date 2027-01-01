@@ -19,10 +19,9 @@ public enum Appearance
 
 [DefaultEvent("CheckedChanged")]
 [DefaultProperty("Checked")]
-public class CheckBox : ButtonBase
+public partial class CheckBox : ButtonBase
 {
     internal const int BoxSize = 13;
-    internal const int BoxTextGap = 3;
 
     private CheckState _checkState = CheckState.Unchecked;
     private ContentAlignment _checkAlign = ContentAlignment.MiddleLeft;
@@ -70,12 +69,15 @@ public class CheckBox : ButtonBase
         get => _checkState;
         set
         {
+            if (value is < CheckState.Unchecked or > CheckState.Indeterminate)
+                throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(CheckState));
             if (_checkState == value) return;
             bool oldChecked = Checked;
             _checkState = value;
             Invalidate();
             if (oldChecked != Checked) OnCheckedChanged(EventArgs.Empty);
             OnCheckStateChanged(EventArgs.Empty);
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
         }
     }
 
@@ -109,6 +111,7 @@ public class CheckBox : ButtonBase
         {
             if (_checkAlign == value) return;
             _checkAlign = value;
+            AdjustSizeToPreferred();
             Invalidate();
         }
     }
@@ -124,6 +127,7 @@ public class CheckBox : ButtonBase
         {
             if (_appearance == value) return;
             _appearance = value;
+            AdjustSizeToPreferred();
             OnAppearanceChanged(EventArgs.Empty);
             Invalidate();
         }
@@ -147,41 +151,9 @@ public class CheckBox : ButtonBase
         base.OnClick(e);
     }
 
-    public override Size GetPreferredSize(Size proposedSize)
-    {
-        var text = TextRenderer.MeasureText(Text, Font, proposedSize, CreateTextFormatFlags() & ~TextFormatFlags.WordBreak);
-        if (_appearance == Appearance.Button) return base.GetPreferredSize(proposedSize);
-        // WinForms (visual styles, TextRenderer): the measured text + 19 across (box, its padding and the
-        // gap) and + 4 down; no text: the box alone, 15x14. Checked against WinForms (decision 110):
-        // "Check me" 79x19, "checkBox1" 83x19 as VS writes it.
-        if (string.IsNullOrEmpty(Text)) return new Size(15 + Padding.Horizontal, 14 + Padding.Vertical);
-        return new Size(text.Width + 19 + Padding.Horizontal, text.Height + 4 + Padding.Vertical);
-    }
-
-    /// <summary>Where the box sits for the current CheckAlign.</summary>
-    internal Rectangle BoxRectangle(Rectangle client)
-    {
-        int x = _checkAlign switch
-        {
-            ContentAlignment.TopCenter or ContentAlignment.MiddleCenter or ContentAlignment.BottomCenter => client.X + (client.Width - BoxSize) / 2,
-            ContentAlignment.TopRight or ContentAlignment.MiddleRight or ContentAlignment.BottomRight => client.Right - BoxSize,
-            _ => client.X,
-        };
-        int y = _checkAlign switch
-        {
-            ContentAlignment.TopLeft or ContentAlignment.TopCenter or ContentAlignment.TopRight => client.Y,
-            ContentAlignment.BottomLeft or ContentAlignment.BottomCenter or ContentAlignment.BottomRight => client.Bottom - BoxSize,
-            _ => client.Y + (client.Height - BoxSize) / 2,
-        };
-        return new Rectangle(x, y, BoxSize, BoxSize);
-    }
-
-    internal Rectangle TextRectangle(Rectangle client, Rectangle box)
-    {
-        bool boxOnRight = _checkAlign is ContentAlignment.TopRight or ContentAlignment.MiddleRight or ContentAlignment.BottomRight;
-        if (boxOnRight) return new Rectangle(client.X, client.Y, Math.Max(0, client.Width - BoxSize - BoxTextGap), client.Height);
-        return new Rectangle(box.Right + BoxTextGap, client.Y, Math.Max(0, client.Right - box.Right - BoxTextGap), client.Height);
-    }
+    public override Size GetPreferredSize(Size proposedSize) => _appearance == Appearance.Button
+        ? base.GetPreferredSize(proposedSize)
+        : MeasureCheck(proposedSize, _checkAlign, radio: false);
 
     protected override void OnPaint(PaintEventArgs pevent)
     {
@@ -194,20 +166,21 @@ public class CheckBox : ButtonBase
         var g = pevent.Graphics;
         var pad = Padding;
         var client = new Rectangle(pad.Left, pad.Top, Math.Max(0, Width - pad.Horizontal), Math.Max(0, Height - pad.Vertical));
-        var box = BoxRectangle(client);
+        var alignment = RtlTranslateContent(_checkAlign);
+        var box = Align(client, new Size(BoxSize, BoxSize), alignment);
         bool enabled = Enabled;
         bool pressed = enabled && IsPressedVisual;
         bool hot = enabled && MouseIsOver;
 
         PaintBox(g, box, _checkState, enabled, hot, pressed, FlatStyle == FlatStyle.Flat, ForeColor);
 
-        var textRect = TextRectangle(client, box);
+        var textRect = DrawButtonImage(g, CheckContentRectangle(client, box, alignment), BackColor);
         var color = enabled ? ForeColor : Theme.DisabledText;
-        TextRenderer.DrawText(g, Text, Font, textRect, color, CreateTextFormatFlags() | TextFormatFlags.NoPadding);
+        CompatibleText.Draw(g, Text, Font, textRect, color, CreateTextFormatFlags() | TextFormatFlags.NoPadding, UseCompatibleTextRendering);
 
         if (Focused && ShowFocusCues && !string.IsNullOrEmpty(Text))
         {
-            var textSize = TextRenderer.MeasureText(Text, Font, textRect.Size, CreateTextFormatFlags() | TextFormatFlags.NoPadding);
+            var textSize = MeasureFocusText(textRect.Size);
             var focus = new Rectangle(textRect.X - 1, textRect.Y + (textRect.Height - textSize.Height) / 2 - 1, Math.Min(textRect.Width, textSize.Width) + 2, textSize.Height + 2);
             ControlPaint.DrawFocusRectangle(g, focus, ForeColor, BackColor);
         }
@@ -247,7 +220,7 @@ public class CheckBox : ButtonBase
         using (var b = new SolidBrush(face)) g.FillRectangle(b, rect);
         using (var p = new Pen(border)) g.DrawRectangle(p, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
         var color = enabled ? ForeColor : Theme.DisabledText;
-        TextRenderer.DrawText(g, Text, Font, rect, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        CompatibleText.Draw(g, Text, Font, DrawButtonImage(g, rect, face), color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, UseCompatibleTextRendering);
         base.OnPaint(pevent);
     }
 

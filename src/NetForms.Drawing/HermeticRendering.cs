@@ -30,8 +30,14 @@ internal static class HermeticRendering
     public static string[]? FallbackFontFiles { get; set; }
 
     /// <summary>The color that is painted for <paramref name="color"/>: a system color through the palette.</summary>
-    public static Color Resolve(Color color) =>
-        color.IsSystemColor && Palette != null && Palette.TryGetValue(color.ToKnownColor(), out var fixedColor) ? fixedColor : color;
+    public static Color Resolve(Color color)
+    {
+        if (!color.IsSystemColor || Palette is not { } palette) return color;
+#pragma warning disable SYSLIB5002 // A fixed light palette must not override the .NET dark palette.
+        if (SystemColors.UseAlternativeColorSet && ReferenceEquals(palette, WindowsDefaultPalette)) return color;
+#pragma warning restore SYSLIB5002
+        return palette.TryGetValue(color.ToKnownColor(), out var fixedColor) ? fixedColor : color;
+    }
 
     /// <summary>
     /// The default light palette of Windows 10 and 11, as GetSysColor reports it - what a WinForms user

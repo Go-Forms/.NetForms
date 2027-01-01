@@ -228,7 +228,9 @@ public class TreeViewCompletionTests
     {
         var node = new SerializableNode { Text = "Root", Name = "r", ImageKey = "folder", ToolTipText = "tip", Checked = true, Tag = "data" };
         node.Nodes.Add("child");
+#pragma warning disable SYSLIB0050 // Inspect the ISerializable contract without using a formatter to load data.
         var info = new SerializationInfo(typeof(TreeNode), new FormatterConverter());
+#pragma warning restore SYSLIB0050
         node.Write(info);
         var back = new SerializableNode(info, default);
         Assert.Equal(("Root", "r", "folder", "tip", true, "data"), (back.Text, back.Name, back.ImageKey, back.ToolTipText, back.Checked, back.Tag));

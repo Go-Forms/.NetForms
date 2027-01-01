@@ -79,9 +79,46 @@ public class DockLayoutGoldenTests
         new Child("loose", DockStyle.None, 20, 20, 80, 25, 20, 20, 80, 25));
 
     [Fact]
-    public void ADockBiggerThanTheClientClampsToNothingLeft() => Run(200, 100,
-        new Child("huge", DockStyle.Left, 0, 0, 300, 0, 0, 0, 300, 100),
-        new Child("body", DockStyle.Fill, 0, 0, 10, 10, 300, 0, 0, 100));
+    public void ADockBiggerThanTheClientClampsToZeroWhenCreated()
+    {
+        using var parent = new Panel { Size = new Size(200, 100) };
+        var body = new Control { Dock = DockStyle.Fill };
+        parent.Controls.Add(body);
+        parent.Controls.Add(new Control { Dock = DockStyle.Left, Width = 300 });
+        Assert.Equal(new Rectangle(300, 0, -100, 100), body.Bounds);
+        Rectangle? created = null;
+        body.HandleCreated += (_, _) => created = body.Bounds;
+        parent.CreateControl();
+        Assert.Equal(new Rectangle(300, 0, 0, 100), created);
+        Assert.Equal(new Rectangle(300, 0, 0, 100), body.Bounds);
+        parent.Width = 500;
+        Assert.Equal(new Rectangle(300, 0, 200, 100), body.Bounds);
+        parent.Width = 200;
+        Assert.Equal(0, body.Width);
+
+        using var constrained = new Control { Size = new Size(-15, -20) };
+        Assert.Equal(new Size(-15, -20), constrained.Size);
+        constrained.MaximumSize = new Size(128, 0);
+        constrained.Width = -14;
+        Assert.Equal(Size.Empty, constrained.Size);
+    }
+
+    [Fact]
+    public void NonemptyLimitsApplyImmediatelyAndZeroAxesRemainResizable()
+    {
+        using var c = new Control { Size = new Size(220, 120), MaximumSize = new Size(128, 0) };
+        Assert.Equal(new Size(128, 0), c.Size);
+        c.Size = new Size(250, 132);
+        Assert.Equal(new Size(128, 132), c.Size);
+        c.MinimumSize = new Size(150, 160);
+        Assert.Equal(new Size(150, 160), c.Size);
+        c.MaximumSize = new Size(50, 100);
+        Assert.Equal(new Size(150, 160), c.Size);
+        c.MinimumSize = Size.Empty;
+        Assert.Equal(new Size(150, 160), c.Size);
+        c.Size = new Size(220, 220);
+        Assert.Equal(new Size(50, 100), c.Size);
+    }
 
     [Fact]
     public void ReverseZOrderIsTheDockingOrder()

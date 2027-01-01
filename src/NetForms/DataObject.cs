@@ -77,7 +77,7 @@ public static class DataObjectExtensions
 /// autoConvert (Text/UnicodeText/System.String are one, FileDrop answers FileName/FileNameW, a Bitmap answers
 /// System.Drawing.Bitmap), or a wrapper around another <see cref="IDataObject"/>.
 /// </summary>
-public class DataObject : ITypedDataObject
+public partial class DataObject : ITypedDataObject
 {
     private readonly IDataObject? _inner;
     private readonly List<(string Format, object? Data, bool AutoConvert)> _entries = new();
@@ -90,6 +90,7 @@ public class DataObject : ITypedDataObject
     {
         if (data is IDataObject inner && data is not DataObject) _inner = inner;
         else if (data is DataObject other) _inner = other;
+        else if (data is System.Runtime.InteropServices.ComTypes.IDataObject native) _inner = new OleSource(native);
         else SetData(data);
     }
 
@@ -106,9 +107,9 @@ public class DataObject : ITypedDataObject
     /// <summary>The formats <paramref name="format"/> can be read as (itself first), as WinForms' GetMappedFormats.</summary>
     private static string[] Mapped(string format)
     {
-        if (format is DataFormats.Text or DataFormats.UnicodeText or DataFormats.StringFormat)
-            return [format, DataFormats.StringFormat, DataFormats.UnicodeText, DataFormats.Text];
-        if (format is DataFormats.FileDrop or "FileName" or "FileNameW")
+        if (IsText(format))
+            return [format, DataFormats.StringFormat, DataFormats.Text, DataFormats.UnicodeText];
+        if (format == DataFormats.FileDrop || format is "FileName" or "FileNameW")
             return [format, DataFormats.FileDrop, "FileNameW", "FileName"];
         if (format == DataFormats.Bitmap || format == typeof(Bitmap).FullName)
             return [format, typeof(Bitmap).FullName!, DataFormats.Bitmap];
@@ -116,7 +117,7 @@ public class DataObject : ITypedDataObject
     }
 
     /// <summary>The text formats are one another however they were put, as the OS synthesizes them.</summary>
-    private static bool IsText(string format) => format is DataFormats.Text or DataFormats.UnicodeText or DataFormats.StringFormat;
+    private static bool IsText(string format) => format == DataFormats.Text || format == DataFormats.UnicodeText || format == DataFormats.StringFormat;
 
     private static object? Convert(string asked, object? stored)
     {
@@ -177,7 +178,7 @@ public class DataObject : ITypedDataObject
         foreach (var (format, _, convert) in _entries)
         {
             if (!result.Contains(format)) result.Add(format);
-            if (!autoConvert || !convert && !IsText(format)) continue;
+            if (!autoConvert || !convert) continue;
             foreach (var mapped in Mapped(format)) if (!result.Contains(mapped)) result.Add(mapped);
         }
         return result.ToArray();
@@ -279,15 +280,25 @@ public class DataObject : ITypedDataObject
                 return true;
             case JsonData json:
                 // Another type than the one put: go through the JSON, as a receiving process would.
-                data = JsonSerializer.Deserialize<T>(json.Json);
-                return data != null;
+                try { data = JsonSerializer.Deserialize<T>(json.Json); return data != null; }
+                catch (Exception ex) when (ex is JsonException or NotSupportedException) { return false; }
+            case MemoryStream stream:
+                // Custom formats arrive as raw bytes from the OS. Interpret them
+                // only as JSON for the concrete type requested by the caller.
+                try
+                {
+                    ReadOnlySpan<byte> buffer = stream.ToArray();
+                    data = JsonSerializer.Deserialize<T>(buffer.TrimEnd((byte)0));
+                    return data != null;
+                }
+                catch (Exception ex) when (ex is JsonException or NotSupportedException) { return false; }
             case string text when typeof(T) != typeof(string) && text.Length > 0 && text[0] is '{' or '[':
                 try
                 {
                     data = JsonSerializer.Deserialize<T>(text);
                     return data != null;
                 }
-                catch (JsonException)
+                catch (Exception ex) when (ex is JsonException or NotSupportedException)
                 {
                     return false;
                 }
@@ -309,8 +320,7 @@ public class DataObject : ITypedDataObject
     public virtual bool ContainsText(TextDataFormat format)
     {
         if (!Enum.IsDefined(format)) throw new InvalidEnumArgumentException(nameof(format), (int)format, typeof(TextDataFormat));
-        return GetDataPresent(ConvertToDataFormats(format), autoConvert: false)
-            || format is TextDataFormat.Text or TextDataFormat.UnicodeText && GetDataPresent(DataFormats.UnicodeText, autoConvert: true);
+        return GetDataPresent(ConvertToDataFormats(format), autoConvert: false);
     }
 
     public virtual Stream? GetAudioStream() => GetData(DataFormats.WaveAudio, autoConvert: false) as Stream;
@@ -329,8 +339,7 @@ public class DataObject : ITypedDataObject
     public virtual string GetText(TextDataFormat format)
     {
         if (!Enum.IsDefined(format)) throw new InvalidEnumArgumentException(nameof(format), (int)format, typeof(TextDataFormat));
-        var autoConvert = format is TextDataFormat.Text or TextDataFormat.UnicodeText;
-        return GetData(ConvertToDataFormats(format), autoConvert) as string ?? string.Empty;
+        return GetData(ConvertToDataFormats(format), autoConvert: false) as string ?? string.Empty;
     }
 
     public virtual void SetAudio(byte[] audioBytes) => SetAudio(new MemoryStream(audioBytes ?? throw new ArgumentNullException(nameof(audioBytes))));
@@ -356,9 +365,9 @@ public class DataObject : ITypedDataObject
         SetData(ConvertToDataFormats(format), autoConvert: false, textData);
     }
 
-    private static string ConvertToDataFormats(TextDataFormat format) => format switch
+    internal static string ConvertToDataFormats(TextDataFormat format) => format switch
     {
-        TextDataFormat.Text => DataFormats.Text,
+        TextDataFormat.Text => DataFormats.UnicodeText,
         TextDataFormat.Rtf => DataFormats.Rtf,
         TextDataFormat.Html => DataFormats.Html,
         TextDataFormat.CommaSeparatedValue => DataFormats.CommaSeparatedValue,

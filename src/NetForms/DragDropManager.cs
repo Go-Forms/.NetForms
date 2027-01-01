@@ -45,14 +45,15 @@ internal static class DragDropManager
     }
 
     /// <summary>Control.DoDragDrop: run the drag and return the effect the drop target chose (None if cancelled).</summary>
-    internal static DragDropEffects DoDragDrop(Control source, object data, DragDropEffects allowedEffects)
+    internal static DragDropEffects DoDragDrop(Control source, object data, DragDropEffects allowedEffects, ToolStripItem? item = null)
     {
         ArgumentNullException.ThrowIfNull(data);
+        Application.RequireMessageLoop("DoDragDrop");
         // One drag at a time, as OLE: DoDragDrop from inside a drag event returns at once.
         if (s_current != null) return DragDropEffects.None;
 
         var dataObject = data as IDataObject ?? new DataObject(data);
-        var session = new Session(source, dataObject, allowedEffects, Form.PressedButtons);
+        var session = new Session(source, dataObject, allowedEffects, Form.PressedButtons, item);
         s_current = session;
         try
         {
@@ -109,7 +110,7 @@ internal static class DragDropManager
     // --- target lookup ----------------------------------------------------------------------------------
 
     /// <summary>The drop target under a screen point: the deepest control there that has AllowDrop, or its nearest such parent.</summary>
-    internal static Control? TargetAt(Point screenPoint)
+    internal static IDropTarget? TargetAt(Point screenPoint)
     {
         foreach (var form in FormsTopFirst())
         {
@@ -119,7 +120,7 @@ internal static class DragDropManager
         return null;
     }
 
-    private static Control? TargetIn(Form form, Point screenPoint, out bool onForm)
+    private static IDropTarget? TargetIn(Form form, Point screenPoint, out bool onForm)
     {
         var origin = form.WindowLocation;
         var p = new Point(screenPoint.X - origin.X, screenPoint.Y - origin.Y);
@@ -127,7 +128,9 @@ internal static class DragDropManager
         if (!onForm) return null;
         for (Control? c = form.HitTest(p); c != null; c = c.Parent)
         {
-            if (c.AllowDrop) return c;
+            if (c is ToolStrip strip && strip.GetItemAt(strip.PointToClient(screenPoint)) is { AllowDrop: true, Enabled: true } item)
+                return item;
+            if (c.AllowDrop || c is WebBrowser { AllowWebBrowserDrop: true }) return c;
         }
         return null;
     }
@@ -155,12 +158,14 @@ internal static class DragDropManager
         private readonly IDataObject _data;
         private readonly DragDropEffects _allowed;
         private readonly MouseButtons _dragButtons;
-        private Control? _target;
+        private IDropTarget? _target;
+        private readonly ToolStripItem? _sourceItem;
         private DragDropEffects _lastEffect;
 
-        public Session(Control source, IDataObject data, DragDropEffects allowed, MouseButtons dragButtons)
+        public Session(Control source, IDataObject data, DragDropEffects allowed, MouseButtons dragButtons, ToolStripItem? item)
         {
             _source = source;
+            _sourceItem = item;
             _data = data;
             _allowed = allowed;
             _dragButtons = dragButtons;
@@ -185,7 +190,8 @@ internal static class DragDropManager
                 : (buttons & _dragButtons) == 0 ? DragAction.Drop
                 : DragAction.Continue;
             var query = new QueryContinueDragEventArgs(keyState, escapePressed, action);
-            _source.RaiseQueryContinueDrag(query);
+            if (_sourceItem != null) _sourceItem.RaiseQueryContinueDrag(query);
+            else _source.RaiseQueryContinueDrag(query);
             switch (query.Action)
             {
                 case DragAction.Cancel:
@@ -200,26 +206,27 @@ internal static class DragDropManager
             var target = TargetAt(screenPoint);
             if (target != _target)
             {
-                if (_target != null) _target.RaiseDragLeave(EventArgs.Empty);
+                if (_target != null) _target.OnDragLeave(EventArgs.Empty);
                 _target = target;
                 _lastEffect = DragDropEffects.None;
                 if (target != null)
                 {
                     var enter = new DragEventArgs(_data, keyState, screenPoint.X, screenPoint.Y, _allowed, DragDropEffects.None);
-                    target.RaiseDragEnter(enter);
+                    target.OnDragEnter(enter);
                     _lastEffect = enter.Effect & _allowed;
                 }
             }
             else if (target != null)
             {
                 var over = new DragEventArgs(_data, keyState, screenPoint.X, screenPoint.Y, _allowed, _lastEffect);
-                target.RaiseDragOver(over);
+                target.OnDragOver(over);
                 _lastEffect = over.Effect & _allowed;
             }
 
             // IDropSource.GiveFeedback: the source may draw its own cursor, else the standard drag cursors show.
             var feedback = new GiveFeedbackEventArgs(_target != null ? _lastEffect : DragDropEffects.None, useDefaultCursors: true);
-            _source.RaiseGiveFeedback(feedback);
+            if (_sourceItem != null) _sourceItem.RaiseGiveFeedback(feedback);
+            else _source.RaiseGiveFeedback(feedback);
             if (feedback.UseDefaultCursors) ShowCursor(DefaultCursor(feedback.Effect));
         }
 
@@ -241,17 +248,17 @@ internal static class DragDropManager
             if (target != null && _lastEffect != DragDropEffects.None)
             {
                 var drop = new DragEventArgs(_data, keyState, screenPoint.X, screenPoint.Y, _allowed, _lastEffect);
-                target.RaiseDragDrop(drop);
+                target.OnDragDrop(drop);
                 Finish(drop.Effect & _allowed);
                 return;
             }
-            target?.RaiseDragLeave(EventArgs.Empty);
+            target?.OnDragLeave(EventArgs.Empty);
             Finish(DragDropEffects.None);
         }
 
         public void Cancel()
         {
-            _target?.RaiseDragLeave(EventArgs.Empty);
+            _target?.OnDragLeave(EventArgs.Empty);
             Finish(DragDropEffects.None);
         }
 
@@ -267,7 +274,7 @@ internal static class DragDropManager
 
     // --- drags from other applications ---------------------------------------------------------------------
 
-    private static Control? s_externalTarget;
+    private static IDropTarget? s_externalTarget;
     private static DragDropEffects s_externalEffect;
     private static IDataObject? s_externalData;
 
@@ -280,20 +287,20 @@ internal static class DragDropManager
         int keyState = KeyState(MouseButtons.Left, modifiers);
         if (target != s_externalTarget)
         {
-            s_externalTarget?.RaiseDragLeave(EventArgs.Empty);
+            s_externalTarget?.OnDragLeave(EventArgs.Empty);
             s_externalTarget = target;
             s_externalEffect = DragDropEffects.None;
             if (target != null)
             {
                 var e = new DragEventArgs(s_externalData, keyState, screen.X, screen.Y, allowed, DragDropEffects.None);
-                target.RaiseDragEnter(e);
+                target.OnDragEnter(e);
                 s_externalEffect = e.Effect & allowed;
             }
         }
         else if (target != null)
         {
             var e = new DragEventArgs(s_externalData, keyState, screen.X, screen.Y, allowed, s_externalEffect);
-            target.RaiseDragOver(e);
+            target.OnDragOver(e);
             s_externalEffect = e.Effect & allowed;
         }
         return target != null ? s_externalEffect : DragDropEffects.None;
@@ -301,7 +308,7 @@ internal static class DragDropManager
 
     internal static void ExternalLeave()
     {
-        s_externalTarget?.RaiseDragLeave(EventArgs.Empty);
+        s_externalTarget?.OnDragLeave(EventArgs.Empty);
         s_externalTarget = null;
         s_externalData = null;
         s_externalEffect = DragDropEffects.None;
@@ -312,22 +319,23 @@ internal static class DragDropManager
         // The last DragOver decided the effect; a platform that drops without one first gets an implicit DragEnter.
         ExternalOver(form, clientPoint, data, allowed, modifiers, enter: s_externalData == null);
         var target = s_externalTarget;
-        var result = DragDropEffects.None;
-        if (target != null && s_externalEffect != DragDropEffects.None)
-        {
-            var screen = new Point(form.WindowLocation.X + clientPoint.X, form.WindowLocation.Y + clientPoint.Y);
-            var e = new DragEventArgs(s_externalData, KeyState(MouseButtons.None, modifiers), screen.X, screen.Y, allowed, s_externalEffect);
-            target.RaiseDragDrop(e);
-            result = e.Effect & allowed;
-        }
-        else
-        {
-            target?.RaiseDragLeave(EventArgs.Empty);
-        }
+        // The data is already a snapshot, independent of the platform transfer. Release the session
+        // before calling the target, which can run a nested message loop or retain the snapshot.
+        var snapshot = s_externalData;
+        var effect = s_externalEffect;
         s_externalTarget = null;
         s_externalData = null;
         s_externalEffect = DragDropEffects.None;
-        return result;
+        if (target == null || effect == DragDropEffects.None)
+        {
+            target?.OnDragLeave(EventArgs.Empty);
+            return DragDropEffects.None;
+        }
+        var screen = new Point(form.WindowLocation.X + clientPoint.X, form.WindowLocation.Y + clientPoint.Y);
+        var e = new DragEventArgs(snapshot, KeyState(MouseButtons.None, modifiers), screen.X, screen.Y, allowed, effect);
+        if (target is IAsyncDropTarget asyncTarget) asyncTarget.OnAsyncDragDrop(e);
+        else target.OnDragDrop(e);
+        return e.Effect & allowed;
     }
 
     /// <summary>What the platform carried, as the formats WinForms code asks for: FileDrop, Text/UnicodeText, Bitmap.</summary>
@@ -341,6 +349,9 @@ internal static class DragDropManager
             result.SetData(DataFormats.FileDrop, autoConvert: true, paths);
         }
         if (!string.IsNullOrEmpty(data.Text)) result.SetData(DataFormats.UnicodeText, autoConvert: true, data.Text);
+        if (data.TextFormats != null)
+            foreach (var (format, value) in data.TextFormats)
+                result.SetData(format, autoConvert: false, value);
         if (data.ImagePng is { Length: > 0 } png)
         {
             try

@@ -1,4 +1,11 @@
 <Project>
+  <!-- Separate restore/build graphs: portable assemblies must never reuse desktop assets. -->
+  <PropertyGroup Condition="'$(NetFormsExternalHost)' == 'true'">
+    <BaseIntermediateOutputPath>obj/external/</BaseIntermediateOutputPath>
+    <BaseOutputPath>bin/external/</BaseOutputPath>
+    <DefineConstants>$(DefineConstants);NETFORMS_EXTERNAL_HOST</DefineConstants>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+  </PropertyGroup>
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
@@ -10,16 +17,16 @@
     <Product>NetForms</Product>
     <!-- One version for every package, the templates and the converter (docs/RELEASING.md).
          templates/netforms-app/NetFormsApp1.csproj names it too; TemplateTests keeps the two equal. -->
-    <Version>0.1.5</Version>
+    <Version>0.2.0</Version>
     <!-- CS1591: missing XML comment; CS8622/CS8618 designer-style handlers with non-nullable sender -->
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
 
   <!--
-    NuGet. Nothing is packed unless the project says IsPackable: the five runtime packages under src/
-    (NetForms and the four it depends on), the templates and the converter tool. Tests, samples, the
-    designer libraries and the internal tools stay out.
+    NuGet. Nothing is packed unless the project says IsPackable: the runtime and optional design-time
+    packages under src/, the templates and the converter tool. Tests, samples, the VS Code designer
+    libraries and the internal tools stay out.
   -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>

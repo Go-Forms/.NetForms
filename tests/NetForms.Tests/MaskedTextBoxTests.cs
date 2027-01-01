@@ -71,7 +71,8 @@ public class MaskedTextBoxTests
         Assert.Equal("12-34", box.Text); // 'x' rejected, the rest one by one
         Assert.Equal(1, rejected);
         box.Mask = "";
-        Assert.Equal("12-34", box.Text); // without a mask, the text as it was shown, literals included
+        Assert.Equal("1234", box.Text); // removing the mask discards prompt characters and literals
+        Assert.Equal(1, rejected);
         box.Text = "free text";
         Assert.Equal("free text", box.Text);
     }

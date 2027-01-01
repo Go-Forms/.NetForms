@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 
 namespace System.Windows.Forms;
@@ -8,33 +9,93 @@ namespace System.Windows.Forms;
 /// metric reference of NetForms (see docs/PLAN.md §7): the default flags add GDI's glyph
 /// overhang padding on the left and right, <see cref="TextFormatFlags.NoPadding"/> removes it.
 /// </summary>
-public static class TextRenderer
+public static partial class TextRenderer
 {
+    public static Size MeasureText(ReadOnlySpan<char> text, Font? font) =>
+        MeasureText(text.ToString(), font);
+
+    public static Size MeasureText(ReadOnlySpan<char> text, Font? font, Size proposedSize) =>
+        MeasureText(text.ToString(), font, proposedSize);
+
+    public static Size MeasureText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font) =>
+        MeasureText(dc, text.ToString(), font);
+
+    public static Size MeasureText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Size proposedSize) =>
+        MeasureText(dc, text.ToString(), font, proposedSize);
+
+    public static Size MeasureText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Size proposedSize, TextFormatFlags flags) =>
+        MeasureText(dc, text.ToString(), font, proposedSize, flags);
+
+    public static Size MeasureText(ReadOnlySpan<char> text, Font? font, Size proposedSize, TextFormatFlags flags) =>
+        MeasureText(text.ToString(), font, proposedSize, flags);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Point pt, Color foreColor) =>
+        DrawText(dc, text.ToString(), font, pt, foreColor);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Point pt, Color foreColor, TextFormatFlags flags) =>
+        DrawText(dc, text.ToString(), font, pt, foreColor, flags);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Point pt, Color foreColor, Color backColor) =>
+        DrawText(dc, text.ToString(), font, pt, foreColor, backColor);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Point pt, Color foreColor, Color backColor, TextFormatFlags flags) =>
+        DrawText(dc, text.ToString(), font, pt, foreColor, backColor, flags);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Rectangle bounds, Color foreColor) =>
+        DrawText(dc, text.ToString(), font, bounds, foreColor);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Rectangle bounds, Color foreColor, Color backColor) =>
+        DrawText(dc, text.ToString(), font, bounds, foreColor, backColor);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Rectangle bounds, Color foreColor, Color backColor, TextFormatFlags flags) =>
+        DrawText(dc, text.ToString(), font, bounds, foreColor, backColor, flags);
+
+    public static void DrawText(IDeviceContext dc, ReadOnlySpan<char> text, Font? font, Rectangle bounds, Color foreColor, TextFormatFlags flags) =>
+        DrawText(dc, text.ToString(), font, bounds, foreColor, flags);
+
+    // A native combo uses its assigned (rounded) HFONT for live items.
+    // TextRenderer measures the preferred size with a ceiling instead.
+    internal static int ComboCellHeight(Font font, bool live)
+    {
+#if !NETFORMS_EXTERNAL_HOST
+        if (WindowsMetrics.For(font, roundToNearest: live) is { } metrics) return metrics.Height;
+#endif
+        return Math.Max(1, font.Height - 1);
+    }
+
+    internal static int CellHeight(Font font)
+    {
+#if !NETFORMS_EXTERNAL_HOST
+        if (WindowsMetrics.For(font) is { } metrics) return metrics.Height;
+#endif
+        return Math.Max(1, (int)Math.Ceiling(TextLayout.CellHeight(font)));
+    }
+
     public static Size MeasureText(string? text, Font? font) => MeasureText(text, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.Default);
 
     public static Size MeasureText(string? text, Font? font, Size proposedSize) => MeasureText(text, font, proposedSize, TextFormatFlags.Default);
 
-    public static Size MeasureText(IDeviceContext dc, string? text, Font? font) => MeasureText(text, font);
+    public static Size MeasureText(IDeviceContext dc, string? text, Font? font) =>
+        MeasureText(dc, text, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.Default);
 
-    public static Size MeasureText(IDeviceContext dc, string? text, Font? font, Size proposedSize) => MeasureText(text, font, proposedSize);
+    public static Size MeasureText(IDeviceContext dc, string? text, Font? font, Size proposedSize) =>
+        MeasureText(dc, text, font, proposedSize, TextFormatFlags.Default);
 
-    public static Size MeasureText(IDeviceContext dc, string? text, Font? font, Size proposedSize, TextFormatFlags flags) => MeasureText(text, font, proposedSize, flags);
+    public static Size MeasureText(IDeviceContext dc, string? text, Font? font, Size proposedSize, TextFormatFlags flags)
+    {
+        ArgumentNullException.ThrowIfNull(dc);
+        return MeasureText(text, font, proposedSize, flags);
+    }
 
     public static Size MeasureText(string? text, Font? font, Size proposedSize, TextFormatFlags flags)
     {
         if (string.IsNullOrEmpty(text)) return Size.Empty;
+#if !NETFORMS_EXTERNAL_HOST
+        if (WindowsMetrics.For(font) is { } metrics) return metrics.Measure(text, proposedSize, flags);
+#endif
         font ??= Control.DefaultFont;
 
-        text = PrepareText(text, flags);
-        bool wrap = (flags & TextFormatFlags.WordBreak) != 0 && (flags & TextFormatFlags.SingleLine) == 0;
-        var (padLeft, padRight) = Padding(font, flags);
-        float maxWidth = wrap && proposedSize.Width > 0 && proposedSize.Width < int.MaxValue ? proposedSize.Width - padLeft - padRight : 0;
-
-        // GDI measures one tmHeight per line; Font.Height additionally counts external leading.
-        var size = TextLayout.MeasureGdi(text, font, maxWidth, wrap);
-        int w = (int)Math.Ceiling(size.Width) + padLeft + padRight;
-        int h = (int)Math.Ceiling(size.Height);
-        return new Size(w, h);
+        return MeasureDisplay(PrepareText(text, flags), font, proposedSize, flags);
     }
 
     public static void DrawText(IDeviceContext dc, string? text, Font? font, Point pt, Color foreColor) =>
@@ -42,6 +103,7 @@ public static class TextRenderer
 
     public static void DrawText(IDeviceContext dc, string? text, Font? font, Point pt, Color foreColor, TextFormatFlags flags)
     {
+        ArgumentNullException.ThrowIfNull(dc);
         if (string.IsNullOrEmpty(text)) return;
         font ??= Control.DefaultFont;
         var size = MeasureText(text, font, new Size(int.MaxValue, int.MaxValue), flags | TextFormatFlags.NoClipping);
@@ -73,69 +135,75 @@ public static class TextRenderer
     {
         ArgumentNullException.ThrowIfNull(dc);
         if (string.IsNullOrEmpty(text)) return;
+        if (dc is DrawItemEventArgs item) dc = item.Graphics;
+        if (dc is PaintEventArgs paint) dc = paint.Graphics;
         if (dc is not Graphics g) throw new ArgumentException("Only Graphics device contexts are supported.", nameof(dc));
         font ??= Control.DefaultFont;
 
-        text = PrepareText(text, flags);
-        var (padLeft, padRight) = Padding(font, flags);
-
-        var horizontal = (flags & TextFormatFlags.HorizontalCenter) != 0 ? StringAlignment.Center
-            : (flags & TextFormatFlags.Right) != 0 ? StringAlignment.Far
-            : StringAlignment.Near;
-        var vertical = (flags & TextFormatFlags.VerticalCenter) != 0 ? StringAlignment.Center
-            : (flags & TextFormatFlags.Bottom) != 0 ? StringAlignment.Far
-            : StringAlignment.Near;
-        bool wrap = (flags & TextFormatFlags.WordBreak) != 0 && (flags & TextFormatFlags.SingleLine) == 0;
+        bool showPrefix = (flags & (TextFormatFlags.NoPrefix | TextFormatFlags.HidePrefix)) == 0;
+        List<int>? markers = showPrefix && text.Contains('&') ? new() : null;
+        text = PrepareText(text, flags, markers: markers);
+        var lines = LayoutLines(text, font, bounds, flags, out var inner);
         bool clip = (flags & TextFormatFlags.NoClipping) == 0;
-        var overflow = (flags & (TextFormatFlags.EndEllipsis | TextFormatFlags.WordEllipsis | TextFormatFlags.PathEllipsis)) != 0
-            ? TextLayout.Overflow.Ellipsis
-            : TextLayout.Overflow.None;
-
-        var inner = new RectangleF(bounds.X + padLeft, bounds.Y, Math.Max(0, bounds.Width - padLeft - padRight), bounds.Height);
-        TextLayout.Draw(g.Canvas, text, font, SkiaConvert.ToSK(foreColor),
-            inner, horizontal, vertical, wrap, clip, overflow);
+        if (!showPrefix || (flags & TextFormatFlags.PrefixOnly) == 0)
+            TextLayout.DrawLines(g.Canvas, lines, font, SkiaConvert.ToSK(foreColor), inner, clip);
+        if (markers is { Count: > 0 })
+            DrawMnemonics(g.Canvas, lines, font, foreColor, inner, clip, markers);
     }
 
     private static void FillBack(IDeviceContext dc, Rectangle bounds, Color backColor)
     {
+        if (dc is DrawItemEventArgs item) dc = item.Graphics;
+        if (dc is PaintEventArgs paint) dc = paint.Graphics;
         if (backColor.A == 0 || dc is not Graphics g) return;
         using var b = new SolidBrush(backColor);
         g.FillRectangle(b, bounds);
     }
 
     /// <summary>Strip mnemonic prefixes ("&amp;File" → "File", "&amp;&amp;" → "&amp;") unless NoPrefix asks to keep them.</summary>
-    private static string PrepareText(string text, TextFormatFlags flags)
+    internal static string PrepareText(string text, TextFormatFlags flags, int[]? offsets = null, List<int>? markers = null)
     {
-        if ((flags & TextFormatFlags.NoPrefix) != 0 || text.IndexOf('&') < 0) return text;
+        bool prefixes = (flags & TextFormatFlags.NoPrefix) == 0;
+        bool singleLine = (flags & TextFormatFlags.SingleLine) != 0;
+        if ((!prefixes || !text.Contains('&')) && (!singleLine || text.AsSpan().IndexOfAny('\r', '\n') < 0))
+            return text;
+
         var sb = new System.Text.StringBuilder(text.Length);
         for (int i = 0; i < text.Length; i++)
         {
-            if (text[i] == '&')
+            if (offsets != null) offsets[i] = sb.Length;
+            if (singleLine && text[i] is '\r' or '\n') continue;
+            if (prefixes && text[i] == '&')
             {
                 if (i + 1 < text.Length && text[i + 1] == '&')
                 {
                     sb.Append('&');
                     i++;
+                    if (offsets != null) offsets[i] = sb.Length;
                 }
+                else if (i + 1 < text.Length) markers?.Add(sb.Length);
                 continue;
             }
             sb.Append(text[i]);
         }
+        if (offsets != null) offsets[text.Length] = sb.Length;
         return sb.ToString();
     }
 
-    /// <summary>GDI's default glyph-overhang padding: about 1/6 em on the left and 1/4 em on the right.</summary>
     private static (int left, int right) Padding(Font font, TextFormatFlags flags)
     {
+#if !NETFORMS_EXTERNAL_HOST
+        if (WindowsMetrics.For(font) is { } metrics) return TextPadding(metrics.Height, flags);
+#endif
+        return TextPadding(font.SizeInPixels, flags);
+    }
+
+    private static (int left, int right) TextPadding(float height, TextFormatFlags flags)
+    {
         if ((flags & TextFormatFlags.NoPadding) != 0) return (0, 0);
-        float em = font.SizeInPixels;
-        int left = (int)Math.Ceiling(em / 6f);
-        int right = (int)Math.Ceiling(em / 4f);
-        if ((flags & TextFormatFlags.LeftAndRightPadding) != 0)
-        {
-            left = (int)Math.Ceiling(em / 3f);
-            right = (int)Math.Ceiling(em / 3f);
-        }
-        return (left, right);
+        float overhang = height / 6f;
+        return (flags & TextFormatFlags.LeftAndRightPadding) == 0
+            ? ((int)Math.Ceiling(overhang), (int)Math.Ceiling(overhang * 1.5f))
+            : ((int)Math.Ceiling(overhang * 2f), (int)Math.Ceiling(overhang * 2.5f));
     }
 }

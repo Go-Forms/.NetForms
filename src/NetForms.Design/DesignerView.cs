@@ -14,6 +14,10 @@ public sealed class DesignerView
     /// <summary>The root's caption, for the title bar the client draws around the canvas.</summary>
     public string Text { get; set; } = "";
 
+    /// <summary>Null for a regular form, empty for neutral resources, otherwise the selected culture.</summary>
+    public string? Language { get; set; }
+    public IReadOnlyList<string>? Languages { get; set; }
+
     /// <summary>The client area - the size of the picture.</summary>
     public int Width { get; set; }
     public int Height { get; set; }
@@ -201,7 +205,11 @@ public sealed class DesignerPropertyRow
     /// <summary>The pictures a tree's nodes can take (its ImageList: keys, or "#i"), their thumbnails in <see cref="Previews"/>.</summary>
     public List<string>? TreeImages { get; set; }
 
-    /// <summary>An ImageList's pictures (<c>images</c>): a thumbnail beside each name in <see cref="Items"/>.</summary>
+    /// <summary>State images come from a separate ImageList. TreeView accepts at most 15 state images.</summary>
+    public List<string>? TreeStateImages { get; set; }
+    public List<string>? StatePreviews { get; set; }
+
+    /// <summary>Thumbnails for an ImageList or for properties that reference its images.</summary>
     public List<string>? Previews { get; set; }
 }
 

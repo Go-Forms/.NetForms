@@ -37,7 +37,7 @@ public enum DrawItemState
 public delegate void DrawItemEventHandler(object? sender, DrawItemEventArgs e);
 public delegate void MeasureItemEventHandler(object? sender, MeasureItemEventArgs e);
 
-public class DrawItemEventArgs : EventArgs
+public class DrawItemEventArgs : EventArgs, IDeviceContext
 {
     public DrawItemEventArgs(Graphics graphics, Font font, Rectangle rect, int index, DrawItemState state)
         : this(graphics, font, rect, index, state, SystemColors.WindowText, SystemColors.Window) { }
@@ -60,6 +60,18 @@ public class DrawItemEventArgs : EventArgs
     public DrawItemState State { get; }
     public Color ForeColor { get; }
     public Color BackColor { get; }
+
+    IntPtr IDeviceContext.GetHdc() => Graphics.GetHdc();
+    void IDeviceContext.ReleaseHdc() => Graphics.ReleaseHdc();
+
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    // Graphics and Font are borrowed from the control for the duration of DrawItem.
+    protected virtual void Dispose(bool disposing) { }
 
     public virtual void DrawBackground()
     {

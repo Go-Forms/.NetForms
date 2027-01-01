@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- New projects reference NetForms 0.2.0.
+- Switch languages, edit translated properties and undo changes to the form's resource files.
+- Resize or hide the toolbox and property grid, drag controls onto the form and record keyboard shortcuts.
+- Edit classic menus, toolbars, status panels and DataGrid styles. Pick an ImageList entry by thumbnail or load a cursor from a .cur file.
+- Place a WebBrowser and set its URL without fetching the page in the designer.
+
 ## 0.2.5
 
 - New projects reference NetForms 0.1.5 (nested submenus stay open while the mouse travels to them).

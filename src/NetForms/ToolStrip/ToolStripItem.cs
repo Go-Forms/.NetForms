@@ -80,16 +80,19 @@ public class ToolStripItemClickedEventArgs : EventArgs
 /// </summary>
 [DefaultEvent("Click")]
 [DefaultProperty("Text")]
-public abstract partial class ToolStripItem : Component
+public abstract partial class ToolStripItem : BindableComponent
 {
     private string _text = string.Empty;
     private Image? _image;
+    private int _imageIndex = -1;
+    private string _imageKey = string.Empty;
     private bool _enabled = true;
     private bool _visible = true;
     private bool _selected;
     private bool _pressed;
     private Rectangle _bounds;
     private Padding? _margin;
+    private bool _marginInitialized;
     private Padding? _padding;
     private Font? _font;
     private Color _foreColor = Color.Empty;
@@ -102,6 +105,7 @@ public abstract partial class ToolStripItem : Component
     private bool _autoSize = true;
     private Size _size;
     private ToolStrip? _owner;
+    private ToolStrip? _parent;
 
     protected ToolStripItem() : this(null, null, null) { }
 
@@ -113,6 +117,7 @@ public abstract partial class ToolStripItem : Component
         // item ends up (a menu item on a bar and the same item on a drop-down differ), and the
         // owner is only known later.
         _size = DefaultSize;
+        _bounds = new Rectangle(Point.Empty, _size);
         _textAlign = DefaultTextAlign;
         AutoToolTip = DefaultAutoToolTip;
         Overflow = DefaultOverflow;
@@ -243,10 +248,17 @@ public abstract partial class ToolStripItem : Component
     [Localizable(true)]
     public virtual Image? Image
     {
-        get => _image;
+        get
+        {
+            if (_image != null || _owner?.ImageList is not { } list) return _image;
+            int index = _imageKey.Length > 0 ? list.Images.IndexOfKey(_imageKey) : ImageIndex;
+            return list.Images.GetImage(index);
+        }
         set
         {
-            if (ReferenceEquals(_image, value)) return;
+            if (ReferenceEquals(_image, value) && _imageIndex < 0 && _imageKey.Length == 0) return;
+            _imageIndex = -1;
+            _imageKey = string.Empty;
             _image = value;
             InvalidateLayout();
         }
@@ -261,13 +273,38 @@ public abstract partial class ToolStripItem : Component
     [Description("The index of the image in the ImageList to display on the item.")]
     [Localizable(true)]
     [Browsable(false)]
-    public int ImageIndex { get; set; } = -1;
+    [RelatedImageList("Owner.ImageList")]
+    [TypeConverter(typeof(NoneExcludedImageIndexConverter))]
+    public int ImageIndex
+    {
+        get => _owner?.ImageList is { } list ? Math.Min(_imageIndex, list.Images.Count - 1) : _imageIndex;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, -1);
+            _imageIndex = value;
+            _imageKey = string.Empty;
+            if (value >= 0) _image = null;
+            InvalidateLayout();
+        }
+    }
 
     [Category("Behavior")]
     [Description("The key representing the image in the ImageList to display on the item.")]
     [Localizable(true)]
     [Browsable(false)]
-    public string ImageKey { get; set; } = string.Empty;
+    [RelatedImageList("Owner.ImageList")]
+    [TypeConverter(typeof(ImageKeyConverter))]
+    public string ImageKey
+    {
+        get => _imageKey;
+        set
+        {
+            _imageKey = value ?? string.Empty;
+            _imageIndex = -1;
+            if (_imageKey.Length > 0) _image = null;
+            InvalidateLayout();
+        }
+    }
 
     [Category("Appearance")]
     [Description("Specifies whether the image on the item will size to fit on the ToolStrip.  To control the image size, use the 'ToolStrip.ImageScalingSize' property.")]
@@ -346,7 +383,7 @@ public abstract partial class ToolStripItem : Component
     protected virtual ToolStripItemOverflow DefaultOverflow => ToolStripItemOverflow.AsNeeded;
 
     [Browsable(false)]
-    public ToolStripItemPlacement Placement { get; internal set; } = ToolStripItemPlacement.Main;
+    public ToolStripItemPlacement Placement { get; internal set; } = ToolStripItemPlacement.None;
 
     [Category("Layout")]
     [Description("Specifies what action to take if match is successful.")]
@@ -366,8 +403,9 @@ public abstract partial class ToolStripItem : Component
         get => _font ?? _owner?.Font ?? Control.DefaultFont;
         set
         {
+            var previous = Font;
             _font = value;
-            InvalidateLayout();
+            if (!Equals(previous, Font)) OnFontChanged(EventArgs.Empty);
         }
     }
 
@@ -407,7 +445,8 @@ public abstract partial class ToolStripItem : Component
     [Description("Specifies the spacing between this item and an adjacent item.")]
     public Padding Margin
     {
-        get => _margin ?? DefaultMargin;
+        get => _margin ?? (!_marginInitialized && this is ToolStripProgressBar or ToolStripTextBox
+            ? Padding.Empty : DefaultMargin);
         set
         {
             if (Margin == value) return;
@@ -416,10 +455,12 @@ public abstract partial class ToolStripItem : Component
         }
     }
 
-    protected internal virtual Padding DefaultMargin => new Padding(0, 1, 0, 2);
+    protected internal virtual Padding DefaultMargin => Owner is StatusStrip
+        ? new Padding(0, 2, 0, 0) : new Padding(0, 1, 0, 2);
 
     public void ResetMargin()
     {
+        _marginInitialized = true;
         _margin = null;
         InvalidateLayout();
     }
@@ -458,7 +499,7 @@ public abstract partial class ToolStripItem : Component
         {
             if (_enabled == value) return;
             _enabled = value;
-            if (!value) _selected = _pressed = false;
+            if (!value) { SetSelected(false); SetPressed(false); }
             OnEnabledChanged(EventArgs.Empty);
             Invalidate();
         }
@@ -469,15 +510,17 @@ public abstract partial class ToolStripItem : Component
     [Localizable(true)]
     public bool Visible
     {
-        get => _visible && _owner != null && _owner.Visible;
-        set
-        {
-            if (_visible == value) return;
-            _visible = value;
-            OnVisibleChanged(EventArgs.Empty);
-            OnAvailableChanged(EventArgs.Empty);
-            InvalidateLayout();
-        }
+        get => _visible && _parent is { Visible: true };
+        set => SetVisibleCore(value);
+    }
+
+    protected virtual void SetVisibleCore(bool visible)
+    {
+        if (_visible == visible) return;
+        _visible = visible;
+        OnVisibleChanged(EventArgs.Empty);
+        OnAvailableChanged(EventArgs.Empty);
+        InvalidateLayout();
     }
 
     /// <summary>The Visible flag as set, regardless of the owner: what layout looks at.</summary>
@@ -489,6 +532,16 @@ public abstract partial class ToolStripItem : Component
         get => _visible;
         set => Visible = value;
     }
+
+    [Category("Behavior")]
+    [Description("Allows the item to receive double-click events.")]
+    [DefaultValue(false)]
+    public bool DoubleClickEnabled { get; set; }
+
+    [Description("Occurs when the selection state changes.")]
+    public event EventHandler? SelectedChanged;
+
+    protected virtual void OnSelectedChanged(EventArgs e) => SelectedChanged?.Invoke(this, e);
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -505,6 +558,7 @@ public abstract partial class ToolStripItem : Component
     {
         if (_selected == value) return;
         _selected = value;
+        OnSelectedChanged(EventArgs.Empty);
         if (value) OnMouseEnter(EventArgs.Empty); else OnMouseLeave(EventArgs.Empty);
         Invalidate();
     }
@@ -519,14 +573,14 @@ public abstract partial class ToolStripItem : Component
     // --- geometry ------------------------------------------------------------------
 
     [Browsable(false)]
-    public Rectangle Bounds => _bounds;
+    public virtual Rectangle Bounds => _bounds;
 
     public Point Location => _bounds.Location;
 
     [Category("Layout")]
     [Description("The size of the item in pixels.")]
     [Localizable(true)]
-    public Size Size
+    public virtual Size Size
     {
         get => _bounds.Size.IsEmpty ? _size : _bounds.Size;
         set
@@ -534,6 +588,7 @@ public abstract partial class ToolStripItem : Component
             // As in WinForms, this sets the bounds and nothing else: an AutoSize item is re-measured by
             // the next layout (the designer writes every item's Size), a fixed-size one keeps it.
             _size = value;
+            SetBounds(new Rectangle(_bounds.Location, value));
             InvalidateLayout();
         }
     }
@@ -592,6 +647,7 @@ public abstract partial class ToolStripItem : Component
         if (_bounds == bounds) return;
         bool moved = _bounds.Location != bounds.Location;
         _bounds = bounds;
+        OnBoundsChanged();
         if (moved) OnLocationChanged(EventArgs.Empty);
     }
 
@@ -616,9 +672,9 @@ public abstract partial class ToolStripItem : Component
     /// <summary>The text and image extent, arranged by TextImageRelation and DisplayStyle.</summary>
     internal Size MeasureContent()
     {
-        bool showText = (_displayStyle & ToolStripItemDisplayStyle.Text) != 0 && _text.Length > 0;
-        bool showImage = (_displayStyle & ToolStripItemDisplayStyle.Image) != 0 && _image != null;
-        var textSize = showText ? TextRenderer.MeasureText(_text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine) : Size.Empty;
+        bool showText = (DisplayStyle & ToolStripItemDisplayStyle.Text) != 0 && _text.Length > 0;
+        bool showImage = (DisplayStyle & ToolStripItemDisplayStyle.Image) != 0 && Image != null;
+        var textSize = showText ? MeasureText() : Size.Empty;
         var imageSize = showImage ? ImageSize : Size.Empty;
         if (showText && showImage)
         {
@@ -638,9 +694,9 @@ public abstract partial class ToolStripItem : Component
     {
         get
         {
-            if (_image == null) return Size.Empty;
+            if (Image is not { } image) return Size.Empty;
             if (ImageScaling == ToolStripItemImageScaling.SizeToFit && _owner != null) return _owner.ImageScalingSize;
-            return _image.Size;
+            return image.Size;
         }
     }
 
@@ -664,6 +720,9 @@ public abstract partial class ToolStripItem : Component
     {
         if (_owner == owner) return;
         _owner = owner;
+        _marginInitialized = true;
+        Placement = ToolStripItemPlacement.None;
+        Parent = owner;
         OnOwnerChanged(EventArgs.Empty);
     }
 
@@ -673,23 +732,75 @@ public abstract partial class ToolStripItem : Component
     public ToolStripItem? OwnerItem => (_owner as ToolStripDropDown)?.OwnerItem;
 
     [Browsable(false)]
-    public bool IsOnDropDown => _owner is ToolStripDropDown;
+    public bool IsOnDropDown => _parent is ToolStripDropDown;
 
     [Browsable(false)]
     public bool IsOnOverflow => Placement == ToolStripItemPlacement.Overflow;
 
-    public ToolStrip? GetCurrentParent() => _owner;
+    protected internal ToolStrip? Parent
+    {
+        get => _parent;
+        set
+        {
+            if (_parent == value) return;
+            var old = _parent;
+            _parent = value;
+            OnParentChanged(old, value);
+        }
+    }
 
-    public void Invalidate() => _owner?.Invalidate(_bounds);
+    protected virtual void OnParentChanged(ToolStrip? oldParent, ToolStrip? newParent)
+    {
+        oldParent?.Invalidate(_bounds);
+        Invalidate();
+    }
 
-    public void Invalidate(Rectangle r) => _owner?.Invalidate(new Rectangle(_bounds.X + r.X, _bounds.Y + r.Y, r.Width, r.Height));
+    protected internal virtual void OnLayout(LayoutEventArgs e) { }
+
+    protected internal virtual bool DismissWhenClicked => true;
+    protected internal virtual bool ShowKeyboardCues => _parent?.ShowKeyboardCuesInternal ?? false;
+
+    protected internal virtual bool IsInputKey(Keys keyData) => false;
+    protected internal virtual bool IsInputChar(char charCode) => false;
+
+    protected internal virtual bool ProcessCmdKey(ref Message m, Keys keyData)
+    {
+        if (this is not ToolStripMenuItem menu || !Enabled || !Available || keyData == Keys.None || menu.ShortcutKeys != keyData)
+            return false;
+        PerformClick();
+        return true;
+    }
+
+    protected internal virtual bool ProcessDialogKey(Keys keyData)
+    {
+        if (!Enabled || !Available || keyData is not (Keys.Return or Keys.Space)) return false;
+        return ProcessMnemonic(' ');
+    }
+
+    protected internal virtual bool ProcessMnemonic(char charCode)
+    {
+        if (!Enabled || !Available) return false;
+        if (this is ToolStripDropDownItem { HasDropDownItems: true } menu)
+        {
+            Select();
+            menu.ShowDropDown(fromKeyboard: true);
+        }
+        else PerformClick();
+        return true;
+    }
+
+    public ToolStrip? GetCurrentParent() => _parent;
+
+    public void Invalidate() => _parent?.Invalidate(_bounds);
+
+    public void Invalidate(Rectangle r) => _parent?.Invalidate(new Rectangle(_bounds.X + r.X, _bounds.Y + r.Y, r.Width, r.Height));
 
     internal void InvalidateLayout() => _owner?.ItemsChanged();
 
     public void Select()
     {
         if (!CanSelect || !Enabled) return;
-        _owner?.SelectItem(this);
+        _parent?.SelectItem(this);
     }
 
     public void PerformClick()
@@ -714,7 +825,8 @@ public abstract partial class ToolStripItem : Component
         OnMouseUp(e);
         if (wasPressed && e.Button == MouseButtons.Left && new Rectangle(Point.Empty, _bounds.Size).Contains(e.Location))
         {
-            HandleClick(e);
+            if (DoubleClickEnabled && e.Clicks >= 2) HandleDoubleClick(e);
+            else HandleClick(e);
         }
     }
 
@@ -730,7 +842,11 @@ public abstract partial class ToolStripItem : Component
 
     // --- On* ------------------------------------------------------------------------
 
-    protected virtual void OnClick(EventArgs e) => Click?.Invoke(this, e);
+    protected virtual void OnClick(EventArgs e)
+    {
+        Click?.Invoke(this, e);
+        if (Command != null) OnRequestCommandExecute(e);
+    }
     protected virtual void OnDoubleClick(EventArgs e) => DoubleClick?.Invoke(this, e);
     protected virtual void OnMouseDown(MouseEventArgs e) => MouseDown?.Invoke(this, e);
     protected virtual void OnMouseUp(MouseEventArgs e) => MouseUp?.Invoke(this, e);
@@ -744,6 +860,7 @@ public abstract partial class ToolStripItem : Component
     protected virtual void OnAvailableChanged(EventArgs e) => AvailableChanged?.Invoke(this, e);
     protected virtual void OnDisplayStyleChanged(EventArgs e) => DisplayStyleChanged?.Invoke(this, e);
     protected virtual void OnOwnerChanged(EventArgs e) => OwnerChanged?.Invoke(this, e);
+    protected virtual void OnBoundsChanged() => Invalidate();
     protected virtual void OnLocationChanged(EventArgs e) => LocationChanged?.Invoke(this, e);
     protected virtual void OnForeColorChanged(EventArgs e) => ForeColorChanged?.Invoke(this, e);
     protected virtual void OnBackColorChanged(EventArgs e) => BackColorChanged?.Invoke(this, e);
@@ -759,18 +876,18 @@ public abstract partial class ToolStripItem : Component
     private protected void RaisePaint(PaintEventArgs e) => Paint?.Invoke(this, e);
 
     /// <summary>The renderer this item draws through: the owner's, or the manager's when it has no owner yet.</summary>
-    protected internal ToolStripRenderer Renderer => _owner?.Renderer ?? ToolStripManager.Renderer;
+    protected internal virtual ToolStripRenderer Renderer => _owner?.Renderer ?? ToolStripManager.Renderer;
 
     /// <summary>Draws the item's image and text where <see cref="LayoutContent()"/> puts them.</summary>
     private protected void PaintImageAndText(PaintEventArgs e)
     {
         var renderer = Renderer;
         var (text, image) = LayoutContent();
-        if (_image != null && (_displayStyle & ToolStripItemDisplayStyle.Image) != 0 && image.Width > 0)
+        if (Image is { } source && (DisplayStyle & ToolStripItemDisplayStyle.Image) != 0 && image.Width > 0)
         {
-            renderer.DrawItemImage(new ToolStripItemImageRenderEventArgs(e.Graphics, this, _image, image));
+            renderer.DrawItemImage(new ToolStripItemImageRenderEventArgs(e.Graphics, this, source, image));
         }
-        if (_text.Length > 0 && (_displayStyle & ToolStripItemDisplayStyle.Text) != 0 && text.Width > 0)
+        if (_text.Length > 0 && (DisplayStyle & ToolStripItemDisplayStyle.Text) != 0 && text.Width > 0)
         {
             renderer.DrawItemText(new ToolStripItemTextRenderEventArgs(e.Graphics, this, _text, text,
                 Enabled ? ForeColor : Theme.DisabledText, Font,
@@ -778,7 +895,13 @@ public abstract partial class ToolStripItem : Component
         }
     }
 
-    internal void PaintItem(PaintEventArgs e) => OnPaint(e);
+    internal void PaintItem(PaintEventArgs e)
+    {
+        if (BackgroundImage is { } background)
+            Control.PaintBackgroundImage(e.Graphics, background, Color.Transparent, e.ClipRectangle, new Rectangle(Point.Empty, Bounds.Size),
+                BackgroundImageLayout, RightToLeft == RightToLeft.Yes, Point.Empty);
+        OnPaint(e);
+    }
 
     // --- text & image placement (used by renderers) --------------------------------
 
@@ -788,9 +911,9 @@ public abstract partial class ToolStripItem : Component
     /// <summary>The same, laid out inside a caller-chosen area: the button half of a split button, the part left of an arrow.</summary>
     internal (Rectangle text, Rectangle image) LayoutContent(Rectangle area)
     {
-        bool showText = (_displayStyle & ToolStripItemDisplayStyle.Text) != 0 && _text.Length > 0;
-        bool showImage = (_displayStyle & ToolStripItemDisplayStyle.Image) != 0 && _image != null;
-        var textSize = showText ? TextRenderer.MeasureText(_text, Font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine) : Size.Empty;
+        bool showText = (DisplayStyle & ToolStripItemDisplayStyle.Text) != 0 && _text.Length > 0;
+        bool showImage = (DisplayStyle & ToolStripItemDisplayStyle.Image) != 0 && Image != null;
+        var textSize = showText ? MeasureText() : Size.Empty;
         var imageSize = showImage ? ImageSize : Size.Empty;
 
         if (showText && showImage)
@@ -859,7 +982,7 @@ public abstract partial class ToolStripItem : Component
 
     internal bool ShouldSerializeImage() => _image != null && ImageIndex < 0 && string.IsNullOrEmpty(ImageKey);
 
-    internal bool ShouldSerializeImageIndex() => ImageIndex >= 0;
+    internal bool ShouldSerializeImageIndex() => _imageIndex >= 0 && _imageIndex == ImageIndex;
 
     internal bool ShouldSerializeImageKey() => !string.IsNullOrEmpty(ImageKey);
 

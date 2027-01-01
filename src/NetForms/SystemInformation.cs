@@ -43,6 +43,8 @@ public enum BootMode
 /// </summary>
 public static class SystemInformation
 {
+    public static PowerStatus PowerStatus { get; } = new();
+
     public static int VerticalScrollBarWidth => ScrollBarCore.Thickness;
     public static int HorizontalScrollBarHeight => ScrollBarCore.Thickness;
     public static int VerticalScrollBarArrowHeight => ScrollBarCore.Thickness;
@@ -154,7 +156,7 @@ public static class SystemInformation
     public static BootMode BootMode => BootMode.Normal;
     public static int KanjiWindowHeight => 0;
 
-    public static bool HighContrast => false;
+    public static bool HighContrast => Application.HostColors.HighContrast;
     public static bool UIEffectsEnabled => true;
     public static bool IsDropShadowEnabled => true;
     public static bool IsFontSmoothingEnabled => true;

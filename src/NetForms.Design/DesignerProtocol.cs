@@ -159,6 +159,8 @@ public sealed class DesignerProtocol : IDisposable
             {
                 _surface = DesignSurface.Open(oldSurface.FilePath, _libraries);
                 _surface.AutoSave = oldSurface.AutoSave;
+                if (oldSurface.Language.Length != 0 && _surface.Model.IsLocalizable)
+                    _surface.Apply([new DesignerOp { Op = "setProp", Prop = "Language", Value = oldSurface.Language }]);
                 view = _surface.Render();
             }
             catch (Exception ex) { error = Error(ex); }

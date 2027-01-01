@@ -13,8 +13,36 @@ namespace NetForms.Platform.Avalonia;
 /// played for WinForms: it owns the windows, the message loop and the raw input; nothing
 /// above this assembly sees an Avalonia type.
 /// </summary>
-public sealed class AvaloniaPlatform : IPlatform
+public sealed class AvaloniaPlatform : IPlatform, IAsyncPlatformIO
 {
+    public PlatformColors Colors => HostColors.Read() ??
+        (OperatingSystem.IsWindows() ? WindowsDesktop.InitialColors() : default);
+
+    public IPlatformDesktop? Desktop => OperatingSystem.IsWindows() ? WindowsDesktop.Instance : null;
+
+    public IPlatformClipboard? Clipboard => WindowsClipboard.Available
+        ? WindowsClipboard.Instance
+        : FindClipboard() is { } clipboard ? new DesktopClipboard(clipboard, () => StorageProviderFor(null)) : null;
+
+    public IPlatformInputLanguages? InputLanguages =>
+        OperatingSystem.IsWindows() ? WindowsInputLanguages.Instance : null;
+
+    public System.Runtime.InteropServices.SafeHandle? OpenVisualStyle(string className) =>
+        OperatingSystem.IsWindows() ? WindowsTheme.Open(className) : null;
+
+    public PlatformPowerStatus GetPowerStatus() => DesktopPower.Read();
+
+    public bool SetSuspendState(bool hibernate, bool force, bool disableWakeEvent) =>
+        OperatingSystem.IsWindows() && DesktopPower.SetSuspendState(hibernate, force, disableWakeEvent);
+
+    public System.Threading.Tasks.Task<IPlatformFile?> OpenFileAsync(IPlatformWindow? owner, FileDialogOptions options)
+        => AvaloniaStorage.OpenAsync(StorageProviderFor(owner) ?? throw new InvalidOperationException("Show a form before picking a file."), options);
+    public System.Threading.Tasks.Task<IPlatformFile?> SaveFileAsync(IPlatformWindow? owner, FileDialogOptions options)
+        => AvaloniaStorage.SaveAsync(StorageProviderFor(owner) ?? throw new InvalidOperationException("Show a form before picking a file."), options);
+    public System.Threading.Tasks.Task<string?> GetClipboardTextAsync()
+        => global::Avalonia.Input.Platform.ClipboardExtensions.TryGetTextAsync(FindClipboard() ?? throw new PlatformNotSupportedException("Clipboard unavailable."));
+    public System.Threading.Tasks.Task SetClipboardTextAsync(string text)
+        => global::Avalonia.Input.Platform.ClipboardExtensions.SetTextAsync(FindClipboard() ?? throw new PlatformNotSupportedException("Clipboard unavailable."), text);
     private static bool s_initialized;
     private readonly Stack<DispatcherFrame> _frames = new();
 
@@ -29,10 +57,20 @@ public sealed class AvaloniaPlatform : IPlatform
             Args = Array.Empty<string>(),
         };
 
-        AppBuilder.Configure<NetFormsApp>()
-            .UsePlatformDetect()
-            .UseSkia()
-            .SetupWithLifetime(lifetime);
+        // The desktop runtime owns the caller's synchronization context.
+        // Avalonia also supplies a temporary one while it dispatches jobs.
+        var previous = System.Threading.SynchronizationContext.Current;
+        try
+        {
+            AppBuilder.Configure<NetFormsApp>()
+                .UsePlatformDetect()
+                .UseSkia()
+                .SetupWithLifetime(lifetime);
+        }
+        finally
+        {
+            if (IsDispatcherContext) System.Threading.SynchronizationContext.SetSynchronizationContext(previous);
+        }
     }
 
     public IPlatformWindow CreateWindow(IWindowHost host)
@@ -65,11 +103,36 @@ public sealed class AvaloniaPlatform : IPlatform
         }
     }
 
+    public void ExitAllMessageLoops()
+    {
+        foreach (var frame in _frames) frame.Continue = false;
+    }
+
+    public Action? PrepareRestart()
+    {
+        if (Environment.ProcessPath is not { } path) return null;
+        var start = RestartInfo(path, Environment.GetCommandLineArgs(), Environment.CurrentDirectory);
+        return () => System.Diagnostics.Process.Start(start)?.Dispose();
+    }
+
+    internal static System.Diagnostics.ProcessStartInfo RestartInfo(string path, string[] arguments, string directory)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = false, WorkingDirectory = directory };
+        // A framework-dependent assembly needs its DLL as the first argument
+        // to dotnet. An apphost or a self-contained executable does not.
+        bool dotnet = string.Equals(System.IO.Path.GetFileNameWithoutExtension(path), "dotnet", StringComparison.OrdinalIgnoreCase);
+        for (int i = dotnet ? 0 : 1; i < arguments.Length; i++) info.ArgumentList.Add(arguments[i]);
+        return info;
+    }
+
     public void DoEvents() => Dispatcher.UIThread.RunJobs();
+
+    internal bool IsDispatcherContext => System.Threading.SynchronizationContext.Current is AvaloniaSynchronizationContext;
 
     public bool IsUIThread => Dispatcher.UIThread.CheckAccess();
 
     public void Post(Action action) => Dispatcher.UIThread.Post(action);
+    public void PostIdle(Action action) => Dispatcher.UIThread.Post(action, DispatcherPriority.ApplicationIdle);
 
     public IPlatformTimer CreateTimer(Action tick) => new AvaloniaTimer(tick);
 
@@ -93,7 +156,7 @@ public sealed class AvaloniaPlatform : IPlatform
     }
 
     /// <summary>Avalonia's clipboard is asynchronous; pump a nested frame until the task completes so the WinForms API can stay synchronous.</summary>
-    private static T WaitOnUIThread<T>(System.Threading.Tasks.Task<T> task)
+    internal static T WaitOnUIThread<T>(System.Threading.Tasks.Task<T> task)
     {
         if (task.IsCompleted) return task.GetAwaiter().GetResult();
         var frame = new DispatcherFrame();
@@ -102,7 +165,7 @@ public sealed class AvaloniaPlatform : IPlatform
         return task.GetAwaiter().GetResult();
     }
 
-    private static void WaitOnUIThread(System.Threading.Tasks.Task task)
+    internal static void WaitOnUIThread(System.Threading.Tasks.Task task)
     {
         if (task.IsCompleted) { task.GetAwaiter().GetResult(); return; }
         var frame = new DispatcherFrame();
@@ -140,58 +203,38 @@ public sealed class AvaloniaPlatform : IPlatform
     }
 
     // --- native file dialogs ---------------------------------------------------------------
-    // Avalonia's StorageProvider is the portal on Linux and the common item dialog on Windows,
-    // so these are the system's own pickers rather than a drawn imitation.
+    // The Windows shell exposes FileOk vetoes and custom places through the COM dialog.
+    // Other desktop hosts use their Avalonia storage provider.
 
     public string[]? ShowOpenFileDialog(IPlatformWindow? owner, FileDialogOptions options)
     {
+        if (OperatingSystem.IsWindows() && WindowsPicker.Available)
+            return WindowsPicker.Show(owner, options);
         var provider = StorageProviderFor(owner);
         if (provider == null) return null;
 
-        var files = WaitOnUIThread(provider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = options.Title,
-            AllowMultiple = options.Multiselect,
-            FileTypeFilter = ToFileTypes(options.Filter),
-            SuggestedStartLocation = StartLocation(provider, options.InitialDirectory),
-            SuggestedFileName = options.FileName,
-        }));
-
-        if (files == null || files.Count == 0) return null;
-        var result = new string[files.Count];
-        for (int i = 0; i < files.Count; i++) result[i] = files[i].Path.LocalPath;
-        return result;
+        return AvaloniaStorage.Paths(WaitOnUIThread(AvaloniaStorage.OpenFilesAsync(provider, options, options.Multiselect)));
     }
 
     public string? ShowSaveFileDialog(IPlatformWindow? owner, FileDialogOptions options)
     {
+        if (OperatingSystem.IsWindows() && WindowsPicker.Available)
+            return WindowsPicker.Show(owner, options, save: true)?[0];
         var provider = StorageProviderFor(owner);
         if (provider == null) return null;
-
-        var file = WaitOnUIThread(provider.SaveFilePickerAsync(new FilePickerSaveOptions
-        {
-            Title = options.Title,
-            FileTypeChoices = ToFileTypes(options.Filter),
-            SuggestedStartLocation = StartLocation(provider, options.InitialDirectory),
-            SuggestedFileName = options.FileName,
-            DefaultExtension = string.IsNullOrEmpty(options.DefaultExt) ? null : options.DefaultExt,
-            ShowOverwritePrompt = true,
-        }));
+        using var file = WaitOnUIThread(AvaloniaStorage.ChooseSaveFileAsync(provider, options));
         return file?.Path.LocalPath;
     }
 
-    public string? ShowFolderDialog(IPlatformWindow? owner, FolderDialogOptions options)
-    {
-        var provider = StorageProviderFor(owner);
-        if (provider == null) return null;
+    public string? ShowFolderDialog(IPlatformWindow? owner, FolderDialogOptions options) =>
+        ShowFolderDialogs(owner, options)?[0];
 
-        var folders = WaitOnUIThread(provider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-        {
-            Title = options.Title,
-            AllowMultiple = false,
-            SuggestedStartLocation = StartLocation(provider, options.InitialDirectory),
-        }));
-        return folders is { Count: > 0 } ? folders[0].Path.LocalPath : null;
+    public string[]? ShowFolderDialogs(IPlatformWindow? owner, FolderDialogOptions options)
+    {
+        if (OperatingSystem.IsWindows() && WindowsPicker.Available)
+            return WindowsPicker.Show(owner, options);
+        var provider = StorageProviderFor(owner);
+        return provider == null ? null : WaitOnUIThread(AvaloniaStorage.ChooseFoldersAsync(provider, options));
     }
 
     private IStorageProvider? StorageProviderFor(IPlatformWindow? owner)
@@ -204,35 +247,10 @@ public sealed class AvaloniaPlatform : IPlatform
         return null;
     }
 
-    private static IStorageFolder? StartLocation(IStorageProvider provider, string directory)
-    {
-        if (string.IsNullOrEmpty(directory)) return null;
-        try
-        {
-            return WaitOnUIThread(provider.TryGetFolderFromPathAsync(directory));
-        }
-        catch (Exception)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>Turns a WinForms filter ("Text|*.txt|All|*.*") into Avalonia's file types.</summary>
-    private static List<FilePickerFileType>? ToFileTypes(string filter)
-    {
-        if (string.IsNullOrEmpty(filter)) return null;
-        var parts = filter.Split('|');
-        var types = new List<FilePickerFileType>();
-        for (int i = 0; i + 1 < parts.Length; i += 2)
-        {
-            var patterns = new List<string>(parts[i + 1].Split(';', StringSplitOptions.RemoveEmptyEntries));
-            types.Add(new FilePickerFileType(parts[i]) { Patterns = patterns });
-        }
-        return types.Count > 0 ? types : null;
-    }
-
     public ScreenInfo[] GetScreens()
     {
+        if (OperatingSystem.IsWindows() && WindowsDesktop.Instance.GetScreens() is { Length: > 0 } monitors)
+            return monitors;
         Initialize();
         // Screens hang off a window in Avalonia; borrow the first one there is, or report a default.
         var lifetime = Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;

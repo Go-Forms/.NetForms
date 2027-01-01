@@ -131,7 +131,9 @@ internal abstract class PrintBackend
     /// <summary>The backend of this OS. Tests replace it with one whose printers they own.</summary>
     public static PrintBackend Current
     {
-        get => s_current ??= OperatingSystem.IsWindows() ? new WindowsPrintBackend() : new CupsPrintBackend();
+        get => s_current ??= OperatingSystem.IsBrowser() || OperatingSystem.IsAndroid()
+            ? throw new PlatformNotSupportedException("Printing requires a desktop host.")
+            : OperatingSystem.IsWindows() ? new WindowsPrintBackend() : new CupsPrintBackend();
         set => s_current = value;
     }
 

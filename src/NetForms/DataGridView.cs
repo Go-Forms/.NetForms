@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Drawing;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using Parts = System.Windows.Forms.DataGridViewPaintParts;
 
 namespace System.Windows.Forms;
 
@@ -14,8 +15,11 @@ namespace System.Windows.Forms;
 /// unbound grid and in the bound objects otherwise, so binding never duplicates the data.
 /// </summary>
 [DefaultEvent(nameof(CellContentClick))]
-public class DataGridView : Control, ISupportInitialize
+[Docking(DockingBehavior.Ask)]
+public partial class DataGridView : Control, ISupportInitialize
 {
+    protected override bool CanEnableIme => false;
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -61,9 +65,8 @@ public class DataGridView : Control, ISupportInitialize
 
     private readonly DataGridViewColumnCollection _columns;
     private readonly DataGridViewRowCollection _rows;
-    private readonly HashSet<(int Column, int Row)> _selection = new();
-    private readonly ScrollBarCore _vscroll;
-    private readonly ScrollBarCore _hscroll;
+    private readonly VScrollBar _vscroll = new() { Visible = false };
+    private readonly HScrollBar _hscroll = new() { Visible = false };
 
     private Point _scroll;
     private Size _content;
@@ -94,15 +97,12 @@ public class DataGridView : Control, ISupportInitialize
     public DataGridView()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.StandardClick | ControlStyles.Selectable | ControlStyles.ResizeRedraw, true);
-        _columns = new DataGridViewColumnCollection(this);
-        _rows = new DataGridViewRowCollection(this);
-        _vscroll = new ScrollBarCore(this, vertical: true, (v, _) => ScrollTo(_scroll.X, v));
-        _hscroll = new ScrollBarCore(this, vertical: false, (v, _) => ScrollTo(v, _scroll.Y));
+        _columns = CreateColumnsInstance();
+        _rows = CreateRowsInstance();
 
         RowTemplate = new DataGridViewRow();
         // WinForms sizes the default row from the font: Font.Height + 9 (25 at 9pt Segoe UI).
         RowTemplate.Height = Font.Height + 9;
-        BackgroundColor = SystemColors.AppWorkspace;
         BackColor = SystemColors.Window;
 
         _defaultCellStyle = DefaultDefaultCellStyle();
@@ -111,8 +111,16 @@ public class DataGridView : Control, ISupportInitialize
         _ambientColumnHeadersFont = _columnHeadersDefaultCellStyle.Font;
         _rowHeadersDefaultCellStyle = DefaultRowHeadersDefaultCellStyle();
         _ambientRowHeadersFont = _rowHeadersDefaultCellStyle.Font;
-        RowsDefaultCellStyle = new DataGridViewCellStyle();
-        AlternatingRowsDefaultCellStyle = new DataGridViewCellStyle();
+        _defaultCellStyle.Attach(this, DataGridViewCellStyleScopes.DataGridView);
+        _columnHeadersDefaultCellStyle.Attach(this, DataGridViewCellStyleScopes.ColumnHeaders);
+        _rowHeadersDefaultCellStyle.Attach(this, DataGridViewCellStyleScopes.RowHeaders);
+        _rowsDefaultCellStyle.Attach(this, DataGridViewCellStyleScopes.Rows);
+        _alternatingRowsDefaultCellStyle.Attach(this, DataGridViewCellStyleScopes.AlternatingRows);
+        _vscroll.Left = Width - _vscroll.Width;
+        _hscroll.Top = Height - _hscroll.Height;
+        _vscroll.Scroll += ScrollBarScrolled;
+        _hscroll.Scroll += ScrollBarScrolled;
+        Controls.AddRange(_hscroll, _vscroll);
     }
 
     // --- design-time serialization ---------------------------------------------------------------
@@ -131,14 +139,14 @@ public class DataGridView : Control, ISupportInitialize
 
     internal bool ShouldSerializeAlternatingRowsDefaultCellStyle() => !AlternatingRowsDefaultCellStyle.IsEquivalentTo(s_emptyStyle);
 
-    internal bool ShouldSerializeBackgroundColor() => BackgroundColor != SystemColors.AppWorkspace;
+    internal bool ShouldSerializeBackgroundColor() => BackgroundColor != SystemColors.ControlDark;
 
-    internal bool ShouldSerializeGridColor() => GridColor != Color.FromArgb(0xD0, 0xD0, 0xD0);
+    internal bool ShouldSerializeGridColor() => GridColor != SystemColors.WindowFrame;
 
     internal bool ShouldSerializeColumnHeadersHeight() =>
         _columnHeadersHeightSizeMode != DataGridViewColumnHeadersHeightSizeMode.AutoSize && _columnHeadersHeight != 23;
 
-    internal bool ShouldSerializeRowHeadersWidth() => _rowHeadersWidth != 41;
+    internal bool ShouldSerializeRowHeadersWidth() => !RowHeadersAutoSized && _rowHeadersWidth != 41;
 
     protected override Size DefaultSize => new Size(240, 150);
 
@@ -150,6 +158,22 @@ public class DataGridView : Control, ISupportInitialize
     [Browsable(false)]
     public DataGridViewRowCollection Rows => _rows;
 
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public DataGridViewCell this[int columnIndex, int rowIndex]
+    {
+        get => _rows[rowIndex].Cells[columnIndex];
+        set => _rows[rowIndex].Cells[columnIndex] = value;
+    }
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public DataGridViewCell this[string columnName, int rowIndex]
+    {
+        get => _rows[rowIndex].Cells[columnName];
+        set => _rows[rowIndex].Cells[columnName] = value;
+    }
+
     /// <summary>The number of rows; setting it adds rows from the template or removes them from the end (VirtualMode grids size themselves this way).</summary>
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -160,12 +184,12 @@ public class DataGridView : Control, ISupportInitialize
         get => _rows.Count;
         set
         {
-            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            if (value < (AllowUserToAddRows ? 1 : 0)) throw new ArgumentOutOfRangeException(nameof(value));
             if (value == _rows.Count) return;
             if (IsBound) throw new InvalidOperationException("RowCount property cannot be set on a data-bound DataGridView control.");
             if (value > 0 && _columns.Count == 0) ColumnCount = 1;
             if (value > _rows.Count) _rows.Add(value - _rows.Count);
-            else while (_rows.Count > value) _rows.RemoveAt(_rows.Count - 1);
+            else while (_rows.Count > value) _rows.RemoveAt(_rows.Count - (_hasNewRow ? 2 : 1));
         }
     }
 
@@ -207,7 +231,7 @@ public class DataGridView : Control, ISupportInitialize
     /// <summary>Adds or drops the new row after whatever decides it changed (columns, AllowUserToAddRows, DataSource).</summary>
     internal void UpdateNewRow()
     {
-        bool want = _allowUserToAddRows && _dataSource == null && _columns.Count > 0;
+        bool want = WantsNewRow;
         if (want == _hasNewRow) return;
         if (want)
         {
@@ -215,7 +239,11 @@ public class DataGridView : Control, ISupportInitialize
         }
         else
         {
-            if (_currentCell?.OwningRow?.Index == _rows.Count - 1) SetCurrentCell(null, validate: false);
+            if (_currentCell?.OwningRow?.Index == _rows.Count - 1)
+            {
+                _pendingNewRow = null;
+                SetCurrentCell(null, validate: false);
+            }
             _hasNewRow = false;
             _rows.RemoveAtCore(_rows.Count - 1);
         }
@@ -258,7 +286,7 @@ public class DataGridView : Control, ISupportInitialize
         int column = FirstVisibleColumnIndex(), row = -1;
         for (int r = 0; r < _rows.Count && row < 0; r++)
         {
-            if (_rows[r].Visible && r != NewRowIndex) row = r;
+            if (_rows.IsVisible(r) && r != NewRowIndex) row = r;
         }
         if (column < 0 || row < 0) return;
         if (!SetCurrentCell(column, row, validate: false)) return;
@@ -269,7 +297,9 @@ public class DataGridView : Control, ISupportInitialize
     protected override void OnCreateControl()
     {
         base.OnCreateControl();
-        MakeFirstDisplayedCellCurrentCell();
+        EnsureLayout();
+        if (IsBound) OnBoundPositionChanged(_currencyManager, EventArgs.Empty);
+        else MakeFirstDisplayedCellCurrentCell();
     }
 
     internal DataGridViewRow CreateRowFromTemplate()
@@ -349,9 +379,9 @@ public class DataGridView : Control, ISupportInitialize
                 if (value.Alignment == DataGridViewContentAlignment.NotSet) value.Alignment = defaults.Alignment;
                 if (value.WrapMode == DataGridViewTriState.NotSet) value.WrapMode = defaults.WrapMode;
             }
-            _defaultCellStyle = value;
+            bool changed = ReplaceStyle(ref _defaultCellStyle, value, DataGridViewCellStyleScopes.DataGridView);
             _ambientFont = ReferenceEquals(value.Font, Font) ? Font : null;
-            InvalidateGridLayout();
+            if (changed) OnDefaultCellStyleChanged(EventArgs.Empty);
         }
     }
 
@@ -364,9 +394,9 @@ public class DataGridView : Control, ISupportInitialize
         get => _columnHeadersDefaultCellStyle;
         set
         {
-            _columnHeadersDefaultCellStyle = value ?? DefaultColumnHeadersDefaultCellStyle();
+            bool changed = ReplaceStyle(ref _columnHeadersDefaultCellStyle, value ?? DefaultColumnHeadersDefaultCellStyle(), DataGridViewCellStyleScopes.ColumnHeaders);
             _ambientColumnHeadersFont = ReferenceEquals(_columnHeadersDefaultCellStyle.Font, Font) ? Font : null;
-            InvalidateGridLayout();
+            if (changed) OnColumnHeadersDefaultCellStyleChanged(EventArgs.Empty);
         }
     }
 
@@ -379,64 +409,155 @@ public class DataGridView : Control, ISupportInitialize
         get => _rowHeadersDefaultCellStyle;
         set
         {
-            _rowHeadersDefaultCellStyle = value ?? DefaultRowHeadersDefaultCellStyle();
+            bool changed = ReplaceStyle(ref _rowHeadersDefaultCellStyle, value ?? DefaultRowHeadersDefaultCellStyle(), DataGridViewCellStyleScopes.RowHeaders);
             _ambientRowHeadersFont = ReferenceEquals(_rowHeadersDefaultCellStyle.Font, Font) ? Font : null;
-            InvalidateGridLayout();
+            if (changed) OnRowHeadersDefaultCellStyleChanged(EventArgs.Empty);
         }
     }
 
     [Category("Appearance")]
     [Description("The default style applied to the row cells of the DataGridView.")]
-    public DataGridViewCellStyle RowsDefaultCellStyle { get; set; }
+    public DataGridViewCellStyle RowsDefaultCellStyle
+    {
+        get => _rowsDefaultCellStyle;
+        set
+        {
+            if (ReplaceStyle(ref _rowsDefaultCellStyle, value ?? new DataGridViewCellStyle(), DataGridViewCellStyleScopes.Rows))
+                OnRowsDefaultCellStyleChanged(EventArgs.Empty);
+        }
+    }
+
+    private DataGridViewCellStyle _rowsDefaultCellStyle = new();
 
     [Category("Appearance")]
     [Description("The default cell style applied to odd-numbered rows.")]
-    public DataGridViewCellStyle AlternatingRowsDefaultCellStyle { get; set; }
+    public DataGridViewCellStyle AlternatingRowsDefaultCellStyle
+    {
+        get => _alternatingRowsDefaultCellStyle;
+        set
+        {
+            if (ReplaceStyle(ref _alternatingRowsDefaultCellStyle, value ?? new DataGridViewCellStyle(), DataGridViewCellStyleScopes.AlternatingRows))
+                OnAlternatingRowsDefaultCellStyleChanged(EventArgs.Empty);
+        }
+    }
+
+    private DataGridViewCellStyle _alternatingRowsDefaultCellStyle = new();
 
     [Category("Appearance")]
     [Description("The color of the grid lines separating the cells of the DataGridView.")]
-    public Color GridColor { get; set; } = Color.FromArgb(0xD0, 0xD0, 0xD0);
+    public Color GridColor
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            if (value.IsEmpty || value.A != 255) throw new ArgumentException("The grid requires an opaque color.");
+            field = value;
+            OnGridColorChanged(EventArgs.Empty);
+            Invalidate();
+        }
+    } = SystemColors.WindowFrame;
 
     [Category("Appearance")]
     [Description("The background color of the DataGridView.")]
-    public Color BackgroundColor { get; set; }
+    public Color BackgroundColor
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            if (value.IsEmpty || value.A != 255) throw new ArgumentException("The grid requires an opaque color.");
+            field = value;
+            OnBackgroundColorChanged(EventArgs.Empty);
+            Invalidate();
+        }
+    } = SystemColors.ControlDark;
 
     [Category("Appearance")]
     [Description("The border style for the DataGridView.")]
     [DefaultValue(BorderStyle.FixedSingle)]
-    public BorderStyle BorderStyle { get; set; } = BorderStyle.FixedSingle;
+    public BorderStyle BorderStyle
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(BorderStyle));
+            field = value;
+            OnBorderStyleChanged(EventArgs.Empty);
+            InvalidateGridLayout();
+        }
+    } = BorderStyle.FixedSingle;
 
     [Category("Appearance")]
     [Description("The cell border style for the DataGridView.")]
     [DefaultValue(DataGridViewCellBorderStyle.Single)]
-    public DataGridViewCellBorderStyle CellBorderStyle { get; set; } = DataGridViewCellBorderStyle.Single;
+    public DataGridViewCellBorderStyle CellBorderStyle
+    {
+        get => AdvancedCellBorderStyle.CellStyle;
+        set => AdvancedCellBorderStyle.SetCell(value);
+    }
 
     [Category("Appearance")]
     [Description("The border style applied to the column headers.")]
     [DefaultValue(DataGridViewHeaderBorderStyle.Raised)]
-    public DataGridViewHeaderBorderStyle ColumnHeadersBorderStyle { get; set; } = DataGridViewHeaderBorderStyle.Raised;
+    public DataGridViewHeaderBorderStyle ColumnHeadersBorderStyle
+    {
+        get => AdvancedColumnHeadersBorderStyle.HeaderStyle;
+        set => AdvancedColumnHeadersBorderStyle.SetHeader(value);
+    }
 
     [Category("Appearance")]
     [Description("The border style of the row header cells.")]
     [DefaultValue(DataGridViewHeaderBorderStyle.Raised)]
-    public DataGridViewHeaderBorderStyle RowHeadersBorderStyle { get; set; } = DataGridViewHeaderBorderStyle.Raised;
+    public DataGridViewHeaderBorderStyle RowHeadersBorderStyle
+    {
+        get => AdvancedRowHeadersBorderStyle.HeaderStyle;
+        set => AdvancedRowHeadersBorderStyle.SetHeader(value);
+    }
 
     [Category("Appearance")]
     [Description("Indicates whether the column headers row is displayed.")]
     [DefaultValue(true)]
-    public bool ColumnHeadersVisible { get; set; } = true;
+    public bool ColumnHeadersVisible
+    {
+        get => _columnHeadersVisible;
+        set
+        {
+            if (_columnHeadersVisible == value) return;
+            if (!value && AutoSizeColumnsMode == DataGridViewAutoSizeColumnsMode.ColumnHeader)
+                throw new InvalidOperationException("The column widths depend on the headers.");
+            _columnHeadersVisible = value;
+            InvalidateGridLayout();
+        }
+    }
+
+    private bool _columnHeadersVisible = true;
 
     [Category("Appearance")]
     [Description("Indicates whether the column that contains row headers is displayed.")]
     [DefaultValue(true)]
-    public bool RowHeadersVisible { get; set; } = true;
+    public bool RowHeadersVisible
+    {
+        get => _rowHeadersVisible;
+        set
+        {
+            if (_rowHeadersVisible == value) return;
+            if (!value && AutoSizeRowsMode is DataGridViewAutoSizeRowsMode.AllHeaders or DataGridViewAutoSizeRowsMode.DisplayedHeaders)
+                throw new InvalidOperationException("The row heights depend on the headers.");
+            _rowHeadersVisible = value;
+            InvalidateGridLayout();
+        }
+    }
+
+    private bool _rowHeadersVisible = true;
 
     [Category("Appearance")]
     [Description("The height, in pixels, of the column headers row.")]
     [Localizable(true)]
     public int ColumnHeadersHeight
     {
-        get => ColumnHeadersVisible ? _columnHeadersHeight : 0;
+        get => _columnHeadersHeight;
         set
         {
             if (value < 4 || value > 32768) throw new ArgumentOutOfRangeException(nameof(value));
@@ -494,29 +615,8 @@ public class DataGridView : Control, ISupportInitialize
         ColumnHeadersHeightSizeModeChanged?.Invoke(this, e);
     }
 
-    /// <summary>Fits the column headers row to the tallest header text (one line, as the headers are drawn).</summary>
-    public void AutoResizeColumnHeadersHeight()
-    {
-        if (!ColumnHeadersVisible) return;
-        int height = 0;
-        var style = ColumnHeadersDefaultCellStyle;
-        var font = style.Font ?? Font;
-        foreach (DataGridViewColumn column in _columns)
-        {
-            if (!column.Visible) continue;
-            var text = string.IsNullOrEmpty(column.HeaderText) ? "Ag" : column.HeaderText;
-            height = Math.Max(height, TextRenderer.MeasureText(text, font).Height + style.Padding.Vertical + ColumnHeaderTextMargin);
-        }
-        if (height == 0) height = TextRenderer.MeasureText("Ag", font).Height + style.Padding.Vertical + ColumnHeaderTextMargin;
-        height = Math.Clamp(height, 4, 32768);
-        if (height == _columnHeadersHeight) return;
-        _columnHeadersHeight = height;
-        InvalidateGridLayout();
-        OnColumnHeadersHeightChanged(EventArgs.Empty);
-    }
-
-    /// <summary>What a header row adds to its text: the default 23 over Segoe UI 9's 15.</summary>
-    private const int ColumnHeaderTextMargin = 8;
+    private int HeaderWidth => RowHeadersVisible ? RowHeadersWidth : 0;
+    private int HeaderHeight => ColumnHeadersVisible ? ColumnHeadersHeight : 0;
 
     [Category("Layout")]
     [Description("The scroll bars the DataGridView shows when its content does not fit.")]
@@ -541,24 +641,59 @@ public class DataGridView : Control, ISupportInitialize
     [Localizable(true)]
     public int RowHeadersWidth
     {
-        get => RowHeadersVisible ? _rowHeadersWidth : 0;
+        get => _rowHeadersWidth;
         set
         {
             if (value < 4 || value > 32768) throw new ArgumentOutOfRangeException(nameof(value));
-            _rowHeadersWidth = value;
-            InvalidateGridLayout();
+            if (RowHeadersAutoSized) _cachedRowHeadersWidth = value;
+            else SetRowHeadersWidth(value);
         }
     }
 
     [Category("Layout")]
     [Description("Determines the auto size mode for the visible columns.")]
     [DefaultValue(DataGridViewAutoSizeColumnsMode.None)]
-    public DataGridViewAutoSizeColumnsMode AutoSizeColumnsMode { get; set; } = DataGridViewAutoSizeColumnsMode.None;
+    public DataGridViewAutoSizeColumnsMode AutoSizeColumnsMode
+    {
+        get => _autoSizeColumnsMode;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DataGridViewAutoSizeColumnsMode));
+            if (value == _autoSizeColumnsMode) return;
+            if (!ColumnHeadersVisible && value == DataGridViewAutoSizeColumnsMode.ColumnHeader)
+                throw new InvalidOperationException("The column headers must be visible to use this sizing mode.");
+            var previous = new DataGridViewAutoSizeColumnMode[ColumnCount];
+            foreach (var column in _columns) previous[column.Index] = column.InheritedAutoSizeMode;
+            _autoSizeColumnsMode = value;
+            InvalidateGridLayout();
+            OnAutoSizeColumnsModeChanged(new DataGridViewAutoSizeColumnsModeEventArgs(previous));
+        }
+    }
 
     [Category("Behavior")]
     [Description("Indicates how the cells of the DataGridView can be selected.")]
     [DefaultValue(DataGridViewSelectionMode.RowHeaderSelect)]
-    public DataGridViewSelectionMode SelectionMode { get; set; } = DataGridViewSelectionMode.RowHeaderSelect;
+    public DataGridViewSelectionMode SelectionMode
+    {
+        get => _selectionMode;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DataGridViewSelectionMode));
+            if (value == _selectionMode) return;
+            if (value is DataGridViewSelectionMode.ColumnHeaderSelect or DataGridViewSelectionMode.FullColumnSelect)
+            {
+                foreach (var column in _columns)
+                    if (column.SortMode == DataGridViewColumnSortMode.Automatic)
+                        throw new InvalidOperationException("Automatic column sorting conflicts with column selection.");
+            }
+            ClearSelection();
+            _selectionMode = value;
+        }
+    }
+
+    private DataGridViewSelectionMode _selectionMode = DataGridViewSelectionMode.RowHeaderSelect;
+    private bool RowSelectionEnabled => SelectionMode is DataGridViewSelectionMode.RowHeaderSelect or DataGridViewSelectionMode.FullRowSelect;
+    private bool ColumnSelectionEnabled => SelectionMode is DataGridViewSelectionMode.ColumnHeaderSelect or DataGridViewSelectionMode.FullColumnSelect;
 
     [Category("Behavior")]
     [Description("Identifies the mode that determines how cell editing is started.")]
@@ -636,6 +771,8 @@ public class DataGridView : Control, ISupportInitialize
             if (_allowUserToAddRows == value) return;
             _allowUserToAddRows = value;
             UpdateNewRow();
+            if (value && IsBound) MakeFirstDisplayedCellCurrentCell();
+            OnAllowUserToAddRowsChanged(EventArgs.Empty);
             InvalidateGridLayout();
         }
     }
@@ -645,32 +782,97 @@ public class DataGridView : Control, ISupportInitialize
     [Category("Behavior")]
     [Description("Indicates whether the user is allowed to delete rows from the DataGridView.")]
     [DefaultValue(true)]
-    public bool AllowUserToDeleteRows { get; set; } = true;
+    public bool AllowUserToDeleteRows
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            OnAllowUserToDeleteRowsChanged(EventArgs.Empty);
+            Invalidate();
+        }
+    } = true;
 
     [Category("Behavior")]
     [Description("Indicates whether users can resize columns.")]
     [DefaultValue(true)]
-    public bool AllowUserToResizeColumns { get; set; } = true;
+    public bool AllowUserToResizeColumns
+    {
+        get => _allowUserToResizeColumns;
+        set
+        {
+            if (_allowUserToResizeColumns == value) return;
+            _allowUserToResizeColumns = value;
+            OnAllowUserToResizeColumnsChanged(EventArgs.Empty);
+        }
+    }
+
+    private bool _allowUserToResizeColumns = true;
 
     [Category("Behavior")]
     [Description("Indicates whether users can resize rows.")]
     [DefaultValue(true)]
-    public bool AllowUserToResizeRows { get; set; } = true;
+    public bool AllowUserToResizeRows
+    {
+        get => _allowUserToResizeRows;
+        set
+        {
+            if (_allowUserToResizeRows == value) return;
+            _allowUserToResizeRows = value;
+            OnAllowUserToResizeRowsChanged(EventArgs.Empty);
+        }
+    }
+
+    private bool _allowUserToResizeRows = true;
 
     [Category("Behavior")]
     [Description("Indicates whether manual column repositioning is enabled.")]
     [DefaultValue(false)]
-    public bool AllowUserToOrderColumns { get; set; }
+    public bool AllowUserToOrderColumns
+    {
+        get => _allowUserToOrderColumns;
+        set
+        {
+            if (_allowUserToOrderColumns == value) return;
+            _allowUserToOrderColumns = value;
+            OnAllowUserToOrderColumnsChanged(EventArgs.Empty);
+        }
+    }
+
+    private bool _allowUserToOrderColumns;
 
     [Category("Behavior")]
     [Description("Indicates whether the user is allowed to select more than one cell, row, or column of the DataGridView at a time.")]
     [DefaultValue(true)]
-    public bool MultiSelect { get; set; } = true;
+    public bool MultiSelect
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (!value && _selectedCells.Count + _selectedRows.Count + _selectedColumns.Count > 1) ClearSelection();
+            OnMultiSelectChanged(EventArgs.Empty);
+            Invalidate();
+        }
+    } = true;
 
     [Category("Behavior")]
     [Description("Indicates whether the user can edit the cells of the DataGridView control.")]
     [DefaultValue(false)]
-    public bool ReadOnly { get; set; }
+    public bool ReadOnly
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            if (value && IsCurrentCellInEditMode && !EndEdit()) throw new InvalidOperationException("The current edit could not be committed.");
+            field = value;
+            OnReadOnlyChanged(EventArgs.Empty);
+            Invalidate();
+        }
+    }
 
     [Category("Behavior")]
     [Description("Indicates whether you have provided your own data-management operations for the DataGridView control.")]
@@ -681,6 +883,34 @@ public class DataGridView : Control, ISupportInitialize
     [Description("Indicates whether or not ToolTips will show when the mouse pointer pauses on a cell.")]
     [DefaultValue(true)]
     public bool ShowCellToolTips { get; set; } = true;
+
+    [Category("Appearance")]
+    [Description("Shows an error icon in cells with error text.")]
+    [DefaultValue(true)]
+    public bool ShowCellErrors
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            Invalidate();
+        }
+    } = true;
+
+    [Category("Appearance")]
+    [Description("Shows an error icon in row headers with error text.")]
+    [DefaultValue(true)]
+    public bool ShowRowErrors
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            Invalidate();
+        }
+    } = true;
 
     [Category("Appearance")]
     [Description("Indicates whether row and column headers use the visual styles of the user's current theme if visual styles are enabled for the application.")]
@@ -700,7 +930,30 @@ public class DataGridView : Control, ISupportInitialize
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public DataGridViewTopLeftHeaderCell TopLeftHeaderCell { get; } = new();
+    [System.Diagnostics.CodeAnalysis.AllowNull]
+    public DataGridViewHeaderCell TopLeftHeaderCell
+    {
+        get
+        {
+            if (_topLeftHeaderCell == null)
+            {
+                _topLeftHeaderCell = new DataGridViewTopLeftHeaderCell();
+                _topLeftHeaderCell.SetDataGridView(this);
+            }
+            return _topLeftHeaderCell;
+        }
+        set
+        {
+            if (ReferenceEquals(value, _topLeftHeaderCell)) return;
+            if (value?.DataGridView != null) throw new InvalidOperationException("The header already belongs to a grid.");
+            _topLeftHeaderCell?.SetDataGridView(null);
+            _topLeftHeaderCell = value;
+            value?.SetDataGridView(this);
+            Invalidate();
+        }
+    }
+
+    private DataGridViewHeaderCell? _topLeftHeaderCell;
 
     // --- data binding --------------------------------------------------------------------------------
 
@@ -717,6 +970,8 @@ public class DataGridView : Control, ISupportInitialize
             _dataSource = value;
             AttachDataSource();
             UpdateNewRow();
+            OnDataSourceChanged(EventArgs.Empty);
+            NotifyBindingReset();
         }
     }
 
@@ -732,14 +987,34 @@ public class DataGridView : Control, ISupportInitialize
             _dataMember = value ?? string.Empty;
             DetachDataSource();
             AttachDataSource();
+            OnDataMemberChanged(EventArgs.Empty);
+            NotifyBindingReset();
         }
     }
 
     [DefaultValue(true)]
     [Browsable(false)]
-    public bool AutoGenerateColumns { get; set; } = true;
+    public bool AutoGenerateColumns
+    {
+        get => _autoGenerateColumns;
+        set
+        {
+            if (_autoGenerateColumns == value) return;
+            _autoGenerateColumns = value;
+            if (value && IsBound)
+            {
+                GenerateColumns();
+                if (Created) OnBoundPositionChanged(_currencyManager, EventArgs.Empty);
+            }
+            OnAutoGenerateColumnsChanged(EventArgs.Empty);
+        }
+    }
+
+    private bool _autoGenerateColumns = true;
 
     internal bool IsBound => _boundList != null;
+
+    internal object? GetBoundItem(int index) => _boundList != null && (uint)index < (uint)_boundList.Count ? _boundList[index] : null;
 
     /// <summary>
     /// The bound list is <c>BindingContext[DataSource, DataMember]</c>, as in WinForms: so a DataSet with a table
@@ -749,6 +1024,8 @@ public class DataGridView : Control, ISupportInitialize
     /// </summary>
     private void DetachDataSource()
     {
+        if (IsBound) EndStaleCellEdit();
+        if (_pendingNewRow != null) FinishBoundRow(_pendingNewRow, _currentRowDirty);
         if (_currencyManager != null)
         {
             _currencyManager.ListChanged -= OnBoundListChanged;
@@ -771,7 +1048,11 @@ public class DataGridView : Control, ISupportInitialize
         {
             _currencyManager = null;
             _boundList = null;
-            if (_dataSource == null) _rows.Clear();
+            if (_dataSource == null)
+            {
+                RemoveGeneratedColumns();
+                _rows.Clear();
+            }
             InvalidateGridLayout();
             return;
         }
@@ -782,7 +1063,7 @@ public class DataGridView : Control, ISupportInitialize
         _currencyManager.PositionChanged += OnBoundPositionChanged;
         _currencyManager.MetaDataChanged += OnBoundMetaDataChanged;
         RebuildBoundRows();
-        OnBoundPositionChanged(_currencyManager, EventArgs.Empty);
+        if (Created) OnBoundPositionChanged(_currencyManager, EventArgs.Empty);
     }
 
     protected override void OnBindingContextChanged(EventArgs e)
@@ -791,8 +1072,14 @@ public class DataGridView : Control, ISupportInitialize
         {
             DetachDataSource();
             AttachDataSource();
+            NotifyBindingReset();
         }
         base.OnBindingContextChanged(e);
+    }
+
+    private void NotifyBindingReset()
+    {
+        if (IsBound) OnDataBindingComplete(new DataGridViewBindingCompleteEventArgs(ListChangedType.Reset));
     }
 
     private void OnBoundMetaDataChanged(object? sender, EventArgs e)
@@ -804,9 +1091,13 @@ public class DataGridView : Control, ISupportInitialize
     }
 
     /// <summary>The data source's current item moved (another control, or code): the current row follows.</summary>
-    private void OnBoundPositionChanged(object? sender, EventArgs e)
+    private void OnBoundPositionChanged(object? sender, EventArgs e) => FollowBoundPosition(select: true);
+
+    private void FollowBoundPosition(bool select)
     {
-        if (_currencyManager == null || _syncingPosition) return;
+        if (_currencyManager == null || _syncingPosition || _inBindingUpdate) return;
+        // CurrencyManager can move before it sends the corresponding ListChanged.
+        if (_currencyManager.Count != BoundRowCount) return;
         int row = _currencyManager.Position;
         if (row < 0 || row >= _rows.Count || _currentCell?.RowIndex == row) return;
         int column = _currentCell?.ColumnIndex ?? -1;
@@ -815,7 +1106,11 @@ public class DataGridView : Control, ISupportInitialize
         _syncingPosition = true;
         try
         {
-            SetCurrentCell(column, row, validate: false);
+            if (SetCurrentCell(column, row, validate: false))
+            {
+                if (select) SelectOnlyCell(column, row);
+                _anchor = (column, row);
+            }
         }
         finally
         {
@@ -823,13 +1118,12 @@ public class DataGridView : Control, ISupportInitialize
         }
     }
 
-    private int FirstVisibleColumnIndex()
+    private int FirstVisibleColumnIndex() => _columns.GetFirstColumn(DataGridViewElementStates.Visible)?.Index ?? -1;
+
+    private void RemoveGeneratedColumns()
     {
-        for (int i = 0; i < _columns.Count; i++)
-        {
-            if (_columns[i].Visible) return i;
-        }
-        return -1;
+        for (int i = _columns.Count - 1; i >= 0; i--)
+            if (_columns[i].IsAutoGenerated) _columns.RemoveAt(i);
     }
 
     /// <summary>
@@ -840,8 +1134,7 @@ public class DataGridView : Control, ISupportInitialize
     private void GenerateColumns()
     {
         if (_boundProperties == null) return;
-        for (int i = _columns.Count - 1; i >= 0; i--)
-            if (_columns[i].IsAutoGenerated) _columns.RemoveAt(i);
+        RemoveGeneratedColumns();
         int first = _columns.Count;
         foreach (PropertyDescriptor property in _boundProperties)
         {
@@ -898,26 +1191,48 @@ public class DataGridView : Control, ISupportInitialize
         // A related manager (a relation as the DataMember) swaps its list when the parent moves.
         if (_currencyManager != null) _boundList = _currencyManager.List;
         if (_inBindingUpdate) return;
-        RebuildBoundRows();
+        if (_boundList == null) return;
+        int count = _boundList.Count;
+        bool removedLastCurrent = false;
+        if (e.ListChangedType == ListChangedType.ItemChanged && e.NewIndex >= 0 && e.NewIndex < RowCount)
+            InvalidateGridLayout();
+        else if (e.ListChangedType == ListChangedType.ItemAdded && count == BoundRowCount + 1 && (uint)e.NewIndex < (uint)count)
+            _rows.InsertBound(e.NewIndex);
+        else if (e.ListChangedType == ListChangedType.ItemDeleted && count == BoundRowCount - 1 && (uint)e.NewIndex <= (uint)count)
+        {
+            removedLastCurrent = _currentCell?.RowIndex == e.NewIndex && e.NewIndex == count;
+            if (_currentCell?.RowIndex >= e.NewIndex) EndStaleCellEdit();
+            if (_pendingNewRow?.Index == e.NewIndex) _pendingNewRow = null;
+            _rows.RemoveAtCore(e.NewIndex);
+        }
+        else RebuildBoundRows();
+        if (e.ListChangedType != ListChangedType.ItemChanged)
+            FollowBoundPosition(select: !removedLastCurrent);
+        OnDataBindingComplete(new DataGridViewBindingCompleteEventArgs(e.ListChangedType));
     }
 
     private void RebuildBoundRows()
     {
         if (_boundList == null) return;
         var current = CurrentCellAddress;
-        var rows = new List<DataGridViewRow>(_boundList.Count);
-        for (int i = 0; i < _boundList.Count; i++) rows.Add(CreateRowFromTemplate());
-        _hasNewRow = false;   // a bound grid has no row for new records (yet: decision 147)
-        _rows.ResetTo(rows);
-        _selection.RemoveWhere(c => c.Row >= rows.Count || c.Column >= _columns.Count);
+        EndStaleCellEdit();
+        _pendingNewRow = null;
+        _hasNewRow = WantsNewRow;
+        _rows.ResetBound(_boundList.Count, _hasNewRow);
+        InvalidateGridLayout();
+        TrimSelection();
         // The current cell stays at its address in the new rows (or goes, when the list got shorter).
         if (_currentCell != null && !IsCurrentCellInEditMode)
         {
-            var moved = current.Y >= 0 && current.Y < rows.Count && current.X >= 0 && current.X < _columns.Count
+            var moved = current.Y >= 0 && current.Y < _boundList.Count && current.X >= 0 && current.X < _columns.Count
                 ? _rows[current.Y].Cells[current.X]
                 : null;
             _currentCell = moved;
-            if (moved == null) OnCurrentCellChanged(EventArgs.Empty);
+            if (moved == null)
+            {
+                ClearSelection();
+                OnCurrentCellChanged(EventArgs.Empty);
+            }
         }
         InvalidateGridLayout();
     }
@@ -926,7 +1241,6 @@ public class DataGridView : Control, ISupportInitialize
     {
         if (_boundProperties == null || columnIndex < 0 || columnIndex >= _columns.Count) return null;
         var name = _columns[columnIndex].DataPropertyName;
-        if (string.IsNullOrEmpty(name)) name = _columns[columnIndex].Name;
         return string.IsNullOrEmpty(name) ? null : _boundProperties.Find(name, true);
     }
 
@@ -948,6 +1262,7 @@ public class DataGridView : Control, ISupportInitialize
         {
             _inBindingUpdate = true;
             property.SetValue(item, ConvertForProperty(value, property.PropertyType));
+            if (_currentCell?.RowIndex == rowIndex) _currentRowDirty = true;
             return true;
         }
         catch (Exception ex)
@@ -1130,7 +1445,7 @@ public class DataGridView : Control, ISupportInitialize
     protected virtual void OnCellEndEdit(DataGridViewCellEventArgs e) => CellEndEdit?.Invoke(this, e);
     protected virtual void OnCellBeginEdit(DataGridViewCellCancelEventArgs e) => CellBeginEdit?.Invoke(this, e);
     protected virtual void OnCellFormatting(DataGridViewCellFormattingEventArgs e) => CellFormatting?.Invoke(this, e);
-    protected virtual void OnCellPainting(DataGridViewCellPaintingEventArgs e) => CellPainting?.Invoke(this, e);
+    protected internal virtual void OnCellPainting(DataGridViewCellPaintingEventArgs e) => CellPainting?.Invoke(this, e);
     protected virtual void OnCellMouseClick(DataGridViewCellMouseEventArgs e) => CellMouseClick?.Invoke(this, e);
     protected virtual void OnCellValueNeeded(DataGridViewCellValueEventArgs e) => CellValueNeeded?.Invoke(this, e);
     protected virtual void OnCellValuePushed(DataGridViewCellValueEventArgs e) => CellValuePushed?.Invoke(this, e);
@@ -1140,7 +1455,8 @@ public class DataGridView : Control, ISupportInitialize
     protected virtual void OnRowsAdded(DataGridViewRowsAddedEventArgs e) => RowsAdded?.Invoke(this, e);
     protected virtual void OnRowsRemoved(DataGridViewRowsRemovedEventArgs e) => RowsRemoved?.Invoke(this, e);
     protected virtual void OnSortCompare(DataGridViewSortCompareEventArgs e) => SortCompare?.Invoke(this, e);
-    protected virtual void OnDataError(DataGridViewDataErrorEventArgs e) => DataError?.Invoke(this, e);
+    protected virtual void OnDataError(DataGridViewDataErrorEventArgs e) => OnDataError(true, e);
+    protected virtual void OnDataError(bool displayErrorDialogIfNoHandler, DataGridViewDataErrorEventArgs e) => DataError?.Invoke(this, e);
     protected virtual void OnUserDeletingRow(DataGridViewRowCancelEventArgs e) => UserDeletingRow?.Invoke(this, e);
     protected virtual void OnUserDeletedRow(DataGridViewRowEventArgs e) => UserDeletedRow?.Invoke(this, e);
     protected virtual void OnSorted(EventArgs e) => Sorted?.Invoke(this, e);
@@ -1178,18 +1494,38 @@ public class DataGridView : Control, ISupportInitialize
     internal void NotifyCellValueChanged(int columnIndex, int rowIndex)
     {
         OnCellValueChanged(new DataGridViewCellEventArgs(columnIndex, rowIndex));
-        Invalidate();
+        InvalidateGridLayout();
     }
 
-    internal void ColumnsChanged(DataGridViewColumn? added)
+    internal void BeforeRemovingColumn(DataGridViewColumn? column)
     {
-        // Every row needs a cell for the new column.
-        foreach (DataGridViewRow row in _rows)
+        if (column == null || _currentCell?.OwningColumn == column) SetCurrentCell(null, validate: false);
+        if (column == null || _sortedColumn == column)
         {
-            while (row.Cells.Count < _columns.Count) row.Cells.Add(_columns[row.Cells.Count].CreateCell());
-            while (row.Cells.Count > _columns.Count) row.Cells.RemoveAt(row.Cells.Count - 1);
-            row.Cells.Rebind();
+            _sortedColumn = null;
+            _sortOrder = SortOrder.None;
         }
+    }
+
+    internal void ColumnsChanged(DataGridViewColumn? added, int removedIndex = -1)
+    {
+        // A structural edit changes the physical cell indices. DisplayIndex never moves cells.
+        if (added != null) ShiftSelection(added.Index, 1, columns: true);
+        else if (removedIndex >= 0) ShiftSelection(removedIndex, -1, columns: true);
+        else
+        {
+            _selectedCells.Clear();
+            _selectedRows.Clear();
+            _selectedColumns.Clear();
+            _anchor = (-1, -1);
+        }
+        foreach (DataGridViewRow row in _rows.DistinctRows())
+        {
+            if (added != null) row.Cells.InsertInternal(added.Index, added.CreateCell());
+            else if (removedIndex >= 0) row.Cells.RemoveAtInternal(removedIndex);
+            else row.Cells.ClearInternal();
+        }
+
         if (_columns.Count == 0 && _dataSource == null && _rows.Count > 0)
         {
             // No columns, no rows: WinForms clears the rows with the last column.
@@ -1210,7 +1546,7 @@ public class DataGridView : Control, ISupportInitialize
 
     internal void NotifyRowsRemoved(DataGridViewRowsRemovedEventArgs e)
     {
-        _selection.RemoveWhere(c => c.Row >= _rows.Count);
+        TrimSelection();
         if (_currentCell != null && _currentCell.RowIndex < 0) SetCurrentCell(null);
         OnRowsRemoved(e);
         InvalidateGridLayout();
@@ -1252,64 +1588,63 @@ public class DataGridView : Control, ISupportInitialize
         get
         {
             var v = ViewportRectangle;
-            return new Rectangle(v.X + RowHeadersWidth, v.Y + ColumnHeadersHeight,
-                Math.Max(0, v.Width - RowHeadersWidth), Math.Max(0, v.Height - ColumnHeadersHeight));
+            return new Rectangle(v.X + HeaderWidth, v.Y + HeaderHeight,
+                Math.Max(0, v.Width - HeaderWidth), Math.Max(0, v.Height - HeaderHeight));
         }
+    }
+
+    protected override void OnLayout(LayoutEventArgs e)
+    {
+        base.OnLayout(e);
+        if (Created && !Disposing && !IsDisposed) EnsureLayout();
     }
 
     private void EnsureLayout()
     {
-        if (!_layoutDirty) return;
-        _layoutDirty = false;
-        ApplyAutoSizeColumns();
-
-        int width = 0;
-        foreach (DataGridViewColumn column in _columns)
+        if (!_layoutDirty || _measuringBands) return;
+        _measuringBands = true;
+        try
         {
-            if (column.Visible) width += column.Width;
+            // Displayed-only sizing needs a provisional viewport before measuring any content.
+            MeasureBands();
+            UpdateScrollBars();
+            if (RowHeadersAutoSized) AutoResizeRowHeadersWidth(_rowHeadersWidthSizeMode);
+            bool fill = ApplyAutoSizeColumns();
+            if (_columnHeadersHeightSizeMode == DataGridViewColumnHeadersHeightSizeMode.AutoSize)
+                AutoResizeColumnHeadersHeight();
+            if (_autoSizeRowsMode != DataGridViewAutoSizeRowsMode.None) AutoResizeRows(_autoSizeRowsMode);
+            bool vertical = _vVisible;
+            MeasureBands();
+            UpdateScrollBars();
+            if (fill && vertical != _vVisible)
+            {
+                DistributeFillWidth();
+                MeasureBands();
+                UpdateScrollBars();
+            }
+            _layoutDirty = false;
+            LayoutScrollBars();
         }
-        int height = 0;
-        foreach (DataGridViewRow row in _rows)
+        finally
         {
-            if (row.Visible) height += row.Height;
+            _measuringBands = false;
         }
-        _content = new Size(width, height);
-        UpdateScrollBars();
         if (_editingControl != null) PositionEditingControl(setLocation: true, setSize: true, setFocus: false);
     }
 
-    private void ApplyAutoSizeColumns()
+    private bool ApplyAutoSizeColumns()
     {
-        if (_columns.Count == 0) return;
-        var mode = AutoSizeColumnsMode;
-        if (mode == DataGridViewAutoSizeColumnsMode.None)
-        {
-            // A column may still opt in on its own.
-            foreach (DataGridViewColumn column in _columns)
-            {
-                if (column.AutoSizeMode is DataGridViewAutoSizeColumnMode.NotSet or DataGridViewAutoSizeColumnMode.None) continue;
-                if (column.AutoSizeMode == DataGridViewAutoSizeColumnMode.Fill) continue;
-                column.Width = MeasureColumn(column, column.AutoSizeMode);
-            }
-            return;
-        }
-
-        if (mode == DataGridViewAutoSizeColumnsMode.Fill)
-        {
-            DistributeFillWidth();
-            return;
-        }
-
-        foreach (DataGridViewColumn column in _columns)
+        bool fill = false;
+        foreach (var column in _columns)
         {
             if (!column.Visible) continue;
-            var columnMode = column.AutoSizeMode != DataGridViewAutoSizeColumnMode.NotSet
-                ? column.AutoSizeMode
-                : (DataGridViewAutoSizeColumnMode)mode;
-            if (columnMode is DataGridViewAutoSizeColumnMode.None or DataGridViewAutoSizeColumnMode.NotSet) continue;
-            if (columnMode == DataGridViewAutoSizeColumnMode.Fill) continue;
-            column.Width = MeasureColumn(column, columnMode);
+            var mode = column.InheritedAutoSizeMode;
+            if (mode == DataGridViewAutoSizeColumnMode.Fill) fill = true;
+            else if (mode != DataGridViewAutoSizeColumnMode.None)
+                column.Width = column.GetPreferredWidth(mode, true);
         }
+        if (fill) DistributeFillWidth();
+        return fill;
     }
 
     /// <summary>
@@ -1319,70 +1654,65 @@ public class DataGridView : Control, ISupportInitialize
     private void DistributeFillWidth()
     {
         var fill = new List<DataGridViewColumn>();
-        int fixedWidth = 0;
-        float totalWeight = 0;
+        long fixedWidth = 0;
+        double totalWeight = 0;
         foreach (DataGridViewColumn column in _columns)
         {
             if (!column.Visible) continue;
-            var columnMode = column.AutoSizeMode;
-            if (columnMode is DataGridViewAutoSizeColumnMode.None)
+            if (column.InheritedAutoSizeMode != DataGridViewAutoSizeColumnMode.Fill)
             {
                 fixedWidth += column.Width;
                 continue;
             }
-            if (columnMode is not DataGridViewAutoSizeColumnMode.NotSet and not DataGridViewAutoSizeColumnMode.Fill)
-            {
-                column.Width = MeasureColumn(column, columnMode);
-                fixedWidth += column.Width;
-                continue;
-            }
+
             fill.Add(column);
             totalWeight += column.FillWeight;
         }
         if (fill.Count == 0 || totalWeight <= 0) return;
 
-        var viewport = InnerRectangle;
-        int available = Math.Max(0, viewport.Width - RowHeadersWidth - fixedWidth - (_vVisible ? ScrollBarCore.Thickness : 0));
+        // The native grid reserves a single divider when row headers are
+        // hidden and one border pixel per side for either frame style.
+        int header = RowHeadersVisible ? HeaderWidth : 1;
+        int border = BorderStyle == BorderStyle.None ? 0 : 2;
+        int available = (int)Math.Max(0, (long)Width - border - header - fixedWidth - (_vVisible ? ScrollBarCore.Thickness : 0));
+        // Reserve columns that would not fit their minimum before dividing
+        // the remaining pixels. A wider minimum can constrain the next one.
+        fill.Sort(static (a, b) => ((double)b.MinimumWidth / b.FillWeight).CompareTo((double)a.MinimumWidth / a.FillWeight));
+        int constrained = 0;
+        while (constrained < fill.Count)
+        {
+            var column = fill[constrained];
+            if (available * (double)column.FillWeight >= column.MinimumWidth * totalWeight) break;
+            column.Width = column.MinimumWidth;
+            available = Math.Max(0, available - column.MinimumWidth);
+            totalWeight -= column.FillWeight;
+            constrained++;
+        }
+        if (constrained == fill.Count) return;
+
+        // Round the cumulative boundary, not each width independently.
+        // For example, 197 pixels split three ways gives 66, 65 and 66.
+        fill.Sort(constrained, fill.Count - constrained, DisplayOrderComparer);
+        double weight = 0;
         int used = 0;
-        for (int i = 0; i < fill.Count; i++)
+        for (int i = constrained; i < fill.Count; i++)
         {
-            int share = i == fill.Count - 1
-                ? Math.Max(fill[i].MinimumWidth, available - used)
-                : Math.Max(fill[i].MinimumWidth, (int)(available * (fill[i].FillWeight / totalWeight)));
-            fill[i].Width = share;
-            used += share;
+            weight += fill[i].FillWeight;
+            int edge = i == fill.Count - 1 ? available
+                : (int)Math.Round(available * weight / totalWeight, MidpointRounding.AwayFromZero);
+            fill[i].Width = Math.Clamp(edge - used, fill[i].MinimumWidth, 65536);
+            used += fill[i].Width;
         }
     }
 
-    private int MeasureColumn(DataGridViewColumn column, DataGridViewAutoSizeColumnMode mode)
-    {
-        int width = column.MinimumWidth;
-        bool header = mode is DataGridViewAutoSizeColumnMode.ColumnHeader or DataGridViewAutoSizeColumnMode.AllCells
-            or DataGridViewAutoSizeColumnMode.DisplayedCells;
-        bool cells = mode is not DataGridViewAutoSizeColumnMode.ColumnHeader;
-
-        if (header && ColumnHeadersVisible)
-        {
-            width = Math.Max(width, TextRenderer.MeasureText(column.HeaderText, Font).Width + 10);
-        }
-        if (cells)
-        {
-            int index = column.Index;
-            foreach (DataGridViewRow row in _rows)
-            {
-                if (index >= row.Cells.Count) continue;
-                var cell = row.Cells[index];
-                width = Math.Max(width, cell.GetPreferredSize(null, cell.InheritedStyle, row.Index, Size.Empty).Width);
-            }
-        }
-        return width;
-    }
+    private static readonly IComparer<DataGridViewColumn> DisplayOrderComparer =
+        Comparer<DataGridViewColumn>.Create(static (a, b) => a.DisplayIndex.CompareTo(b.DisplayIndex));
 
     private void UpdateScrollBars()
     {
         var inner = InnerRectangle;
-        int headerWidth = RowHeadersWidth;
-        int headerHeight = ColumnHeadersHeight;
+        int headerWidth = HeaderWidth;
+        int headerHeight = HeaderHeight;
 
         bool allowV = (_scrollBars & ScrollBars.Vertical) != 0, allowH = (_scrollBars & ScrollBars.Horizontal) != 0;
         bool v = allowV && _content.Height > inner.Height - headerHeight;
@@ -1392,39 +1722,108 @@ public class DataGridView : Control, ISupportInitialize
         _hVisible = h;
 
         var cells = CellsRectangle;
-        _vscroll.Minimum = 0;
-        _vscroll.Maximum = Math.Max(0, _content.Height - 1);
-        _vscroll.LargeChange = Math.Max(1, cells.Height);
-        _vscroll.SmallChange = Math.Max(1, RowTemplate.Height);
-        _vscroll.Bounds = new Rectangle(inner.Right - ScrollBarCore.Thickness, inner.Y, ScrollBarCore.Thickness, Math.Max(0, ViewportRectangle.Height));
-        _vscroll.Enabled = Enabled;
-
-        _hscroll.Minimum = 0;
-        _hscroll.Maximum = Math.Max(0, _content.Width - 1);
-        _hscroll.LargeChange = Math.Max(1, cells.Width);
-        _hscroll.SmallChange = 20;
-        _hscroll.Bounds = new Rectangle(inner.X, inner.Bottom - ScrollBarCore.Thickness, Math.Max(0, ViewportRectangle.Width), ScrollBarCore.Thickness);
-        _hscroll.Enabled = Enabled;
-
         int maxX = Math.Max(0, _content.Width - cells.Width);
-        int maxY = Math.Max(0, _content.Height - cells.Height);
-        _scroll = new Point(Math.Clamp(_scroll.X, 0, maxX), Math.Clamp(_scroll.Y, 0, maxY));
-        _vscroll.Value = _scroll.Y;
-        _hscroll.Value = _scroll.X;
+        _scroll = new Point(Math.Clamp(_scroll.X, 0, maxX), AlignedRowOffset(_scroll.Y));
     }
 
-    private void ScrollTo(int x, int y)
+    protected ScrollBar HorizontalScrollBar
     {
+        get { if (Created) EnsureLayout(); return _hscroll; }
+    }
+
+    protected ScrollBar VerticalScrollBar
+    {
+        get { if (Created) EnsureLayout(); return _vscroll; }
+    }
+
+    protected override ControlCollection CreateControlsInstance() => new DataGridViewControlCollection(this);
+
+    public class DataGridViewControlCollection : ControlCollection
+    {
+        public DataGridViewControlCollection(DataGridView owner) : base(owner) { }
+
+        public void Insert(int index, Control value) => throw new NotSupportedException();
+
+        public override void Remove(Control? value)
+        {
+            var grid = (DataGridView)Owner;
+            if (!grid.Disposing && (value == grid._hscroll || value == grid._vscroll
+                || value == grid._editingPanel && !grid._ignoringEditingChanges)) return;
+            base.Remove(value);
+        }
+
+        public override void Clear() => base.Clear();
+    }
+
+    private void LayoutScrollBars()
+    {
+        var inner = InnerRectangle;
+        var viewport = ViewportRectangle;
         var cells = CellsRectangle;
-        int maxX = Math.Max(0, _content.Width - cells.Width);
-        int maxY = Math.Max(0, _content.Height - cells.Height);
-        var next = new Point(Math.Clamp(x, 0, maxX), Math.Clamp(y, 0, maxY));
+        const int thickness = ScrollBarCore.Thickness;
+        UpdateBar(_vscroll, _vVisible, new Rectangle(inner.Right - thickness, inner.Y, thickness, viewport.Height),
+            _content.Height, cells.Height, _scroll.Y);
+        UpdateBar(_hscroll, _hVisible, new Rectangle(inner.X, inner.Bottom - thickness, viewport.Width, thickness),
+            _content.Width, cells.Width, _scroll.X);
+
+        static void UpdateBar(ScrollBar bar, bool visible, Rectangle bounds, int maximum, int page, int value)
+        {
+            if (visible) bar.Bounds = bounds;
+            bar.Maximum = visible ? maximum : 1;
+            bar.LargeChange = visible ? Math.Max(1, page) : 1;
+            bar.Value = visible ? value : 0;
+            bar.Enabled = visible;
+            bar.Visible = visible;
+        }
+    }
+
+    private void ScrollBarScrolled(object? sender, ScrollEventArgs e)
+    {
+        if (e.Type == ScrollEventType.EndScroll) return;
+        if (sender == _vscroll)
+        {
+            int y = e.NewValue;
+            if (e.Type is ScrollEventType.SmallIncrement or ScrollEventType.SmallDecrement && _visibleRows.Count > _frozenRowCount)
+            {
+                int index = Math.Clamp(FirstRowPosition + (e.NewValue - e.OldValue), _frozenRowCount, _visibleRows.Count - 1);
+                y = _rowOffsets[_visibleRows[index]] - _frozenHeight;
+            }
+            ScrollTo(_scroll.X, y, e.Type);
+            e.NewValue = _scroll.Y;
+        }
+        else
+        {
+            ScrollTo(e.NewValue, _scroll.Y, e.Type);
+            e.NewValue = _scroll.X;
+        }
+    }
+
+    private void ScrollTo(int x, int y, ScrollEventType? type = null)
+    {
+        EnsureLayout();
+        int maxX = Math.Max(0, _content.Width - CellsRectangle.Width);
+        var next = new Point(Math.Clamp(x, 0, maxX), AlignedRowOffset(y));
         if (next == _scroll) return;
+        var previous = _scroll;
+        int oldRow = FirstScrollingRow() ?? -1;
         _scroll = next;
-        _vscroll.Value = next.Y;
-        _hscroll.Value = next.X;
+        if (_vVisible) _vscroll.Value = next.Y;
+        if (_hVisible) _hscroll.Value = next.X;
         PositionEditingControl(setLocation: true, setSize: true, setFocus: false);
         Invalidate();
+        if (previous.Y != next.Y)
+        {
+            int row = FirstScrollingRow() ?? -1;
+            var change = type ?? (Math.Abs(oldRow - row) > 1
+                ? row > oldRow ? ScrollEventType.LargeIncrement : ScrollEventType.LargeDecrement
+                : row > oldRow ? ScrollEventType.SmallIncrement : ScrollEventType.SmallDecrement);
+            OnScroll(new ScrollEventArgs(change, oldRow, row, ScrollOrientation.VerticalScroll));
+        }
+        if (previous.X != next.X)
+        {
+            var change = type ?? (next.X > previous.X ? ScrollEventType.SmallIncrement : ScrollEventType.SmallDecrement);
+            OnScroll(new ScrollEventArgs(change, previous.X, next.X, ScrollOrientation.HorizontalScroll));
+        }
     }
 
     protected override void OnResize(EventArgs e)
@@ -1447,317 +1846,40 @@ public class DataGridView : Control, ISupportInitialize
 
     // --- cell geometry ---------------------------------------------------------------------------------
 
-    private int ColumnLeft(int columnIndex)
+    private int ColumnLeft(int columnIndex) => _columns[columnIndex].LayoutOffset;
+    private int RowTop(int rowIndex) => _rowOffsets[rowIndex];
+
+    internal void ReplacedCurrentCell(DataGridViewCell cell)
     {
-        int x = 0;
-        for (int i = 0; i < columnIndex && i < _columns.Count; i++)
-        {
-            if (_columns[i].Visible) x += _columns[i].Width;
-        }
-        return x;
+        _currentCell = cell;
+        OnCurrentCellChanged(EventArgs.Empty);
     }
 
-    private int RowTop(int rowIndex)
-    {
-        int y = 0;
-        for (int i = 0; i < rowIndex && i < _rows.Count; i++)
-        {
-            if (_rows[i].Visible) y += _rows[i].Height;
-        }
-        return y;
-    }
+    internal bool IsCellPressed(DataGridViewCell cell) => _pressedCell == cell;
+    internal bool IsCellHot(DataGridViewCell cell, int rowIndex) =>
+        _hoverAddress == new Point(cell.ColumnIndex, rowIndex) && (cell is not DataGridViewLinkCell || _hotLink);
 
-    public Rectangle GetCellDisplayRectangle(int columnIndex, int rowIndex, bool cutOverflow)
-    {
-        EnsureLayout();
-        if (columnIndex < 0 || columnIndex >= _columns.Count || rowIndex < 0 || rowIndex >= _rows.Count) return Rectangle.Empty;
-        var cells = CellsRectangle;
-        var bounds = new Rectangle(
-            cells.X + ColumnLeft(columnIndex) - _scroll.X,
-            cells.Y + RowTop(rowIndex) - _scroll.Y,
-            _columns[columnIndex].Width,
-            _rows[rowIndex].Height);
-        return cutOverflow ? Rectangle.Intersect(bounds, cells) : bounds;
-    }
-
-    public Rectangle GetRowDisplayRectangle(int rowIndex, bool cutOverflow)
-    {
-        EnsureLayout();
-        if (rowIndex < 0 || rowIndex >= _rows.Count) return Rectangle.Empty;
-        var viewport = ViewportRectangle;
-        var bounds = new Rectangle(viewport.X, CellsRectangle.Y + RowTop(rowIndex) - _scroll.Y, viewport.Width, _rows[rowIndex].Height);
-        return cutOverflow ? Rectangle.Intersect(bounds, viewport) : bounds;
-    }
-
-    public Rectangle GetColumnDisplayRectangle(int columnIndex, bool cutOverflow)
-    {
-        EnsureLayout();
-        if (columnIndex < 0 || columnIndex >= _columns.Count) return Rectangle.Empty;
-        var viewport = ViewportRectangle;
-        var bounds = new Rectangle(CellsRectangle.X + ColumnLeft(columnIndex) - _scroll.X, viewport.Y, _columns[columnIndex].Width, viewport.Height);
-        return cutOverflow ? Rectangle.Intersect(bounds, viewport) : bounds;
-    }
-
-    internal Size GetCellSize(int columnIndex, int rowIndex)
-    {
-        if (columnIndex < 0 || columnIndex >= _columns.Count || rowIndex < 0 || rowIndex >= _rows.Count) return Size.Empty;
-        return new Size(_columns[columnIndex].Width, _rows[rowIndex].Height);
-    }
-
-    public DataGridViewHitTestInfo HitTest(int x, int y)
-    {
-        EnsureLayout();
-        var viewport = ViewportRectangle;
-        if (!viewport.Contains(x, y)) return DataGridViewHitTestInfo.Nowhere;
-
-        bool inHeaderRow = ColumnHeadersVisible && y < viewport.Y + ColumnHeadersHeight;
-        bool inHeaderColumn = RowHeadersVisible && x < viewport.X + RowHeadersWidth;
-        if (inHeaderRow && inHeaderColumn) return new DataGridViewHitTestInfo(DataGridViewHitTestType.TopLeftHeader, -1, -1);
-
-        int column = ColumnAt(x);
-        int row = RowAt(y);
-        if (inHeaderRow) return new DataGridViewHitTestInfo(DataGridViewHitTestType.ColumnHeader, column, -1);
-        if (inHeaderColumn) return new DataGridViewHitTestInfo(DataGridViewHitTestType.RowHeader, -1, row);
-        if (column >= 0 && row >= 0) return new DataGridViewHitTestInfo(DataGridViewHitTestType.Cell, column, row);
-        return DataGridViewHitTestInfo.Nowhere;
-    }
-
-    private int ColumnAt(int x)
-    {
-        var cells = CellsRectangle;
-        int position = x - cells.X + _scroll.X;
-        if (position < 0) return -1;
-        int left = 0;
-        for (int i = 0; i < _columns.Count; i++)
-        {
-            if (!_columns[i].Visible) continue;
-            int right = left + _columns[i].Width;
-            if (position >= left && position < right) return i;
-            left = right;
-        }
-        return -1;
-    }
-
-    private int RowAt(int y)
-    {
-        var cells = CellsRectangle;
-        int position = y - cells.Y + _scroll.Y;
-        if (position < 0) return -1;
-        int top = 0;
-        for (int i = 0; i < _rows.Count; i++)
-        {
-            if (!_rows[i].Visible) continue;
-            int bottom = top + _rows[i].Height;
-            if (position >= top && position < bottom) return i;
-            top = bottom;
-        }
-        return -1;
-    }
-
-    /// <summary>Scrolls until the cell is fully inside the cell area.</summary>
-    public bool FirstDisplayedCell(int columnIndex, int rowIndex)
+    /// <summary>Scroll just enough to put the current cell inside the viewport.</summary>
+    private void EnsureCellVisible(int columnIndex, int rowIndex)
     {
         EnsureLayout();
         var cells = CellsRectangle;
         int x = _scroll.X, y = _scroll.Y;
-        if (rowIndex >= 0 && rowIndex < _rows.Count)
+        var row = _rows[rowIndex];
+        if (!row.Frozen)
         {
             int top = RowTop(rowIndex);
-            int bottom = top + _rows[rowIndex].Height;
-            if (top < y) y = top;
-            else if (bottom > y + cells.Height) y = bottom - cells.Height;
+            if (top < y + _frozenHeight || row.Height >= cells.Height - _frozenHeight) y = top - _frozenHeight;
+            else if (top + row.Height > y + cells.Height) y = top + row.Height - cells.Height;
         }
-        if (columnIndex >= 0 && columnIndex < _columns.Count)
+        var column = _columns[columnIndex];
+        if (!column.Frozen)
         {
             int left = ColumnLeft(columnIndex);
-            int right = left + _columns[columnIndex].Width;
-            if (left < x) x = left;
-            else if (right > x + cells.Width) x = right - cells.Width;
+            if (left < x + _frozenWidth || column.Width >= cells.Width - _frozenWidth) x = left - _frozenWidth;
+            else if (left + column.Width > x + cells.Width) x = left + column.Width - cells.Width;
         }
         ScrollTo(x, y);
-        return true;
-    }
-
-    // --- selection -----------------------------------------------------------------------------------------
-
-    internal bool IsCellSelected(int columnIndex, int rowIndex) => _selection.Contains((columnIndex, rowIndex));
-
-    internal void SetCellSelected(int columnIndex, int rowIndex, bool selected)
-    {
-        if (columnIndex < 0 || rowIndex < 0) return;
-        bool changed = selected ? _selection.Add((columnIndex, rowIndex)) : _selection.Remove((columnIndex, rowIndex));
-        if (!changed) return;
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
-    }
-
-    internal bool IsRowSelected(int rowIndex)
-    {
-        if (rowIndex < 0 || rowIndex >= _rows.Count || _columns.Count == 0) return false;
-        for (int c = 0; c < _columns.Count; c++)
-        {
-            if (_columns[c].Visible && !_selection.Contains((c, rowIndex))) return false;
-        }
-        return true;
-    }
-
-    internal void SetRowSelected(int rowIndex, bool selected)
-    {
-        if (rowIndex < 0 || rowIndex >= _rows.Count) return;
-        bool changed = false;
-        for (int c = 0; c < _columns.Count; c++)
-        {
-            if (!_columns[c].Visible) continue;
-            changed |= selected ? _selection.Add((c, rowIndex)) : _selection.Remove((c, rowIndex));
-        }
-        if (!changed) return;
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
-    }
-
-    private bool IsColumnSelected(int columnIndex)
-    {
-        if (columnIndex < 0 || columnIndex >= _columns.Count || _rows.Count == 0) return false;
-        for (int r = 0; r < _rows.Count; r++)
-        {
-            if (_rows[r].Visible && !_selection.Contains((columnIndex, r))) return false;
-        }
-        return true;
-    }
-
-    private void SetColumnSelected(int columnIndex, bool selected)
-    {
-        for (int r = 0; r < _rows.Count; r++)
-        {
-            if (!_rows[r].Visible) continue;
-            if (selected) _selection.Add((columnIndex, r));
-            else _selection.Remove((columnIndex, r));
-        }
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
-    }
-
-    [Browsable(false)]
-    public DataGridViewSelectedCellCollection SelectedCells
-    {
-        get
-        {
-            var cells = new List<DataGridViewCell>();
-            foreach (var (column, row) in OrderedSelection())
-            {
-                if (row < _rows.Count && column < _rows[row].Cells.Count) cells.Add(_rows[row].Cells[column]);
-            }
-            return new DataGridViewSelectedCellCollection(cells);
-        }
-    }
-
-    [Browsable(false)]
-    public DataGridViewSelectedRowCollection SelectedRows
-    {
-        get
-        {
-            var rows = new List<DataGridViewRow>();
-            for (int r = 0; r < _rows.Count; r++)
-            {
-                if (IsRowSelected(r)) rows.Add(_rows[r]);
-            }
-            return new DataGridViewSelectedRowCollection(rows);
-        }
-    }
-
-    [Browsable(false)]
-    public DataGridViewSelectedColumnCollection SelectedColumns
-    {
-        get
-        {
-            var columns = new List<DataGridViewColumn>();
-            for (int c = 0; c < _columns.Count; c++)
-            {
-                if (IsColumnSelected(c)) columns.Add(_columns[c]);
-            }
-            return new DataGridViewSelectedColumnCollection(columns);
-        }
-    }
-
-    private IEnumerable<(int Column, int Row)> OrderedSelection()
-    {
-        var list = new List<(int Column, int Row)>(_selection);
-        list.Sort((a, b) => a.Row != b.Row ? a.Row.CompareTo(b.Row) : a.Column.CompareTo(b.Column));
-        return list;
-    }
-
-    public void ClearSelection()
-    {
-        if (_selection.Count == 0) return;
-        _selection.Clear();
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
-    }
-
-    public void SelectAll()
-    {
-        for (int r = 0; r < _rows.Count; r++)
-        {
-            for (int c = 0; c < _columns.Count; c++)
-            {
-                if (_rows[r].Visible && _columns[c].Visible) _selection.Add((c, r));
-            }
-        }
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
-    }
-
-    private void SelectOnlyCell(int column, int row)
-    {
-        _selection.Clear();
-        switch (SelectionMode)
-        {
-            case DataGridViewSelectionMode.FullRowSelect:
-            case DataGridViewSelectionMode.RowHeaderSelect when column < 0:
-                for (int c = 0; c < _columns.Count; c++)
-                {
-                    if (_columns[c].Visible) _selection.Add((c, row));
-                }
-                break;
-            case DataGridViewSelectionMode.FullColumnSelect:
-            case DataGridViewSelectionMode.ColumnHeaderSelect when row < 0:
-                for (int r = 0; r < _rows.Count; r++)
-                {
-                    if (_rows[r].Visible) _selection.Add((column, r));
-                }
-                break;
-            default:
-                if (column >= 0 && row >= 0) _selection.Add((column, row));
-                break;
-        }
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
-    }
-
-    private void SelectRangeTo(int column, int row)
-    {
-        if (_anchor.Column < 0 || _anchor.Row < 0)
-        {
-            SelectOnlyCell(column, row);
-            return;
-        }
-        _selection.Clear();
-        int c1 = Math.Min(_anchor.Column, column), c2 = Math.Max(_anchor.Column, column);
-        int r1 = Math.Min(_anchor.Row, row), r2 = Math.Max(_anchor.Row, row);
-        if (SelectionMode is DataGridViewSelectionMode.FullRowSelect)
-        {
-            c1 = 0;
-            c2 = _columns.Count - 1;
-        }
-        for (int r = r1; r <= r2 && r < _rows.Count; r++)
-        {
-            for (int c = c1; c <= c2 && c < _columns.Count; c++)
-            {
-                if (_rows[r].Visible && _columns[c].Visible) _selection.Add((c, r));
-            }
-        }
-        OnSelectionChanged(EventArgs.Empty);
-        Invalidate();
     }
 
     // --- current cell ----------------------------------------------------------------------------------------
@@ -1773,10 +1895,12 @@ public class DataGridView : Control, ISupportInitialize
             if (value != null && value.DataGridView != this) throw new ArgumentException("The cell does not belong to this DataGridView.");
             // WinForms validates here too: ScrollIntoView commits the edit through CommitEditForOperation (CellLeave,
             // CellValidating, CellValidated, RowValidating when the row changes) before the cell moves.
-            if (!SetCurrentCell(value))
+            if (!SetCurrentCellAddressCore(value?.ColumnIndex ?? -1, value?.RowIndex ?? -1, true, true, false))
             {
                 throw new InvalidOperationException("Operation did not succeed because the program cannot commit or quit a cell value change.");
             }
+            if (value == null) ClearSelection();
+            else if (_currentCell == value) SelectOnlyCell(value.ColumnIndex, value.RowIndex);
         }
     }
 
@@ -1792,7 +1916,7 @@ public class DataGridView : Control, ISupportInitialize
     /// RowValidated when the row changes), then RowEnter, CurrentCellChanged, CellEnter on the new one. A cancelled
     /// validation (or a failed commit) leaves the current cell where it was and returns false.
     /// </summary>
-    private bool SetCurrentCell(DataGridViewCell? cell, bool validate = true)
+    private bool MoveToCell(DataGridViewCell? cell, bool validate)
     {
         if (ReferenceEquals(_currentCell, cell))
         {
@@ -1817,9 +1941,11 @@ public class DataGridView : Control, ISupportInitialize
                 if (rowValidating.Cancel)
                 {
                     OnRowEnter(new DataGridViewCellEventArgs(old.ColumnIndex, old.RowIndex));
+                    old.DispatchEnter(old.RowIndex, _throughMouseClick);
                     OnCellEnter(new DataGridViewCellEventArgs(old.ColumnIndex, old.RowIndex));
                     return false;
                 }
+                if (!FinishBoundRow(old.OwningRow, IsCurrentRowDirty)) return false;
                 OnRowValidated(new DataGridViewCellEventArgs(old.ColumnIndex, old.RowIndex));
             }
             if (rowChange) _currentRowDirty = false;
@@ -1829,6 +1955,7 @@ public class DataGridView : Control, ISupportInitialize
             // The new row is filled before RowEnter (WinForms' OnRowEnter; checked by the oracle, dgv-newrow/enter).
             if (cell.RowIndex >= 0 && cell.RowIndex == NewRowIndex)
             {
+                if (IsBound && !BeginBoundRow(cell.OwningRow!)) return false;
                 if (VirtualMode) OnNewRowNeeded(new DataGridViewRowEventArgs(_rows[cell.RowIndex]));
                 OnDefaultValuesNeeded(new DataGridViewRowEventArgs(_rows[cell.RowIndex]));
             }
@@ -1836,7 +1963,7 @@ public class DataGridView : Control, ISupportInitialize
         }
 
         _currentCell = cell;
-        if (cell != null) FirstDisplayedCell(cell.ColumnIndex, cell.RowIndex);
+        if (cell != null) EnsureCellVisible(cell.ColumnIndex, cell.RowIndex);
         // The bound source's current item follows the current row (and so does every control bound to it).
         if (cell != null && !_syncingPosition && _currencyManager != null && cell.RowIndex >= 0
             && cell.RowIndex < _currencyManager.Count && _currencyManager.Position != cell.RowIndex)
@@ -1854,7 +1981,9 @@ public class DataGridView : Control, ISupportInitialize
         OnCurrentCellChanged(EventArgs.Empty);
         if (cell != null && ReferenceEquals(_currentCell, cell))
         {
+            cell.DispatchEnter(cell.RowIndex, _throughMouseClick);
             OnCellEnter(new DataGridViewCellEventArgs(cell.ColumnIndex, cell.RowIndex));
+            AccessibilityNotifyCurrentCellChanged(CurrentCellAddress);
             BeginEditOnEnter();
         }
         Invalidate();
@@ -2076,15 +2205,13 @@ public class DataGridView : Control, ISupportInitialize
     }
 
     /// <summary>A cell's value: the cell's own, or in VirtualMode what CellValueNeeded supplies.</summary>
-    internal object? ValueOf(DataGridViewCell cell, int rowIndex)
+    internal object? ValueOf(DataGridViewCell cell, int rowIndex) => cell.GetValueAt(rowIndex);
+
+    internal object? RequestCellValue(int columnIndex, int rowIndex)
     {
-        if (VirtualMode && rowIndex >= 0 && cell.ColumnIndex >= 0 && !IsBound)
-        {
-            var needed = new DataGridViewCellValueEventArgs(cell.ColumnIndex, rowIndex);
-            OnCellValueNeeded(needed);
-            return needed.Value;
-        }
-        return cell.Value;
+        var needed = new DataGridViewCellValueEventArgs(columnIndex, rowIndex);
+        OnCellValueNeeded(needed);
+        return needed.Value;
     }
 
     /// <summary>
@@ -2115,7 +2242,7 @@ public class DataGridView : Control, ISupportInitialize
     /// <summary>Puts the editing control over the current cell (and hides it while the cell is scrolled away).</summary>
     private void PositionEditingControl(bool setLocation, bool setSize, bool setFocus)
     {
-        if (_editingControl == null || _currentCell == null) return;
+        if (_editingControl == null || _currentCell == null || _editingControl.Parent != _editingPanel) return;
         var cell = _currentCell;
         var cellBounds = GetCellDisplayRectangle(cell.ColumnIndex, cell.RowIndex, false);
         var clip = Rectangle.Intersect(cellBounds, CellsRectangle);
@@ -2212,6 +2339,7 @@ public class DataGridView : Control, ISupportInitialize
         {
             if (fireLeave)
             {
+                cell.DispatchLeave(row, _throughMouseClick);
                 OnCellLeave(new DataGridViewCellEventArgs(column, row));
                 if (rowChange) OnRowLeave(new DataGridViewCellEventArgs(column, row));
             }
@@ -2221,6 +2349,7 @@ public class DataGridView : Control, ISupportInitialize
                 if (fireLeave)
                 {
                     if (rowChange) OnRowEnter(new DataGridViewCellEventArgs(column, row));
+                    cell.DispatchEnter(row, _throughMouseClick);
                     OnCellEnter(new DataGridViewCellEventArgs(column, row));
                 }
                 return new DataGridViewDataErrorEventArgs(null, column, row, context) { Cancel = true };
@@ -2306,6 +2435,12 @@ public class DataGridView : Control, ISupportInitialize
     {
         if (_currentCell == null) return true;
         CancelEditPrivate();
+        if (_pendingNewRow != null) return CancelBoundRow();
+        if (!IsCurrentCellInEditMode && _currentRowDirty && _currencyManager != null)
+        {
+            _currencyManager.CancelCurrentEdit();
+            _currentRowDirty = false;
+        }
         if (!IsCurrentCellInEditMode) return true;
         if (endEdit && EditMode != DataGridViewEditMode.EditOnEnter && _editingControl != null)
         {
@@ -2402,6 +2537,11 @@ public class DataGridView : Control, ISupportInitialize
                     e.Cancel = true;
                     return;
                 }
+                if (!FinishBoundRow(_currentCell.OwningRow, IsCurrentRowDirty))
+                {
+                    e.Cancel = true;
+                    return;
+                }
                 OnRowValidated(new DataGridViewCellEventArgs(_currentCell.ColumnIndex, _currentCell.RowIndex));
             }
         }
@@ -2415,22 +2555,28 @@ public class DataGridView : Control, ISupportInitialize
 
     // --- sorting ---------------------------------------------------------------------------------------------------
 
-    public void Sort(DataGridViewColumn dataGridViewColumn, ListSortDirection direction)
+    public virtual void Sort(DataGridViewColumn dataGridViewColumn, ListSortDirection direction)
     {
         ArgumentNullException.ThrowIfNull(dataGridViewColumn);
-        if (IsBound && _dataSource is BindingSource source && source.SupportsSorting)
+        if (dataGridViewColumn.DataGridView != this)
+            throw new ArgumentException("The column does not belong to this grid.", nameof(dataGridViewColumn));
+        if (direction is not (ListSortDirection.Ascending or ListSortDirection.Descending))
+            throw new InvalidEnumArgumentException(nameof(direction), (int)direction, typeof(ListSortDirection));
+        if (IsBound)
         {
-            source.Sort = dataGridViewColumn.DataPropertyName + (direction == ListSortDirection.Descending ? " DESC" : " ASC");
+            if (_boundList is not IBindingList { SupportsSorting: true } list || PropertyFor(dataGridViewColumn.Index) is not { } property)
+                throw new InvalidOperationException("The data source does not support sorting by this column.");
+            list.ApplySort(property, direction);
         }
         else
         {
             int index = dataGridViewColumn.Index;
             int sign = direction == ListSortDirection.Ascending ? 1 : -1;
-            _rows.SortCore((a, b) =>
+            _rows.SortCore((i, j) =>
             {
-                object? x = index < a.Cells.Count ? a.Cells[index].Value : null;
-                object? y = index < b.Cells.Count ? b.Cells[index].Value : null;
-                var e = new DataGridViewSortCompareEventArgs(dataGridViewColumn, x, y, a.Index, b.Index);
+                object? x = _rows.SharedRow(i).Cells[index].GetValueAt(i);
+                object? y = _rows.SharedRow(j).Cells[index].GetValueAt(j);
+                var e = new DataGridViewSortCompareEventArgs(dataGridViewColumn, x, y, i, j);
                 OnSortCompare(e);
                 if (e.Handled) return sign * e.SortResult;
                 return sign * CompareValues(x, y);
@@ -2450,7 +2596,8 @@ public class DataGridView : Control, ISupportInitialize
     public virtual void Sort(IComparer comparer)
     {
         ArgumentNullException.ThrowIfNull(comparer);
-        _rows.SortCore((a, b) => comparer.Compare(a, b));
+        if (IsBound || VirtualMode) throw new InvalidOperationException("Custom sorting requires an unbound grid without virtual mode.");
+        _rows.SortCore((i, j) => comparer.Compare(_rows[i], _rows[j]));
         InvalidateGridLayout();
     }
 
@@ -2465,9 +2612,6 @@ public class DataGridView : Control, ISupportInitialize
 
     // --- input --------------------------------------------------------------------------------------------------------
 
-    internal override bool IsOverlayPoint(Point p) =>
-        (_vVisible && _vscroll.Bounds.Contains(p)) || (_hVisible && _hscroll.Bounds.Contains(p));
-
     protected override bool IsInputKey(Keys keyData) => (keyData & Keys.KeyCode) switch
     {
         Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown => true,
@@ -2476,16 +2620,22 @@ public class DataGridView : Control, ISupportInitialize
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        _tipTimer?.Stop();
+        _cellToolTip?.Hide(this);
+        _pressedCell = null;
+        _pressedColumnHeader = -1;
+        _editOnClick = _pressedContent = false;
         if (CanFocus) Focus();
 
-        if (e.Button == MouseButtons.Left)
-        {
-            if (_vVisible && _vscroll.Bounds.Contains(e.Location)) { _vscroll.MouseDown(e.Location); base.OnMouseDown(e); return; }
-            if (_hVisible && _hscroll.Bounds.Contains(e.Location)) { _hscroll.MouseDown(e.Location); base.OnMouseDown(e); return; }
-        }
-
         var hit = HitTest(e.X, e.Y);
-        switch (hit.Type)
+        if (e.Button == MouseButtons.Left && DividerAt(hit, e.Location, beginResize: true) is { } divider)
+        {
+            StartResize(divider, e);
+            base.OnMouseDown(e);
+            return;
+        }
+        _pressedCell = CellAt(hit);
+        if (e.Button == MouseButtons.Left) switch (hit.Type)
         {
             case DataGridViewHitTestType.ColumnHeader:
                 _pressedColumnHeader = hit.ColumnIndex;
@@ -2495,13 +2645,18 @@ public class DataGridView : Control, ISupportInitialize
             case DataGridViewHitTestType.RowHeader:
                 if (SelectionMode is DataGridViewSelectionMode.RowHeaderSelect or DataGridViewSelectionMode.FullRowSelect)
                 {
-                    if (MultiSelect && (ModifierKeys & Keys.Shift) != 0) SelectRangeTo(_columns.Count - 1, hit.RowIndex);
+                    if (MultiSelect && (ModifierKeys & Keys.Shift) != 0) SelectRangeTo(-1, hit.RowIndex);
+                    else if (MultiSelect && (ModifierKeys & Keys.Control) != 0)
+                    {
+                        SetRowSelected(hit.RowIndex, !IsRowSelected(hit.RowIndex));
+                        _anchor = (FirstVisibleColumnIndex(), hit.RowIndex);
+                    }
                     else
                     {
                         SelectOnlyCell(-1, hit.RowIndex);
-                        _anchor = (0, hit.RowIndex);
+                        _anchor = (FirstVisibleColumnIndex(), hit.RowIndex);
                     }
-                    if (!SetCurrentCell(0, hit.RowIndex)) break;
+                    if (!SetCurrentCell(FirstVisibleColumnIndex(), hit.RowIndex)) break;
                 }
                 break;
 
@@ -2512,7 +2667,7 @@ public class DataGridView : Control, ISupportInitialize
                     bool shift = (ModifierKeys & Keys.Shift) != 0;
                     bool wasCurrent = ReferenceEquals(_currentCell, cell);
                     // The old cell's edit is committed and validated first; a cancelled validation keeps everything.
-                    if (!SetCurrentCell(cell)) break;
+                    if (!SetCurrentCell(cell, throughMouseClick: true)) { _pressedCell = null; break; }
 
                     if (MultiSelect && shift) SelectRangeTo(hit.ColumnIndex, hit.RowIndex);
                     else if (MultiSelect && control)
@@ -2526,24 +2681,16 @@ public class DataGridView : Control, ISupportInitialize
                         _anchor = (hit.ColumnIndex, hit.RowIndex);
                     }
 
-                    var args = new DataGridViewCellEventArgs(hit.ColumnIndex, hit.RowIndex);
-                    OnCellClick(args);
-                    OnCellMouseClick(new DataGridViewCellMouseEventArgs(hit.ColumnIndex, hit.RowIndex,
-                        e.X - GetCellDisplayRectangle(hit.ColumnIndex, hit.RowIndex, false).X,
-                        e.Y - GetCellDisplayRectangle(hit.ColumnIndex, hit.RowIndex, false).Y, e));
-
-                    if (IsContentClick(cell, e.Location))
-                    {
-                        cell.OnContentClickInternal(args);
-                        OnCellContentClick(args);
-                    }
-                    else if (wasCurrent && !IsCurrentCellInEditMode && EditMode != DataGridViewEditMode.EditProgrammatically && cell.EditType != null)
-                    {
-                        // A click on the cell that already was current edits it (WinForms' DataGridViewTextBoxCell.OnMouseClick).
-                        BeginEditInternal(selectAll: true);
-                    }
+                    _editOnClick = wasCurrent;
+                    if (cell.DataGridView == this) _pressedContent = IsContentClick(cell, e.Location);
                     break;
                 }
+        }
+        if (_pressedCell is { } pressed && pressed.DataGridView == this)
+        {
+            var args = MouseArgs(pressed, e);
+            pressed.DispatchMouseDown(args);
+            OnCellMouseDown(args);
         }
         base.OnMouseDown(e);
     }
@@ -2554,8 +2701,8 @@ public class DataGridView : Control, ISupportInitialize
         var bounds = GetCellDisplayRectangle(cell.ColumnIndex, cell.RowIndex, false);
         return cell switch
         {
-            DataGridViewCheckBoxCell checkBox => checkBox.BoxBounds(bounds).Contains(point),
-            DataGridViewButtonCell or DataGridViewLinkCell => bounds.Contains(point),
+            DataGridViewCheckBoxCell or DataGridViewButtonCell or DataGridViewLinkCell =>
+                cell.GetContentBounds(cell.RowIndex).Contains(point.X - bounds.X, point.Y - bounds.Y),
             _ => false,
         };
     }
@@ -2563,10 +2710,33 @@ public class DataGridView : Control, ISupportInitialize
     protected override void OnMouseMove(MouseEventArgs e)
     {
         bool left = (e.Button & MouseButtons.Left) != 0;
-        if (_vVisible) _vscroll.MouseMove(e.Location, left);
-        if (_hVisible) _hscroll.MouseMove(e.Location, left);
 
         var hit = HitTest(e.X, e.Y);
+        if (left && _resizingBand != null)
+        {
+            ResizeTo(e.Location);
+            base.OnMouseMove(e);
+            return;
+        }
+        var over = UpdateHoverCell(hit);
+        var args = over == null ? null : MouseArgs(hit.ColumnIndex, hit.RowIndex, e);
+        if (over?.DataGridView == this && args != null)
+        {
+            over.DispatchMouseMove(args);
+            if (over is DataGridViewLinkCell && CellAt(hit.ColumnIndex, hit.RowIndex) is DataGridViewLinkCell current)
+            {
+                bool link = current.GetContentBounds(hit.RowIndex).Contains(args.Location);
+                if (link != _hotLink) { _hotLink = link; Invalidate(); }
+            }
+            OnCellMouseMove(args);
+        }
+        UseMouseCursor(DividerAt(hit, e.Location) switch
+        {
+            DataGridViewColumn => Cursors.VSplit,
+            DataGridViewRow => Cursors.HSplit,
+            _ when _hotLink => Cursors.Hand,
+            _ => null,
+        });
         int hot = hit.Type == DataGridViewHitTestType.ColumnHeader ? hit.ColumnIndex : -1;
         if (hot != _hotColumnHeader)
         {
@@ -2580,24 +2750,30 @@ public class DataGridView : Control, ISupportInitialize
     {
         if (e.Button == MouseButtons.Left)
         {
-            if (_vVisible) _vscroll.MouseUp(e.Location);
-            if (_hVisible) _hscroll.MouseUp(e.Location);
+            if (_resizingBand != null)
+            {
+                ResizeTo(e.Location);
+                _resizingBand = null;
+                base.OnMouseUp(e);
+                return;
+            }
 
             if (_pressedColumnHeader >= 0)
             {
                 int pressed = _pressedColumnHeader;
                 _pressedColumnHeader = -1;
                 var hit = HitTest(e.X, e.Y);
-                if (hit.Type == DataGridViewHitTestType.ColumnHeader && hit.ColumnIndex == pressed && pressed < _columns.Count)
+                if (AllowUserToOrderColumns && hit.Type == DataGridViewHitTestType.ColumnHeader &&
+                    hit.ColumnIndex != pressed && pressed < _columns.Count && _columns[pressed].Frozen == _columns[hit.ColumnIndex].Frozen)
+                {
+                    _columns[pressed].DisplayIndex = _columns[hit.ColumnIndex].DisplayIndex;
+                }
+                else if (hit.Type == DataGridViewHitTestType.ColumnHeader && hit.ColumnIndex == pressed && pressed < _columns.Count)
                 {
                     var column = _columns[pressed];
-                    OnColumnHeaderMouseClick(new DataGridViewCellMouseEventArgs(pressed, -1, e.X, e.Y, e));
                     if (column.SortMode == DataGridViewColumnSortMode.Automatic)
                     {
-                        var direction = _sortedColumn == column && _sortOrder == SortOrder.Ascending
-                            ? ListSortDirection.Descending
-                            : ListSortDirection.Ascending;
-                        Sort(column, direction);
+                        SortByColumn(column);
                     }
                     else if (SelectionMode is DataGridViewSelectionMode.ColumnHeaderSelect or DataGridViewSelectionMode.FullColumnSelect)
                     {
@@ -2607,13 +2783,21 @@ public class DataGridView : Control, ISupportInitialize
                 Invalidate();
             }
         }
+        if (e.Button == MouseButtons.Right) ClickCell(e, e.Clicks >= 2);
+        _pressedCell = null;
+        if (CellAt(HitTest(e.X, e.Y)) is { } released)
+        {
+            var args = MouseArgs(released, e);
+            released.DispatchMouseUp(args);
+            OnCellMouseUp(args);
+        }
         base.OnMouseUp(e);
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
-        _vscroll.MouseLeave();
-        _hscroll.MouseLeave();
+        UpdateHoverCell(null);
+        if (_resizingBand == null) UseMouseCursor(null);
         if (_hotColumnHeader != -1)
         {
             _hotColumnHeader = -1;
@@ -2630,21 +2814,10 @@ public class DataGridView : Control, ISupportInitialize
         base.OnMouseWheel(e);
     }
 
-    protected override void OnDoubleClick(EventArgs e)
-    {
-        var point = PointToClient(MousePosition);
-        var hit = HitTest(point.X, point.Y);
-        if (hit.Type == DataGridViewHitTestType.Cell)
-        {
-            OnCellDoubleClick(new DataGridViewCellEventArgs(hit.ColumnIndex, hit.RowIndex));
-            if (_currentCell != null && !IsCurrentCellInEditMode && EditMode != DataGridViewEditMode.EditProgrammatically) BeginEditInternal(selectAll: true);
-        }
-        base.OnDoubleClick(e);
-    }
-
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (!e.Handled && _currentCell is { } current) current.DispatchKeyDown(e, current.RowIndex);
         if (e.Handled) return;
         if (ProcessDataGridViewKey(e))
         {
@@ -2700,50 +2873,32 @@ public class DataGridView : Control, ISupportInitialize
     }
 
     /// <summary>The grid's keyboard: moving the current cell, F2, Space and Ctrl+A. True when the key was used.</summary>
-    protected bool ProcessDataGridViewKey(KeyEventArgs e)
+    protected virtual bool ProcessDataGridViewKey(KeyEventArgs e)
     {
         EnsureLayout();
-        switch (e.KeyCode)
+        return e.KeyCode switch
         {
-            case Keys.Up:
-            case Keys.Down:
-            case Keys.Left:
-            case Keys.Right:
-            case Keys.Home:
-            case Keys.End:
-            case Keys.PageUp:
-            case Keys.PageDown:
-                return MoveCurrentCell(e.KeyCode, e.Modifiers);
-            case Keys.Enter:
-                return ProcessEnterKey(e.KeyData);
-            case Keys.Escape:
-                return ProcessEscapeKey(e.KeyData);
-            case Keys.Tab:
-                return ProcessTabKey(e.KeyData);
-            case Keys.F2:
-                return ProcessF2Key(e.KeyData);
-            case Keys.Space when (e.Modifiers & (Keys.Control | Keys.Alt | Keys.Shift)) == 0
-                && _currentCell is DataGridViewCheckBoxCell or DataGridViewButtonCell or DataGridViewLinkCell:
-                {
-                    // WinForms raises these from the cell's OnKeyUp; the check box toggles its edited value.
-                    var args = new DataGridViewCellEventArgs(_currentCell.ColumnIndex, _currentCell.RowIndex);
-                    OnCellClick(args);
-                    _currentCell.OnContentClickInternal(args);
-                    OnCellContentClick(args);
-                    return true;
-                }
-            case Keys.A when (e.Modifiers & Keys.Control) != 0 && MultiSelect && !IsCurrentCellInEditMode:
-                SelectAll();
-                return true;
-            case Keys.Delete:
-                if (!IsCurrentCellInEditMode && AllowUserToDeleteRows && !IsBound && SelectedRows.Count > 0)
-                {
-                    DeleteSelectedRows();
-                    return true;
-                }
-                return false;
-        }
-        return false;
+            Keys.Up => ProcessUpKey(e.KeyData),
+            Keys.Down => ProcessDownKey(e.KeyData),
+            Keys.Left => ProcessLeftKey(e.KeyData),
+            Keys.Right => ProcessRightKey(e.KeyData),
+            Keys.Home => ProcessHomeKey(e.KeyData),
+            Keys.End => ProcessEndKey(e.KeyData),
+            Keys.PageUp => ProcessPriorKey(e.KeyData),
+            Keys.PageDown => ProcessNextKey(e.KeyData),
+            Keys.Enter => ProcessEnterKey(e.KeyData),
+            Keys.Escape => ProcessEscapeKey(e.KeyData),
+            Keys.Tab => !StandardTab && ProcessTabKey(e.KeyData),
+            Keys.F2 => ProcessF2Key(e.KeyData),
+            Keys.F3 => ProcessF3Key(e.KeyData),
+            Keys.F10 => ProcessControlShiftF10Keys(e.KeyData),
+            Keys.Space => ProcessSpaceKey(e.KeyData),
+            Keys.C or Keys.Insert => ProcessInsertKey(e.KeyData),
+            Keys.A => ProcessAKey(e.KeyData),
+            Keys.Delete => ProcessDeleteKey(e.KeyData),
+            Keys.D0 or Keys.NumPad0 => ProcessZeroKey(e.KeyData),
+            _ => false,
+        };
     }
 
     /// <summary>F2 starts editing with the caret at the end of the text.</summary>
@@ -2771,7 +2926,7 @@ public class DataGridView : Control, ISupportInitialize
     /// <summary>Escape gives up the edit: the old value comes back and edit mode ends.</summary>
     protected bool ProcessEscapeKey(Keys keyData)
     {
-        if (!IsCurrentCellInEditMode) return false;
+        if (!IsCurrentCellInEditMode && _pendingNewRow == null) return false;
         CancelEdit(endEdit: true);
         if (CanFocus && !Focused) Focus();
         return true;
@@ -2781,45 +2936,52 @@ public class DataGridView : Control, ISupportInitialize
     protected bool ProcessTabKey(Keys keyData)
     {
         if (_columns.Count == 0 || _rows.Count == 0 || (keyData & Keys.Control) != 0) return false;
-        var address = CurrentCellAddress;
-        int column = Math.Max(0, address.X), row = Math.Max(0, address.Y);
-        column += (keyData & Keys.Shift) != 0 ? -1 : 1;
-        if (column >= _columns.Count)
+        const DataGridViewElementStates visible = DataGridViewElementStates.Visible;
+        const DataGridViewElementStates none = DataGridViewElementStates.None;
+        bool backwards = (keyData & Keys.Shift) != 0;
+        var current = _currentCell?.OwningColumn;
+        var column = current == null ? null : backwards
+            ? _columns.GetPreviousColumn(current, visible, none)
+            : _columns.GetNextColumn(current, visible, none);
+        int row = CurrentCellAddress.Y;
+        if (column == null)
         {
-            if (row >= _rows.Count - 1) return false; // past the last cell: the focus leaves the grid
-            column = 0;
-            row++;
+            row = backwards ? _rows.GetPreviousRow(row, visible) : _rows.GetNextRow(row, visible);
+            column = backwards ? _columns.GetLastColumn(visible, none) : _columns.GetFirstColumn(visible);
         }
-        else if (column < 0)
-        {
-            if (row == 0) return false;
-            column = _columns.Count - 1;
-            row--;
-        }
-        SelectAndMove(column, row, Keys.None);
+        if (row < 0 || column == null) return false;
+        SelectAndMove(column.Index, row, Keys.None);
         return true;
     }
 
     private bool MoveCurrentCell(Keys key, Keys modifiers)
     {
-        if (_columns.Count == 0 || _rows.Count == 0) return false;
-        var address = CurrentCellAddress;
-        int column = address.X, row = address.Y;
-        if (column < 0) column = 0;
-        if (row < 0) row = 0;
+        const DataGridViewElementStates visible = DataGridViewElementStates.Visible;
+        const DataGridViewElementStates none = DataGridViewElementStates.None;
+        var column = _currentCell?.OwningColumn ?? _columns.GetFirstColumn(visible);
+        int row = _currentCell?.RowIndex ?? _rows.GetFirstRow(visible);
+        if (column == null || row < 0) return false;
         bool ctrl = (modifiers & Keys.Control) != 0;
         switch (key)
         {
-            case Keys.Up: row--; break;
-            case Keys.Down: row++; break;
-            case Keys.Left: column--; break;
-            case Keys.Right: column++; break;
-            case Keys.Home: column = 0; if (ctrl) row = 0; break;
-            case Keys.End: column = _columns.Count - 1; if (ctrl) row = _rows.Count - 1; break;
-            case Keys.PageUp: row -= Math.Max(1, CellsRectangle.Height / Math.Max(1, RowTemplate.Height)); break;
-            case Keys.PageDown: row += Math.Max(1, CellsRectangle.Height / Math.Max(1, RowTemplate.Height)); break;
+            case Keys.Up: row = ctrl ? _rows.GetFirstRow(visible) : _rows.GetPreviousRow(row, visible); break;
+            case Keys.Down: row = ctrl ? _rows.GetLastRow(visible) : _rows.GetNextRow(row, visible); break;
+            case Keys.Left: column = ctrl ? _columns.GetFirstColumn(visible) : _columns.GetPreviousColumn(column, visible, none); break;
+            case Keys.Right: column = ctrl ? _columns.GetLastColumn(visible, none) : _columns.GetNextColumn(column, visible, none); break;
+            case Keys.Home: column = _columns.GetFirstColumn(visible); if (ctrl) row = _rows.GetFirstRow(visible); break;
+            case Keys.End: column = _columns.GetLastColumn(visible, none); if (ctrl) row = _rows.GetLastRow(visible); break;
+            case Keys.PageUp:
+            case Keys.PageDown:
+                int count = Math.Max(1, DisplayedRowCount(false) - _frozenRowCount);
+                for (int i = 0; i < count; i++)
+                {
+                    int next = key == Keys.PageUp ? _rows.GetPreviousRow(row, visible) : _rows.GetNextRow(row, visible);
+                    if (next < 0) break;
+                    row = next;
+                }
+                break;
         }
-        SelectAndMove(Math.Clamp(column, 0, _columns.Count - 1), Math.Clamp(row, 0, _rows.Count - 1), modifiers);
+        if (column != null && row >= 0) SelectAndMove(column.Index, row, modifiers);
         return true;
     }
 
@@ -2867,42 +3029,29 @@ public class DataGridView : Control, ISupportInitialize
             DataGridViewContentAlignment.BottomLeft or DataGridViewContentAlignment.BottomCenter or DataGridViewContentAlignment.BottomRight => TextFormatFlags.Bottom,
             _ => TextFormatFlags.Top,
         };
+        if (RightToLeft == RightToLeft.Yes)
+        {
+            flags |= TextFormatFlags.RightToLeft;
+            if ((flags & TextFormatFlags.HorizontalCenter) == 0) flags ^= TextFormatFlags.Right;
+        }
         return flags;
     }
 
-    protected override void OnPaintBackground(PaintEventArgs e)
+    protected override void OnPaintBackground(PaintEventArgs pevent) =>
+        PaintBackground(pevent.Graphics, pevent.ClipRectangle, ClientRectangle);
+
+    protected virtual void PaintBackground(Graphics graphics, Rectangle clipBounds, Rectangle gridBounds)
     {
         using var brush = new SolidBrush(BackgroundColor);
-        e.Graphics.FillRectangle(brush, ClientRectangle);
+        graphics.FillRectangle(brush, Rectangle.Intersect(clipBounds, gridBounds));
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         EnsureLayout();
         var g = e.Graphics;
-        var viewport = ViewportRectangle;
-        var cells = CellsRectangle;
-
-        var state = g.Save();
-        g.IntersectClip(cells);
-        PaintCells(g, cells);
-        g.Restore(state);
-
-        if (ColumnHeadersVisible)
-        {
-            state = g.Save();
-            g.IntersectClip(new Rectangle(cells.X, viewport.Y, cells.Width, ColumnHeadersHeight));
-            PaintColumnHeaders(g, cells);
-            g.Restore(state);
-        }
-        if (RowHeadersVisible)
-        {
-            state = g.Save();
-            g.IntersectClip(new Rectangle(viewport.X, cells.Y, RowHeadersWidth, cells.Height));
-            PaintRowHeaders(g, cells);
-            g.Restore(state);
-        }
-        if (ColumnHeadersVisible && RowHeadersVisible) PaintTopLeftHeader(g, viewport);
+        if (ColumnHeadersVisible) PaintColumnHeaders(g, e.ClipRectangle);
+        PaintRows(g, e.ClipRectangle);
 
         if (BorderStyle != BorderStyle.None)
         {
@@ -2912,115 +3061,179 @@ public class DataGridView : Control, ISupportInitialize
         base.OnPaint(e);
     }
 
-    internal override void OnPaintOverlay(Graphics g)
+    private void PaintColumnHeaders(Graphics graphics, Rectangle clip)
     {
-        if (_vVisible) _vscroll.Paint(g);
-        if (_hVisible) _hscroll.Paint(g);
-        base.OnPaintOverlay(g);
-    }
-
-    private void PaintCells(Graphics g, Rectangle clip)
-    {
-        for (int r = 0; r < _rows.Count; r++)
+        const Parts headers = Parts.All & ~Parts.Focus;
+        if (RowHeadersVisible)
         {
-            if (!_rows[r].Visible) continue;
-            var rowBounds = GetRowDisplayRectangle(r, false);
-            if (rowBounds.Bottom < clip.Top || rowBounds.Top > clip.Bottom) continue;
+            var corner = GetCellDisplayRectangle(-1, -1, false);
+            if (clip.IntersectsWith(corner))
+                PaintHeaderCell(graphics, Rectangle.Intersect(clip, corner), TopLeftHeaderCell, corner,
+                    DataGridViewElementStates.None, AdjustedTopLeftHeaderBorderStyle, headers);
+        }
 
-            for (int c = 0; c < _columns.Count; c++)
+        var cells = CellsRectangle;
+        var strip = new Rectangle(cells.Left, ViewportRectangle.Top, cells.Width, ColumnHeadersHeight);
+        clip.Intersect(strip);
+        if (clip.Width <= 0 || clip.Height <= 0) return;
+        bool first = true;
+        foreach (var column in DisplayedColumns())
+        {
+            var bounds = GetCellDisplayRectangle(column.Index, -1, false);
+            if (bounds.IntersectsWith(clip))
             {
-                if (!_columns[c].Visible) continue;
-                var bounds = GetCellDisplayRectangle(c, r, false);
-                if (bounds.Right < clip.Left || bounds.Left > clip.Right) continue;
-                PaintCell(g, clip, c, r, bounds);
+                var border = AdjustColumnHeaderBorderStyle(AdvancedColumnHeadersBorderStyle, new(), first,
+                    column == _visibleColumns[^1]);
+                PaintHeaderCell(graphics, clip, column.HeaderCell, bounds, PaintState(column), border, headers);
             }
+            first = false;
         }
     }
 
-    private void PaintCell(Graphics g, Rectangle clip, int columnIndex, int rowIndex, Rectangle bounds)
+    private static DataGridViewElementStates PaintState(DataGridViewBand band)
     {
-        var cell = _rows[rowIndex].Cells[columnIndex];
-        var style = cell.InheritedStyle;
-        var cellState = DataGridViewElementStates.Visible;
-        if (IsCellSelected(columnIndex, rowIndex)) cellState |= DataGridViewElementStates.Selected;
-        if (cell.ReadOnly) cellState |= DataGridViewElementStates.ReadOnly;
-
-        object? value = ValueOf(cell, rowIndex);
-        object? formatted = FormattedValueOf(cell, value, rowIndex, ref style, DataGridViewDataErrorContexts.Display);
-        // A cell editing itself (the check box) shows the edited value until it is committed.
-        if (cell is IDataGridViewEditingCell editingCell && _editingCellInEditMode && ReferenceEquals(cell, _currentCell))
-        {
-            formatted = editingCell.GetEditingCellFormattedValue(DataGridViewDataErrorContexts.Display);
-        }
-
-        var painting = new DataGridViewCellPaintingEventArgs(this, g, clip, bounds, rowIndex, columnIndex, cellState,
-            value, formatted, cell.ErrorText, style, new DataGridViewAdvancedBorderStyle(), DataGridViewPaintParts.All);
-        OnCellPainting(painting);
-        if (painting.Handled) return;
-
-        cell.PaintCell(g, clip, bounds, rowIndex, cellState, value, formatted, cell.ErrorText, style,
-            new DataGridViewAdvancedBorderStyle(), DataGridViewPaintParts.All);
-
-        if (_currentCell == cell && Focused && ShowFocusCues)
-        {
-            ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(bounds, -1, -1));
-        }
+        var state = band.State | DataGridViewElementStates.Displayed;
+        if (band.Selected) state |= DataGridViewElementStates.Selected;
+        if (band.ReadOnly) state |= DataGridViewElementStates.ReadOnly;
+        return state;
     }
 
-    /// <summary>Used by DataGridViewCellPaintingEventArgs.PaintBackground.</summary>
-    internal void PaintCellBackground(DataGridViewCellPaintingEventArgs e, Rectangle clipBounds, bool cellsPaintSelectionBackground)
-    {
-        bool selected = cellsPaintSelectionBackground && (e.State & DataGridViewElementStates.Selected) != 0;
-        var color = selected ? e.CellStyle.SelectionBackColor : e.CellStyle.BackColor;
-        if (color.IsEmpty) return;
-        using var brush = new SolidBrush(color);
-        e.Graphics.FillRectangle(brush, e.CellBounds);
-    }
-
-    /// <summary>Used by DataGridViewCellPaintingEventArgs.PaintContent.</summary>
-    internal void PaintCellContent(DataGridViewCellPaintingEventArgs e, Rectangle clipBounds)
-    {
-        if (e.RowIndex < 0 || e.RowIndex >= _rows.Count || e.ColumnIndex < 0 || e.ColumnIndex >= _columns.Count) return;
-        var cell = _rows[e.RowIndex].Cells[e.ColumnIndex];
-        cell.PaintCell(e.Graphics, clipBounds, e.CellBounds, e.RowIndex, e.State, e.Value, e.FormattedValue, e.ErrorText,
-            e.CellStyle, e.AdvancedBorderStyle, DataGridViewPaintParts.ContentForeground);
-    }
-
-    private void PaintColumnHeaders(Graphics g, Rectangle cells)
+    private void PaintRows(Graphics graphics, Rectangle clip)
     {
         var viewport = ViewportRectangle;
-        var style = ColumnHeadersDefaultCellStyle;
-        for (int c = 0; c < _columns.Count; c++)
+        var save = graphics.Save();
+        try
         {
-            if (!_columns[c].Visible) continue;
-            var column = _columns[c];
-            var bounds = new Rectangle(cells.X + ColumnLeft(c) - _scroll.X, viewport.Y, column.Width, ColumnHeadersHeight);
-            if (bounds.Right < cells.Left || bounds.Left > cells.Right) continue;
-
-            bool selected = IsColumnSelected(c);
-            var back = c == _pressedColumnHeader ? Theme.StripItemPressed
-                : c == _hotColumnHeader ? Theme.StripItemHot
-                : selected ? style.SelectionBackColor
-                : style.BackColor;
-            using (var brush = new SolidBrush(back))
+            graphics.IntersectClip(Rectangle.FromLTRB(viewport.Left, CellsRectangle.Top, viewport.Right, viewport.Bottom));
+            bool first = true;
+            foreach (int index in DisplayedRows())
             {
-                g.FillRectangle(brush, bounds);
-            }
-            using (var pen = new Pen(GridColor))
-            {
-                g.DrawLine(pen, bounds.Right - 1, bounds.Top + 2, bounds.Right - 1, bounds.Bottom - 3);
-                g.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right, bounds.Bottom - 1);
-            }
-
-            var text = new Rectangle(bounds.X + 4, bounds.Y, Math.Max(0, bounds.Width - 8 - (column.HeaderCell.SortGlyphDirection != SortOrder.None ? 12 : 0)), bounds.Height);
-            TextRenderer.DrawText(g, column.HeaderText, Font, text, style.ForeColor.IsEmpty ? ForeColor : style.ForeColor,
-                TranslateAlignment(style) | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-
-            if (column.HeaderCell.SortGlyphDirection != SortOrder.None)
-            {
-                PaintSortGlyph(g, new Rectangle(bounds.Right - 14, bounds.Y, 10, bounds.Height), column.HeaderCell.SortGlyphDirection);
+                var bounds = GetRowDisplayRectangle(index, false);
+                if (clip.IntersectsWith(bounds))
+                {
+                    var row = _rows.SharedRow(index);
+                    var state = _rows.GetRowState(index) | DataGridViewElementStates.Displayed;
+                    if (row.ReadOnlyCore) state |= DataGridViewElementStates.ReadOnly;
+                    row.Paint(graphics, clip, bounds, index, state, first, index == _visibleRows[^1]);
+                }
+                first = false;
             }
         }
+        finally { graphics.Restore(save); }
+    }
+
+    internal void PaintRowCells(Graphics graphics, Rectangle clip, DataGridViewRow row, Rectangle rowBounds,
+        int rowIndex, bool isFirstDisplayedRow, Parts paintParts)
+    {
+        bool first = true;
+        foreach (var column in DisplayedColumns())
+        {
+            var columnBounds = GetColumnDisplayRectangle(column.Index, false);
+            var bounds = new Rectangle(columnBounds.Left, rowBounds.Top, columnBounds.Width, rowBounds.Height);
+            if (bounds.IntersectsWith(clip))
+            {
+                var cell = row.Cells[column.Index];
+                var style = cell.GetInheritedStyle(null, rowIndex, true);
+                object? value = ValueOf(cell, rowIndex);
+                object? formatted = FormattedValueOf(cell, value, rowIndex, ref style, DataGridViewDataErrorContexts.Display);
+                if (cell is IDataGridViewEditingCell editing && _editingCellInEditMode && ReferenceEquals(cell, _currentCell))
+                    formatted = editing.GetEditingCellFormattedValue(DataGridViewDataErrorContexts.Display);
+                var border = cell.AdjustCellBorderStyle(AdvancedCellBorderStyle, new(), !RowHeadersVisible,
+                    !ColumnHeadersVisible, first, isFirstDisplayedRow);
+                var state = cell.GetInheritedState(rowIndex) | DataGridViewElementStates.Displayed;
+                if (ReadOnly) state |= DataGridViewElementStates.ReadOnly;
+                PaintCell(new DataGridViewCellPaintingEventArgs(this, graphics, clip, bounds, rowIndex, column.Index,
+                    state, value, formatted, cell.GetErrorText(rowIndex), style, border, paintParts));
+            }
+            first = false;
+        }
+    }
+
+    internal void PaintHeaderCell(Graphics graphics, Rectangle clip, DataGridViewHeaderCell header,
+        Rectangle bounds, DataGridViewElementStates state, DataGridViewAdvancedBorderStyle border, Parts parts, int rowIndex = -1)
+    {
+        var value = header.Value;
+        var error = header.OwningRow?.GetErrorText(rowIndex) ?? header.ErrorText;
+        PaintCell(new DataGridViewCellPaintingEventArgs(this, graphics, clip, bounds, rowIndex, header.ColumnIndex,
+            state, value, value?.ToString(), error, header.GetInheritedStyle(null, rowIndex, true), border, parts));
+    }
+
+    private void PaintCell(DataGridViewCellPaintingEventArgs e)
+    {
+        OnCellPainting(e);
+        if (!e.Handled) PaintCellParts(e, e.ClipBounds, e.PaintParts);
+    }
+
+    internal void PaintCellParts(DataGridViewCellPaintingEventArgs e, Rectangle clipBounds, Parts parts)
+    {
+        if (CellAt(e.ColumnIndex, e.RowIndex) is not { } cell)
+            throw new InvalidOperationException("The cell is no longer in the grid.");
+        var graphics = e.Graphics;
+        var save = graphics.Save();
+        try
+        {
+            graphics.IntersectClip(Rectangle.Intersect(clipBounds, e.CellBounds));
+            cell.PaintCell(graphics, clipBounds, e.CellBounds, e.RowIndex, e.State, e.Value, e.FormattedValue,
+                e.ErrorText, e.CellStyle, e.AdvancedBorderStyle, parts);
+            if ((parts & Parts.Focus) != 0 && _currentCell == cell && Focused && ShowFocusCues)
+                ControlPaint.DrawFocusRectangle(graphics, Rectangle.Inflate(e.CellBounds, -1, -1));
+        }
+        finally { graphics.Restore(save); }
+    }
+
+    internal void PaintHeaderContents(Graphics g, DataGridViewHeaderCell header, int r, Rectangle bounds, DataGridViewElementStates state,
+        object? formattedValue, string? errorText, DataGridViewCellStyle style, Parts parts)
+    {
+        bool selected = (state & DataGridViewElementStates.Selected) != 0;
+        if ((parts & Parts.Background) != 0)
+        {
+            int c = header.ColumnIndex;
+            var back = c >= 0 && c == _pressedColumnHeader ? Theme.StripItemPressed
+                : c >= 0 && c == _hotColumnHeader ? Theme.StripItemHot
+                : selected && (parts & Parts.SelectionBackground) != 0 ? style.SelectionBackColor
+                : style.BackColor;
+            using var brush = new SolidBrush(back);
+            g.FillRectangle(brush, bounds);
+        }
+
+        if (r >= 0 && ShowRowErrors && !string.IsNullOrEmpty(errorText) && (parts & Parts.ErrorIcon) != 0)
+            PaintErrorGlyph(g, new Point(bounds.Right - 10, bounds.Top + bounds.Height / 2));
+        if ((parts & Parts.ContentForeground) == 0) return;
+
+        var title = formattedValue?.ToString();
+        var fore = selected ? style.SelectionForeColor : style.ForeColor;
+        if (fore.IsEmpty) fore = ForeColor;
+        if (r == -1)
+        {
+            var order = (header as DataGridViewColumnHeaderCell)?.SortGlyphDirection ?? SortOrder.None;
+            var text = new Rectangle(bounds.X + 4, bounds.Y,
+                Math.Max(0, bounds.Width - 8 - (order != SortOrder.None ? 12 : 0)), bounds.Height);
+            var wrap = style.WrapMode == DataGridViewTriState.True && title?.Contains(' ') == true;
+            TextRenderer.DrawText(g, title, style.Font ?? Font, text, fore,
+                TranslateAlignment(style) | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis
+                | (wrap ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine));
+            if (order != SortOrder.None)
+                PaintSortGlyph(g, new Rectangle(bounds.Right - 14, bounds.Y, 10, bounds.Height), order);
+            return;
+        }
+
+        var middle = new Point(bounds.Left + 10, bounds.Top + bounds.Height / 2);
+        bool current = _currentCell != null && _currentCell.RowIndex == r;
+        bool editing = current && ShowEditingIcon && (_currentCellDirty || _currentRowDirty);
+        if (editing) PaintPencilGlyph(g, middle);
+        else if (current)
+        {
+            using var arrow = new SolidBrush(fore);
+            g.FillPolygon(arrow, new[]
+            {
+                new Point(middle.X - 3, middle.Y - 4), new Point(middle.X + 3, middle.Y), new Point(middle.X - 3, middle.Y + 4),
+            });
+        }
+        if (r == NewRowIndex && !editing) PaintStarGlyph(g, current ? new Point(middle.X + 9, middle.Y) : middle);
+        if (!string.IsNullOrEmpty(title))
+            TextRenderer.DrawText(g, title, style.Font ?? Font,
+                new Rectangle(bounds.X + 18, bounds.Y, Math.Max(0, bounds.Width - 20), bounds.Height), fore,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
     }
 
     private void PaintSortGlyph(Graphics g, Rectangle bounds, SortOrder order)
@@ -3031,57 +3244,6 @@ public class DataGridView : Control, ISupportInitialize
             ? new[] { new Point(middle.X - 4, middle.Y + 2), new Point(middle.X + 4, middle.Y + 2), new Point(middle.X, middle.Y - 3) }
             : new[] { new Point(middle.X - 4, middle.Y - 2), new Point(middle.X + 4, middle.Y - 2), new Point(middle.X, middle.Y + 3) };
         g.FillPolygon(brush, points);
-    }
-
-    private void PaintRowHeaders(Graphics g, Rectangle cells)
-    {
-        var viewport = ViewportRectangle;
-        var style = RowHeadersDefaultCellStyle;
-        for (int r = 0; r < _rows.Count; r++)
-        {
-            if (!_rows[r].Visible) continue;
-            var bounds = new Rectangle(viewport.X, cells.Y + RowTop(r) - _scroll.Y, RowHeadersWidth, _rows[r].Height);
-            if (bounds.Bottom < cells.Top || bounds.Top > cells.Bottom) continue;
-
-            bool selected = IsRowSelected(r);
-            using (var brush = new SolidBrush(selected ? style.SelectionBackColor : style.BackColor))
-            {
-                g.FillRectangle(brush, bounds);
-            }
-            using (var pen = new Pen(GridColor))
-            {
-                g.DrawLine(pen, bounds.Right - 1, bounds.Top, bounds.Right - 1, bounds.Bottom - 1);
-                g.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right - 1, bounds.Bottom - 1);
-            }
-
-            // WinForms' row header glyphs: the pencil while the current row holds an edit, the arrow on the current
-            // row, the star on the row for new records, the error mark for a row with ErrorText.
-            var middle = new Point(bounds.Left + 10, bounds.Top + bounds.Height / 2);
-            bool current = _currentCell != null && _currentCell.RowIndex == r;
-            bool editing = current && ShowEditingIcon && (_currentCellDirty || _currentRowDirty);
-            if (editing)
-            {
-                PaintPencilGlyph(g, middle);
-            }
-            else if (current)
-            {
-                using var arrow = new SolidBrush(ForeColor);
-                g.FillPolygon(arrow, new[]
-                {
-                    new Point(middle.X - 3, middle.Y - 4), new Point(middle.X + 3, middle.Y), new Point(middle.X - 3, middle.Y + 4),
-                });
-            }
-            if (r == NewRowIndex && !editing) PaintStarGlyph(g, current ? new Point(middle.X + 9, middle.Y) : middle);
-            if (!string.IsNullOrEmpty(_rows[r].ErrorText)) PaintErrorGlyph(g, new Point(bounds.Right - 10, middle.Y));
-
-            if (_rows[r].HeaderCellValue != null)
-            {
-                TextRenderer.DrawText(g, _rows[r].HeaderCellValue!.ToString(), Font,
-                    new Rectangle(bounds.X + 18, bounds.Y, Math.Max(0, bounds.Width - 20), bounds.Height),
-                    style.ForeColor.IsEmpty ? ForeColor : style.ForeColor,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-            }
-        }
     }
 
     private void PaintPencilGlyph(Graphics g, Point middle)
@@ -3102,7 +3264,7 @@ public class DataGridView : Control, ISupportInitialize
     }
 
     /// <summary>The red error mark WinForms shows for a row with ErrorText.</summary>
-    private static void PaintErrorGlyph(Graphics g, Point middle)
+    internal static void PaintErrorGlyph(Graphics g, Point middle)
     {
         using var brush = new SolidBrush(Color.FromArgb(0xD1, 0x34, 0x38));
         g.FillEllipse(brush, middle.X - 6, middle.Y - 6, 12, 12);
@@ -3111,25 +3273,15 @@ public class DataGridView : Control, ISupportInitialize
         g.DrawLine(pen, middle.X, middle.Y + 3, middle.X, middle.Y + 4);
     }
 
-    private void PaintTopLeftHeader(Graphics g, Rectangle viewport)
-    {
-        var bounds = new Rectangle(viewport.X, viewport.Y, RowHeadersWidth, ColumnHeadersHeight);
-        using (var brush = new SolidBrush(ColumnHeadersDefaultCellStyle.BackColor))
-        {
-            g.FillRectangle(brush, bounds);
-        }
-        using var pen = new Pen(GridColor);
-        g.DrawLine(pen, bounds.Right - 1, bounds.Top, bounds.Right - 1, bounds.Bottom - 1);
-        g.DrawLine(pen, bounds.Left, bounds.Bottom - 1, bounds.Right - 1, bounds.Bottom - 1);
-    }
-
     protected override void Dispose(bool disposing)
     {
         if (disposing)
         {
             DetachDataSource();
-            _vscroll.Dispose();
-            _hscroll.Dispose();
+            _cellToolTip?.Dispose();
+            _tipTimer?.Dispose();
+            _measurementGraphics?.Dispose();
+            _measurementBitmap?.Dispose();
             // The editing controls live outside Controls between edits (WinForms keeps the last one for reuse).
             _latestEditingControl?.Dispose();
             _latestEditingControl = null;

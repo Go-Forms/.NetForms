@@ -7,6 +7,7 @@ namespace System.Drawing.Imaging;
 /// Skia's encoders; BMP, TIFF and GIF are NetForms' own (<see cref="ImageEncoders"/>); a format GDI+ has no encoder for
 /// (Icon, EMF, WMF, Exif, HEIF) is saved as PNG, as GDI+ does.
 /// </summary>
+[System.ComponentModel.TypeConverter(typeof(ImageFormatConverter))]
 public sealed class ImageFormat
 {
     private static ImageFormat Known(string name, string guid, SKEncodedImageFormat sk, int quality = 100, bool own = false) =>
@@ -111,7 +112,5 @@ public sealed class BitmapData
     public IntPtr Scan0 { get; set; }
     public int Reserved { get; set; }
 
-    internal Rectangle LockedRect { get; set; }
-    internal ImageLockMode LockMode { get; set; }
-    internal bool OwnsBuffer { get; set; }
+    internal int Locked;
 }

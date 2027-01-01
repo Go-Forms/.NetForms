@@ -16,7 +16,7 @@ public enum ToolStripManagerRenderMode
 /// (so menu shortcuts can be found), and the stack of drop-downs that is currently open, which is
 /// what makes Escape, the arrow keys and "click outside to dismiss" work across windows.
 /// </summary>
-public static class ToolStripManager
+public static partial class ToolStripManager
 {
     private static readonly List<WeakReference<ToolStrip>> s_toolStrips = new();
     private static readonly List<ToolStripDropDown> s_openDropDowns = new();
@@ -62,7 +62,7 @@ public static class ToolStripManager
     private static void OnRendererChanged()
     {
         RendererChanged?.Invoke(null, EventArgs.Empty);
-        foreach (var strip in LiveToolStrips()) strip.Invalidate();
+        foreach (var strip in LiveToolStrips()) strip.OnManagerRendererChanged();
     }
 
     // --- registry of live strips ------------------------------------------------------
@@ -145,10 +145,10 @@ public static class ToolStripManager
 
     public static bool IsValidShortcut(Keys shortcut)
     {
-        if (shortcut == Keys.None) return false;
         var code = shortcut & Keys.KeyCode;
-        if (code is >= Keys.F1 and <= Keys.F24) return true;
-        return (shortcut & (Keys.Control | Keys.Alt)) != Keys.None;
+        if (code is Keys.Insert or Keys.Delete or >= Keys.F1 and <= Keys.F24) return true;
+        if (code is Keys.None or Keys.ShiftKey or Keys.ControlKey or Keys.Menu) return false;
+        return (shortcut & Keys.Modifiers) is not (Keys.None or Keys.Shift);
     }
 
     public static bool IsShortcutDefined(Keys shortcut) => FindShortcutItem(shortcut, null) != null;
@@ -167,8 +167,9 @@ public static class ToolStripManager
 
     private static ToolStripMenuItem? FindShortcutItem(ToolStripItemCollection items, Keys shortcut)
     {
-        foreach (var item in items)
+        foreach (ToolStripItem item in items)
         {
+            if (!item.Enabled || !item.Available) continue;
             if (item is ToolStripMenuItem menuItem)
             {
                 if (menuItem.ShortcutKeys == shortcut) return menuItem;
@@ -200,8 +201,8 @@ public static class ToolStripManager
             var item = FindShortcutItem(keyData, form);
             if (item is { Enabled: true })
             {
-                item.PerformClick();
-                return true;
+                var message = Message.Create(IntPtr.Zero, Message.WM_KEYDOWN, (IntPtr)(keyData & Keys.KeyCode), IntPtr.Zero);
+                return item.ProcessCmdKey(ref message, keyData);
             }
         }
         return false;
@@ -247,8 +248,8 @@ public static class ToolStripManager
             case Keys.Return:
                 if (selected != null)
                 {
-                    selected.PerformClick();
-                    if (selected is not ToolStripDropDownItem { HasDropDownItems: true })
+                    if (!selected.ProcessDialogKey(keyData)) return false;
+                    if (selected.DismissWhenClicked && selected is not ToolStripDropDownItem { HasDropDownItems: true })
                     {
                         dropDown.CloseChain(ToolStripDropDownCloseReason.Keyboard);
                     }
@@ -269,49 +270,15 @@ public static class ToolStripManager
         var next = bar.GetNextItem(root.OwnerItem, forward ? ArrowDirection.Right : ArrowDirection.Left);
         if (next is not ToolStripDropDownItem { HasDropDownItems: true } menu) return false;
 
+        if (bar is MenuStrip menuStrip && root.OwnerItem is ToolStripDropDownItem open)
+        {
+            menuStrip.SwitchDropDown(open, menu, fromKeyboard: true);
+            bar.SelectItem(menu);
+            return true;
+        }
         CloseAllDropDowns(ToolStripDropDownCloseReason.Keyboard);
         bar.SelectItem(menu);
         menu.ShowDropDown(fromKeyboard: true);
         return true;
-    }
-
-    // --- merging -------------------------------------------------------------------------
-
-    /// <summary>
-    /// Appends the source strip's items to the target, honouring each item's MergeAction. Only the
-    /// Append/Insert/Remove actions are implemented; MatchOnly and Replace fall back to Append.
-    /// </summary>
-    public static bool Merge(ToolStrip sourceToolStrip, ToolStrip targetToolStrip)
-    {
-        ArgumentNullException.ThrowIfNull(sourceToolStrip);
-        ArgumentNullException.ThrowIfNull(targetToolStrip);
-        if (ReferenceEquals(sourceToolStrip, targetToolStrip)) throw new ArgumentException("A strip cannot be merged into itself.");
-
-        bool merged = false;
-        foreach (var item in sourceToolStrip.Items.ToArray())
-        {
-            switch (item.MergeAction)
-            {
-                case MergeAction.Remove:
-                    sourceToolStrip.Items.Remove(item);
-                    merged = true;
-                    break;
-                case MergeAction.Insert when item.MergeIndex >= 0:
-                    targetToolStrip.Items.Insert(Math.Min(item.MergeIndex, targetToolStrip.Items.Count), item);
-                    merged = true;
-                    break;
-                default:
-                    targetToolStrip.Items.Add(item);
-                    merged = true;
-                    break;
-            }
-        }
-        return merged;
-    }
-
-    public static bool Merge(ToolStrip sourceToolStrip, string targetName)
-    {
-        var target = FindToolStrip(targetName);
-        return target != null && Merge(sourceToolStrip, target);
     }
 }

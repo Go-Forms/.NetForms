@@ -3,9 +3,8 @@ using System;
 namespace System.Drawing;
 
 /// <summary>
-/// WinForms' handle to "something you can draw on" (Graphics implements it). There is no
-/// HDC here; <see cref="GetHdc"/> returns <see cref="IntPtr.Zero"/> so code that only
-/// passes the context along keeps compiling.
+/// Provides a drawing context. On Windows a caller using GetHdc must release it
+/// with ReleaseHdc before continuing managed drawing on the same Graphics.
 /// </summary>
 public interface IDeviceContext : IDisposable
 {

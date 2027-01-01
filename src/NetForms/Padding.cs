@@ -76,7 +76,7 @@ public struct Padding : IEquatable<Padding>
 
     public readonly bool Equals(Padding other) => Left == other.Left && Top == other.Top && Right == other.Right && Bottom == other.Bottom;
 
-    public override readonly bool Equals(object? obj) => obj is Padding p && Equals(p);
+    public override readonly bool Equals(object? other) => other is Padding p && Equals(p);
 
     public override readonly int GetHashCode() => HashCode.Combine(Left, Top, Right, Bottom);
 

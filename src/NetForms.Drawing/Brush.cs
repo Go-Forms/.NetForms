@@ -3,7 +3,7 @@ using SkiaSharp;
 
 namespace System.Drawing;
 
-public abstract class Brush : ICloneable, IDisposable
+public abstract partial class Brush : MarshalByRefObject, ICloneable, IDisposable
 {
     /// <summary>Set on the shared <see cref="Brushes"/>/<see cref="SystemBrushes"/> instances: Dispose is a no-op for them, as in GDI+.</summary>
     internal bool IsSystemOwned { get; set; }
@@ -11,7 +11,8 @@ public abstract class Brush : ICloneable, IDisposable
     public abstract object Clone();
 
     /// <summary>Configure a Skia paint for filling with this brush.</summary>
-    internal abstract void ApplyTo(SKPaint paint);
+    internal virtual void ApplyTo(SKPaint paint) =>
+        (_imported ?? throw new InvalidOperationException("The brush has not been initialized.")).ApplyTo(paint);
 
     public void Dispose()
     {
@@ -20,7 +21,14 @@ public abstract class Brush : ICloneable, IDisposable
         GC.SuppressFinalize(this);
     }
 
-    protected virtual void Dispose(bool disposing) { }
+    protected virtual void Dispose(bool disposing)
+    {
+        if (!disposing) return;
+        _imported?.Dispose();
+        _imported = null;
+        _native?.Dispose();
+        _native = null;
+    }
 }
 
 public sealed class SolidBrush : Brush

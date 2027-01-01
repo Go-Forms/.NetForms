@@ -1,0 +1,127 @@
+{
+  "reference": "Microsoft.WindowsDesktop.App.Ref",
+  "version": "10.0.0",
+  "extended": true,
+  "totals": {
+    "types": {
+      "matched": 1429,
+      "total": 1429
+    },
+    "declared": {
+      "matched": 16434,
+      "total": 16434
+    },
+    "inherited": {
+      "matched": 34484,
+      "total": 34484
+    },
+    "complete": true
+  },
+  "exported": {
+    "types": {
+      "matched": 1405,
+      "total": 1405
+    },
+    "declared": {
+      "matched": 16255,
+      "total": 16255
+    },
+    "inherited": {
+      "matched": 33683,
+      "total": 33683
+    },
+    "complete": true
+  },
+  "assemblies": [
+    {
+      "name": "Accessibility",
+      "counts": {
+        "types": {
+          "matched": 10,
+          "total": 10
+        },
+        "declared": {
+          "matched": 60,
+          "total": 60
+        },
+        "inherited": {
+          "matched": 0,
+          "total": 0
+        },
+        "complete": true
+      }
+    },
+    {
+      "name": "System.Drawing.Common",
+      "counts": {
+        "types": {
+          "matched": 183,
+          "total": 183
+        },
+        "declared": {
+          "matched": 2841,
+          "total": 2841
+        },
+        "inherited": {
+          "matched": 202,
+          "total": 202
+        },
+        "complete": true
+      }
+    },
+    {
+      "name": "System.Windows.Forms",
+      "counts": {
+        "types": {
+          "matched": 1079,
+          "total": 1079
+        },
+        "declared": {
+          "matched": 12243,
+          "total": 12243
+        },
+        "inherited": {
+          "matched": 31750,
+          "total": 31750
+        },
+        "complete": true
+      }
+    },
+    {
+      "name": "System.Windows.Forms.Design",
+      "counts": {
+        "types": {
+          "matched": 142,
+          "total": 142
+        },
+        "declared": {
+          "matched": 1162,
+          "total": 1162
+        },
+        "inherited": {
+          "matched": 2532,
+          "total": 2532
+        },
+        "complete": true
+      }
+    },
+    {
+      "name": "System.Windows.Forms.Primitives",
+      "counts": {
+        "types": {
+          "matched": 15,
+          "total": 15
+        },
+        "declared": {
+          "matched": 128,
+          "total": 128
+        },
+        "inherited": {
+          "matched": 0,
+          "total": 0
+        },
+        "complete": true
+      }
+    }
+  ]
+}

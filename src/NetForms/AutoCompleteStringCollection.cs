@@ -48,7 +48,7 @@ public class AutoCompleteStringCollection : IList
         return index;
     }
 
-    public void AddRange(string[] value)
+    public void AddRange(params string[] value)
     {
         ArgumentNullException.ThrowIfNull(value);
         _data.AddRange(value);

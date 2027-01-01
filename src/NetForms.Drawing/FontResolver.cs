@@ -45,6 +45,16 @@ internal static class FontResolver
         }
     }
 
+    internal static bool IsPrivate(string name)
+    {
+        lock (s_cache)
+        {
+            foreach (var face in s_private)
+                if (string.Equals(name, face.FamilyName, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+    }
+
     private static SKTypeface? MatchPrivate(string family, FontStyle style)
     {
         SKTypeface? best = null;

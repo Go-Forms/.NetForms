@@ -29,13 +29,13 @@ public partial class Control
 
     public virtual void ResetCursor() => Cursor = null!;
 
-    internal virtual bool ShouldSerializeRightToLeft() => RightToLeft != RightToLeft.No;
+    internal virtual bool ShouldSerializeRightToLeft() => _rightToLeft != RightToLeft.Inherit;
 
-    public virtual void ResetRightToLeft() => RightToLeft = RightToLeft.No;
+    public virtual void ResetRightToLeft() => RightToLeft = RightToLeft.Inherit;
 
-    internal virtual bool ShouldSerializeImeMode() => ImeMode != ImeMode.Inherit;
+    internal virtual bool ShouldSerializeImeMode() => _imeMode.HasValue && _imeMode.Value != DefaultImeMode;
 
-    public void ResetImeMode() => ImeMode = ImeMode.Inherit;
+    public void ResetImeMode() => ImeMode = DefaultImeMode;
 
     /// <summary>The control's own flag: a control disabled only through its parent is not written as disabled.</summary>
     internal bool ShouldSerializeEnabled() => !_enabled;

@@ -7,7 +7,7 @@ namespace System.Drawing;
 /// <summary>
 /// Converts an <see cref="Image"/> to and from the bytes of an image file - the form a .resx keeps it in
 /// (<c>type="System.Drawing.Bitmap, System.Drawing" mimetype="application/x-microsoft.net.object.bytearray.base64"</c>),
-/// read back by <c>ComponentResourceManager.GetObject</c>. Bytes are written as PNG.
+/// read back by <c>ComponentResourceManager.GetObject</c>. Single images are written as PNG and multiframe images retain their frames.
 /// </summary>
 public class ImageConverter : TypeConverter
 {
@@ -30,9 +30,7 @@ public class ImageConverter : TypeConverter
         if (destinationType == typeof(string) && value is Image) return value.ToString();
         if (destinationType == typeof(byte[]) && value is Image image)
         {
-            using var stream = new MemoryStream();
-            image.Save(stream, Imaging.ImageFormat.Png);
-            return stream.ToArray();
+            return image.ResourceData();
         }
         return base.ConvertTo(context, culture, value, destinationType);
     }

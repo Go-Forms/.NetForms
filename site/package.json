@@ -5,6 +5,7 @@
 	"type": "module",
 	"scripts": {
 		"build": "node build.mjs",
+		"postbuild": "node verify.mjs",
 		"serve": "npx --yes http-server ../_site -c-1"
 	},
 	"devDependencies": {

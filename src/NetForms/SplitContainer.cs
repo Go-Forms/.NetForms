@@ -46,8 +46,11 @@ public class SplitterCancelEventArgs : CancelEventArgs
     public int SplitY { get; set; }
 }
 
+[Docking(DockingBehavior.Never)]
 public sealed class SplitterPanel : Panel
 {
+    protected override Padding DefaultMargin => Padding.Empty;
+
     public SplitterPanel(SplitContainer owner) => Owner = owner ?? throw new ArgumentNullException(nameof(owner));
 
     internal SplitContainer Owner { get; }
@@ -59,7 +62,7 @@ public sealed class SplitterPanel : Panel
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public new AnchorStyles Anchor { get => base.Anchor; set { } }
+    public new AnchorStyles Anchor { get => base.Anchor; set => base.Anchor = value; }
 
     [Category("Layout")]
     [Description("Defines which borders of the control are bound to the container.")]
@@ -68,7 +71,7 @@ public sealed class SplitterPanel : Panel
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public new DockStyle Dock { get => base.Dock; set { } }
+    public new DockStyle Dock { get => base.Dock; set => base.Dock = value; }
 
     [Category("Behavior")]
     [Description("Determines whether the control is visible or hidden.")]
@@ -76,7 +79,7 @@ public sealed class SplitterPanel : Panel
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public new bool Visible { get => base.Visible; set { } }
+    public new bool Visible { get => base.Visible; set => base.Visible = value; }
 
     [Category("Layout")]
     [Description("Specifies the minimum size of the control.")]
@@ -84,7 +87,7 @@ public sealed class SplitterPanel : Panel
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public new Size MinimumSize { get => base.MinimumSize; set { } }
+    public new Size MinimumSize { get => base.MinimumSize; set => base.MinimumSize = value; }
 
     [Category("Layout")]
     [Description("Specifies the maximum size of the control.")]
@@ -92,7 +95,7 @@ public sealed class SplitterPanel : Panel
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public new Size MaximumSize { get => base.MaximumSize; set { } }
+    public new Size MaximumSize { get => base.MaximumSize; set => base.MaximumSize = value; }
 
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them
     // off the derived type, so they have to be re-declared here to be advertised differently.
@@ -228,6 +231,7 @@ public sealed class SplitterPanel : Panel
 
 /// <summary>Two panels separated by a draggable splitter. The panels are laid out by the container itself, not by Dock/Anchor.</summary>
 [DefaultEvent("SplitterMoved")]
+[Docking(DockingBehavior.AutoDock)]
 public class SplitContainer : ContainerControl, ISupportInitialize
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
@@ -479,6 +483,8 @@ public class SplitContainer : ContainerControl, ISupportInitialize
             if (_panel1Collapsed == value) return;
             if (value && _panel2Collapsed) _panel2Collapsed = false;
             _panel1Collapsed = value;
+            _panel1.VisibleOwn = !value;
+            if (value) _panel2.VisibleOwn = true;
             UpdateSplitter();
             Invalidate();
         }
@@ -495,6 +501,8 @@ public class SplitContainer : ContainerControl, ISupportInitialize
             if (_panel2Collapsed == value) return;
             if (value && _panel1Collapsed) _panel1Collapsed = false;
             _panel2Collapsed = value;
+            _panel2.VisibleOwn = !value;
+            if (value) _panel1.VisibleOwn = true;
             UpdateSplitter();
             Invalidate();
         }
@@ -592,9 +600,6 @@ public class SplitContainer : ContainerControl, ISupportInitialize
         if (_panel1Collapsed || _panel2Collapsed)
         {
             var shown = _panel1Collapsed ? _panel2 : _panel1;
-            var hidden = _panel1Collapsed ? _panel1 : _panel2;
-            hidden.VisibleOwn = false;
-            shown.VisibleOwn = true;
             shown.SetBoundsFromLayout(new Rectangle(0, 0, w, h));
             if (!_resizeCalled && _splitterDistance > 0)
             {
@@ -605,8 +610,6 @@ public class SplitContainer : ContainerControl, ISupportInitialize
             Invalidate();
             return;
         }
-        _panel1.VisibleOwn = true;
-        _panel2.VisibleOwn = true;
         int d = Math.Max(0, _splitterDistance);
         int sw = SplitterWidthInternal;
         if (_orientation == Orientation.Vertical)
@@ -711,11 +714,11 @@ public class SplitContainer : ContainerControl, ISupportInitialize
         }
     }
 
-    protected override void OnLayout(LayoutEventArgs levent)
+    protected override void OnLayout(LayoutEventArgs e)
     {
         SetInnerMostBorder(this);
         if (!_setSplitterDistance) ResizeSplitContainer();
-        base.OnLayout(levent);
+        base.OnLayout(e);
     }
 
     /// <summary>It cannot be made smaller than its two minimum panel sizes and the splitter (WinForms).</summary>
@@ -930,4 +933,7 @@ public class SplitContainer : ContainerControl, ISupportInitialize
         remove => base.TextChanged -= value;
     }
 
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void WndProc(ref Message msg) => base.WndProc(ref msg);
 }

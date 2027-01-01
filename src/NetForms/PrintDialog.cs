@@ -119,6 +119,7 @@ public sealed class PrintDialog : CommonDialog
         }
 
         using var form = new PrintForm(this);
+        ConnectDialog(form);
         if (form.ShowDialog(OwnerWindow) != DialogResult.OK) return false;
         form.Apply();
         return true;
@@ -370,6 +371,7 @@ public sealed class PrintDialog : CommonDialog
 /// </summary>
 internal static class PrintOutputPrompt
 {
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Usage", "CA2255", Justification = "Register the UI callback before a drawing-only print job can request a destination.")]
     [System.Runtime.CompilerServices.ModuleInitializer]
     internal static void Install() => PrintBackend.PrintFilePrompt ??= Ask;
 

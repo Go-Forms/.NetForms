@@ -46,8 +46,10 @@ public enum MessageBoxOptions
 }
 
 /// <summary>The modal message dialog, drawn with NetForms' own controls so it looks the same on every OS.</summary>
-public static class MessageBox
+public class MessageBox
 {
+    private MessageBox() { }
+
     public static DialogResult Show(string? text) => Show(null, text, string.Empty, MessageBoxButtons.OK, MessageBoxIcon.None, MessageBoxDefaultButton.Button1, 0);
 
     public static DialogResult Show(string? text, string? caption) => Show(null, text, caption, MessageBoxButtons.OK, MessageBoxIcon.None, MessageBoxDefaultButton.Button1, 0);
@@ -141,7 +143,7 @@ internal sealed class MessageBoxForm : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.CenterParent;
-        BackColor = Color.White;
+        BackColor = Application.IsDarkModeEnabled ? SystemColors.Window : Color.White;
 
         _icon = icon switch
         {
@@ -161,7 +163,7 @@ internal sealed class MessageBoxForm : Form
             Text = text,
             TextAlign = rtl ? ContentAlignment.TopRight : ContentAlignment.TopLeft,
             UseMnemonic = false,
-            BackColor = Color.White,
+            BackColor = Application.IsDarkModeEnabled ? SystemColors.Window : Color.White,
         };
         var textSize = TextRenderer.MeasureText(text, Font, new Size(MaxTextWidth, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
         if (string.IsNullOrEmpty(text)) textSize = new Size(0, Font.Height);
@@ -216,7 +218,7 @@ internal sealed class MessageBoxForm : Form
     {
         base.OnPaintBackground(pevent);
         var g = pevent.Graphics;
-        using (var strip = new SolidBrush(Color.FromArgb(0xF0, 0xF0, 0xF0)))
+        using (var strip = new SolidBrush(Theme.StripBackground))
         {
             g.FillRectangle(strip, new Rectangle(0, ClientSize.Height - StripHeight, ClientSize.Width, StripHeight));
         }

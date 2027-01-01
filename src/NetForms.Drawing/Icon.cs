@@ -1,14 +1,17 @@
 using System;
 using System.IO;
+using System.Runtime.InteropServices;
 using SkiaSharp;
 
 namespace System.Drawing;
 
 /// <summary>An icon: a bitmap with a nominal size, decoded from .ico/.png files or drawn by <see cref="SystemIcons"/>.</summary>
 [System.ComponentModel.TypeConverter(typeof(IconConverter))]
-public sealed class Icon : ICloneable, IDisposable
+public sealed partial class Icon : MarshalByRefObject, ICloneable, IDisposable, System.Runtime.Serialization.ISerializable
 {
     private readonly Bitmap _bitmap;
+    private WindowsBitmap.IconHandle? _handle;
+    private bool _disposed;
 
     public Icon(string fileName) : this(fileName, new Size(32, 32)) { }
 
@@ -19,6 +22,12 @@ public sealed class Icon : ICloneable, IDisposable
         ArgumentNullException.ThrowIfNull(fileName);
         using var stream = File.OpenRead(WindowsPath.ForReading(fileName));
         _bitmap = Decode(stream, size);
+    }
+
+    public Icon(Type type, string resource)
+    {
+        using var stream = System.Drawing.Bitmap.OpenResource(type, resource);
+        _bitmap = Decode(stream, new Size(32, 32));
     }
 
     public Icon(Stream stream) : this(stream, new Size(32, 32)) { }
@@ -58,20 +67,115 @@ public sealed class Icon : ICloneable, IDisposable
     public int Width => _bitmap.Width;
     public int Height => _bitmap.Height;
     public Size Size => _bitmap.Size;
-    public IntPtr Handle => IntPtr.Zero;
+    public IntPtr Handle
+    {
+        get
+        {
+            if (!OperatingSystem.IsWindows()) return IntPtr.Zero;
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _handle ??= new WindowsBitmap.IconHandle(_bitmap.GetHicon(), ownsHandle: true);
+            return _handle.DangerousGetHandle();
+        }
+    }
 
     public Bitmap ToBitmap() => (Bitmap)_bitmap.Clone();
 
-    public static Icon? ExtractAssociatedIcon(string filePath) => null;
+    public static Icon? ExtractAssociatedIcon(string filePath)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(filePath);
+        filePath = Path.GetFullPath(WindowsPath.ForReading(filePath));
+        if (!File.Exists(filePath)) throw new FileNotFoundException(null, filePath);
+        if (!OperatingSystem.IsWindows())
+            return Path.GetExtension(filePath).Equals(".ico", StringComparison.OrdinalIgnoreCase) ? new Icon(filePath) : null;
+        var result = SHGetFileInfoW(filePath, 0, out var info, (uint)Marshal.SizeOf<ShellFileInfo>(), 0x100);
+        return result == IntPtr.Zero || info.Icon == IntPtr.Zero ? null : Wrap(info.Icon, ownsHandle: true);
+    }
 
-    public static Icon FromHandle(IntPtr handle) => throw new NotSupportedException("Native icon handles are not available.");
+    public static Icon? ExtractIcon(string filePath, int id, bool smallIcon = false) =>
+        Extract(filePath, id, 0, smallIcon);
 
-    public void Save(Stream outputStream) => _bitmap.Save(outputStream, Imaging.ImageFormat.Png);
+    public static Icon? ExtractIcon(string filePath, int id, int size)
+    {
+        if (size <= 0 || size > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(size));
+        return Extract(filePath, id, size, false);
+    }
+
+    private static Icon? Extract(string filePath, int id, int size, bool smallIcon)
+    {
+        ArgumentNullException.ThrowIfNull(filePath);
+        filePath = WindowsPath.ForReading(filePath);
+        if (!File.Exists(filePath)) throw new IOException("The icon file could not be opened.");
+        if (!OperatingSystem.IsWindows())
+        {
+            if (id != 0 || !Path.GetExtension(filePath).Equals(".ico", StringComparison.OrdinalIgnoreCase)) return null;
+            if (size == 0) size = smallIcon ? 16 : 32;
+            return new Icon(filePath, size, size);
+        }
+        int hr = SHDefExtractIconW(filePath, id, 0, out var handle, IntPtr.Zero, (uint)size);
+        if (hr < 0) throw new IOException("The icon could not be extracted.", hr);
+        if (handle == IntPtr.Zero) return null;
+        var result = Wrap(handle, ownsHandle: true);
+        if (size == 0 || result.Size == new Size(size, size)) return result;
+        using (result) return new Icon(result, size, size);
+    }
+
+    public static Icon FromHandle(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) throw new ArgumentException("Invalid icon handle.", nameof(handle));
+        return Wrap(handle, ownsHandle: false);
+    }
+
+    private static Icon Wrap(IntPtr handle, bool ownsHandle)
+    {
+        var native = new WindowsBitmap.IconHandle(handle, ownsHandle);
+        try { return new Icon(Bitmap.FromHicon(handle)) { _handle = native }; }
+        catch { native.Dispose(); throw; }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellFileInfo
+    {
+        public IntPtr Icon;
+        public int Index;
+        public uint Attributes;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DisplayName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string TypeName;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern IntPtr SHGetFileInfoW(string path, uint attributes, out ShellFileInfo info, uint size, uint flags);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHDefExtractIconW(string path, int index, uint flags, out IntPtr large, IntPtr small, uint size);
+
+    public void Save(Stream outputStream)
+    {
+        ArgumentNullException.ThrowIfNull(outputStream);
+        using var buffer = new MemoryStream();
+        using var scaled = Width > 256 || Height > 256 ? new Bitmap(_bitmap, Math.Min(Width, 256), Math.Min(Height, 256)) : null;
+        var image = scaled ?? _bitmap;
+        image.Save(buffer, Imaging.ImageFormat.Png);
+        // A single PNG image with an ICO directory entry. Zero in a dimension byte encodes 256.
+        using var writer = new BinaryWriter(outputStream, System.Text.Encoding.UTF8, leaveOpen: true);
+        writer.Write((ushort)0);
+        writer.Write((ushort)1);
+        writer.Write((ushort)1);
+        writer.Write((byte)image.Width);
+        writer.Write((byte)image.Height);
+        writer.Write((ushort)0);
+        writer.Write((ushort)1);
+        writer.Write((ushort)32);
+        writer.Write((uint)buffer.Length);
+        writer.Write(22u);
+        buffer.WriteTo(outputStream);
+    }
 
     public object Clone() => new Icon((Bitmap)_bitmap.Clone());
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _handle?.Dispose();
         _bitmap.Dispose();
         GC.SuppressFinalize(this);
     }

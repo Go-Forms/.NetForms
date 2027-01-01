@@ -33,13 +33,13 @@
 - `templates/netforms-app/NetFormsApp1.csproj` — версия пакета NetForms в шаблоне;
 - `designer/package.json` — `netformsVersion` (и `version` самого расширения, с `package-lock.json`);
 - `README.md`, `README.ru.md`, `eng/package/README.md`, `docs/*.md`, `docs/ru/*.md`, `site/index.html`, `site/ru/index.html` —
-  команды установки; цифры состояния (API, тесты) на главных страницах сайта — из `docs/compatibility.md`.
+  проверьте команды установки. Страницы документации получают покрытие из `docs/api/coverage.json`.
 
 ## Что выходит
 
 | Куда | Что | Собирается |
 |---|---|---|
-| nuget.org | `NetForms`, `NetForms.Drawing`, `NetForms.Drawing.Common`, `NetForms.Platform`, `NetForms.Platform.Avalonia` (+ `.snupkg` с символами и Source Link) | `dotnet pack NetForms.slnx -c Release -o artifacts/pkg` |
+| nuget.org | `NetForms`, `NetForms.Drawing`, `NetForms.Drawing.Common`, `NetForms.Platform`, `NetForms.Platform.Avalonia`, `NetForms.Platform.Avalonia.Desktop`, `NetForms.WindowsForms.Design` (+ `.snupkg` с символами и Source Link) | `dotnet pack NetForms.slnx -c Release -o artifacts/pkg` |
 | nuget.org | `NetForms.Templates` — `dotnet new netforms`, `netforms-form`, `netforms-usercontrol` | `dotnet pack templates/NetForms.Templates.csproj -c Release -o artifacts/pkg` |
 | nuget.org | `NetForms.Convert` — .NET tool `netforms-convert` (~42 МБ: натив Skia только для настольных платформ) | входит в `dotnet pack NetForms.slnx` |
 | nuget.org | `NetForms.ExtraControls` — библиотека готовых контролов (`ToggleSwitch`, `RatingStars`, `CircularProgressBar`, `GradientPanel`, `ColorPickerButton`, компонент `CountdownTimer`); на ней проверяется загрузка пакета в дизайнер (**Add Control Library → NuGet package**) | входит в `dotnet pack NetForms.slnx` |
@@ -163,11 +163,10 @@ az identity show -g netforms-marketplace -n netforms-marketplace \
    сборки). Версия самого расширения — `version` в `designer/package.json` (Marketplace понимает только `x.y.z`),
    поднимайте её, когда меняется расширение.
 2. **Что вошло**: `CHANGELOG.md` (его текст идёт в GitHub Release) и `designer/CHANGELOG.md`.
-3. **Покрытие API**: `dotnet run --project tools/NetForms.ApiDiff -- --markdown docs/api`; цифры в
-   `docs/compatibility.md`, `docs/ru/compatibility.md`, `README.md`, `README.ru.md` и на главных страницах сайта — по нему.
+3. **Покрытие API**. Обновите отчёт командой `dotnet run --project tools/NetForms.ApiDiff -c Release -- --extended --check --summary docs/api/coverage.json --markdown docs/api` и проверьте `npm --prefix site run build`.
 4. **Прогон**: `dotnet test NetForms.slnx`, `cd designer && npm test`; на Windows — с оракулами (см. PLAN.md).
 5. **Сухой прогон** (по желанию): *Actions → Release → Run workflow* без *publish*.
-6. **PR в `main`** со сменой версии → после зелёного CI выпуск идёт сам.
+6. После успешного CI в `main` запустите [выпуск версии](#как-выходит-версия) через Actions или отправьте тег.
 
 ## Проверить пакеты локально
 

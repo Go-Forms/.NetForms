@@ -1,0 +1,12 @@
+global using System;
+global using System.Collections;
+global using System.Collections.Generic;
+global using System.ComponentModel;
+global using System.ComponentModel.Design;
+global using System.ComponentModel.Design.Serialization;
+global using System.Drawing;
+global using System.Drawing.Design;
+global using System.Linq;
+global using System.Windows.Forms;
+global using System.Windows.Forms.Design;
+global using System.Windows.Forms.Design.Behavior;

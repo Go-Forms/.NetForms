@@ -29,6 +29,8 @@ public static class Help
 
     public static void ShowHelp(Control? parent, string? url, HelpNavigator command, object? parameter)
     {
+        if (OperatingSystem.IsAndroid() || OperatingSystem.IsBrowser())
+            throw new PlatformNotSupportedException("External processes and desktop help handlers are not supported by this host.");
         if (string.IsNullOrEmpty(url)) return;
         try
         {

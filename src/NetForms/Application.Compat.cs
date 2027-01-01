@@ -10,7 +10,7 @@ namespace System.Windows.Forms;
 /// (ThreadException, decision 115), application contexts, message filters, and the settings code
 /// commonly reads (visual styles, culture, color mode).
 /// </summary>
-public static partial class Application
+public sealed partial class Application
 {
     private static UnhandledExceptionMode s_exceptionMode = UnhandledExceptionMode.Automatic;
     private static readonly List<IMessageFilter> s_messageFilters = new();
@@ -41,11 +41,11 @@ public static partial class Application
             handler(Thread.CurrentThread, new ThreadExceptionEventArgs(t));
             return;
         }
-        var answer = MessageBox.Show(
-            "Unhandled exception has occurred in your application. If you click OK, the application will ignore this error and attempt to continue. If you click Cancel, the application will close immediately.\n\n"
-            + t.Message + "\n\n" + t,
-            ProductName, MessageBoxButtons.OKCancel, MessageBoxIcon.Error);
-        if (answer == DialogResult.Cancel) Environment.Exit(1);
+        using var dialog = new ThreadExceptionDialog(t);
+        var answer = dialog.ShowDialog(Form.ActiveForm);
+        if (answer == DialogResult.Abort) Exit();
+        else if (answer == DialogResult.Yes && t is WarningException warning)
+            Help.ShowHelp(Form.ActiveForm, warning.HelpUrl, warning.HelpTopic);
     }
 
     /// <summary>
@@ -64,6 +64,7 @@ public static partial class Application
     /// <summary>Runs a dispatch from the platform into the application's code (decision 115).</summary>
     internal static void Dispatch(Action action)
     {
+        using var scope = WindowsFormsSynchronizationContext.EnterDispatch();
         try
         {
             action();
@@ -71,10 +72,12 @@ public static partial class Application
         catch (Exception ex) when (CatchThreadException(ex))
         {
         }
+        finally { QueueIdle(); }
     }
 
     internal static T Dispatch<T>(Func<T> action, T onException)
     {
+        using var scope = WindowsFormsSynchronizationContext.EnterDispatch();
         try
         {
             return action();
@@ -83,39 +86,23 @@ public static partial class Application
         {
             return onException;
         }
+        finally { QueueIdle(); }
     }
 
     /// <summary>A real screen (the Avalonia platform), where a dialog can be shown.</summary>
-    private static bool IsInteractive => s_platform is NetForms.Platform.Avalonia.AvaloniaPlatform;
+    private static bool IsInteractive =>
+#if NETFORMS_EXTERNAL_HOST
+        false; // Errors must not try to open a synchronous MessageBox in a browser/activity.
+#else
+        s_platform is NetForms.Platform.Avalonia.AvaloniaPlatform;
+#endif
 
     // --- application contexts ----------------------------------------------------------------------------
 
-    private static ApplicationContext? s_context;
-
-    /// <summary>Runs the message loop until <paramref name="context"/> exits (its main form closing, or ExitThread).</summary>
     public static void Run(ApplicationContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        var platform = Platform;
-        platform.Initialize();
-        s_context = context;
-        context.ThreadExit += OnContextExit;
-        try
-        {
-            if (context.MainForm is { } form)
-            {
-                s_mainForm = form;
-                form.Show();
-                if (form.IsDisposed) return;
-            }
-            RunLoop(platform);
-        }
-        finally
-        {
-            context.ThreadExit -= OnContextExit;
-            s_context = null;
-            s_mainForm = null;
-        }
+        RunLoop(context.MainForm, context);
     }
 
     private static void OnContextExit(object? sender, EventArgs e) => ExitThread();
@@ -145,35 +132,55 @@ public static partial class Application
 
     public static bool UseVisualStyles { get; private set; }
 
-    public static bool RenderWithVisualStyles => UseVisualStyles;
+    public static bool RenderWithVisualStyles => UseVisualStyles &&
+        (VisualStyleState & VisualStyles.VisualStyleState.ClientAreaEnabled) != 0;
 
     public static VisualStyles.VisualStyleState VisualStyleState { get; set; } = VisualStyles.VisualStyleState.ClientAndNonClientAreasEnabled;
 
-    public static bool AllowQuit => true;
+    public static bool AllowQuit => OwnsMessageLoop;
 
     public static string SafeTopLevelCaptionFormat { get; set; } = "{1} - {0} - {2}";
 
-    private static SystemColorMode s_colorMode = SystemColorMode.Classic;
+    public static SystemColorMode ColorMode { get; private set; }
 
-    /// <summary>NetForms paints its own light theme; the mode is kept for code that asks (decision 115).</summary>
-    public static SystemColorMode ColorMode => s_colorMode;
+    internal static NetForms.Platform.PlatformColors HostColors =>
+#if NETFORMS_EXTERNAL_HOST
+        PlatformIfCreated?.Colors ?? default;
+#else
+        Platform.Colors;
+#endif
 
-    public static SystemColorMode SystemColorMode => SystemColorMode.Classic;
+    public static SystemColorMode SystemColorMode => HostColors.PrefersDark ? SystemColorMode.Dark : SystemColorMode.Classic;
 
-    public static bool IsDarkModeEnabled => false;
+    public static bool IsDarkModeEnabled { get; private set; }
 
     public static void SetColorMode(SystemColorMode systemColorMode)
     {
-        if (!Enum.IsDefined(systemColorMode)) throw new InvalidEnumArgumentException(nameof(systemColorMode), (int)systemColorMode, typeof(SystemColorMode));
-        s_colorMode = systemColorMode;
+        if (!Enum.IsDefined(systemColorMode)) throw new ArgumentOutOfRangeException(nameof(systemColorMode));
+        ColorMode = systemColorMode;
+        RefreshColors();
+    }
+
+    internal static void RefreshColors()
+    {
+        var settings = HostColors;
+        bool enabled = !settings.HighContrast && !settings.DarkUnsupported &&
+            (ColorMode == SystemColorMode.Dark || (ColorMode == SystemColorMode.System && settings.PrefersDark));
+#pragma warning disable SYSLIB5002 // .NET 10 exposes the same dark KnownColor table used by WinForms.
+        System.Drawing.SystemColors.UseAlternativeColorSet = enabled;
+#pragma warning restore SYSLIB5002
+        if (IsDarkModeEnabled == enabled) return;
+        IsDarkModeEnabled = enabled;
+        foreach (var form in s_openForms.ToArray())
+            if (!form.IsDisposed && form.PlatformWindow != null) form.RefreshColors();
     }
 
     public static ApartmentState OleRequired() => Thread.CurrentThread.GetApartmentState();
 
     public static void Exit(CancelEventArgs? e)
     {
-        Exit();
-        if (e != null) e.Cancel = s_openForms.Count > 0;
+        bool exited = TryExit();
+        if (e != null) e.Cancel = !exited;
     }
 
     public static event EventHandler? EnterThreadModal;

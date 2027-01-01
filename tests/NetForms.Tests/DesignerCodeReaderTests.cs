@@ -225,10 +225,16 @@ public class DesignerCodeReaderTests
         Assert.Equal("System.Windows.Forms.Form", model.RootTypeName);
 
         var sizeBox = Assert.IsType<TextBox>(model.Find("Size")!.Instance);
-        Assert.Equal(new Point(69, 17), sizeBox.Location);
-        Assert.Equal(167, sizeBox.Width); // the height follows the font, as for a compiled TextBox
+        // The serialized design uses the 6x13 grid. The live controls have been
+        // scaled once by ResumeLayout(false) to the current 7x15 font grid.
+        var original = model.Find("Size")!.Assignments;
+        Assert.Equal(new Point(69, 17), original.Single(a => a.Path == "Location").Value);
+        Assert.Equal(167, Assert.IsType<Size>(original.Single(a => a.Path == "Size").Value).Width);
+        Assert.Equal(new Point(80, 20), sizeBox.Location);
+        Assert.Equal(195, sizeBox.Width);
         var form = (Form)model.Root.Instance;
-        Assert.Equal(new Size(594, 505), form.ClientSize);
+        Assert.Equal(new Size(594, 505), model.Root.Assignments.Single(a => a.Path == "ClientSize").Value);
+        Assert.Equal(new Size(693, 583), form.ClientSize);
         Assert.Equal(FormWindowState.Maximized, form.WindowState);
 
         var timer = Assert.IsType<System.Windows.Forms.Timer>(model.Find("timer1")!.Instance);

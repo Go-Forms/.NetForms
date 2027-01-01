@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using System.Drawing.Design;
 using System.Globalization;
 
 namespace System.Windows.Forms;
@@ -12,7 +13,7 @@ namespace System.Windows.Forms;
 /// itself with ComponentModel attributes - including our own controls - shows up the way it does in
 /// the designer: categories, descriptions, read-only flags and nested (expandable) values.
 /// </summary>
-public class PropertyGrid : ContainerControl
+public partial class PropertyGrid : ContainerControl
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -70,9 +71,20 @@ public class PropertyGrid : ContainerControl
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.Selectable | ControlStyles.StandardClick | ControlStyles.ResizeRedraw, true);
         _vscroll = new ScrollBarCore(this, vertical: true, (v, _) => ScrollTo(v));
+        InitializeToolbar();
     }
 
     protected override Size DefaultSize => new Size(130, 130);
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        // WinForms measures its internal view, toolbar and help pane. Before
+        // handle creation their initial extents determine the preferred size.
+        int width = Created ? Width + 3 : ToolbarVisible ? 100 : 3;
+        int height = Created ? Height + 3 : HelpVisible ? 62 : ToolbarVisible ? 25 : 3;
+        return ConstrainPreferredSize(new Size(Math.Max(Padding.Left, width) + Padding.Right,
+            Math.Max(Padding.Top, height) + Padding.Bottom));
+    }
 
     // --- selection ----------------------------------------------------------------------------
 
@@ -92,10 +104,17 @@ public class PropertyGrid : ContainerControl
         get => (object?[])_selectedObjects.Clone();
         set
         {
-            _selectedObjects = value ?? Array.Empty<object?>();
+            if (value != null && Array.IndexOf(value, null) >= 0)
+                throw new ArgumentException("SelectedObjects cannot contain null entries.");
+            bool changed = _selectedObjects.Length != (value?.Length ?? 0);
+            for (int i = 0; !changed && i < _selectedObjects.Length; i++)
+                changed = !ReferenceEquals(_selectedObjects[i], value![i]);
             EndEdit(commit: false);
+            _selectedObjects = value == null ? Array.Empty<object?>() : (object?[])value.Clone();
+            if (changed) UpdateTabs(PropertyTabScope.Component);
+            RefreshCommands();
+            if (changed) OnSelectedObjectsChanged(EventArgs.Empty);
             Rebuild();
-            OnSelectedObjectsChanged(EventArgs.Empty);
         }
     }
 
@@ -124,8 +143,13 @@ public class PropertyGrid : ContainerControl
         set
         {
             if (_propertySort == value) return;
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(PropertySort));
+            EndEdit(commit: true);
+            bool sameButton = (_propertySort & value & PropertySort.Categorized) != 0;
             _propertySort = value;
+            UpdateToolbarState();
             Rebuild();
+            if (!sameButton) OnPropertySortChanged(EventArgs.Empty);
         }
     }
 
@@ -133,7 +157,7 @@ public class PropertyGrid : ContainerControl
     [Description("Sets whether to show the description pane.")]
     [DefaultValue(true)]
     [Localizable(true)]
-    public bool HelpVisible
+    public virtual bool HelpVisible
     {
         get => _helpVisible;
         set
@@ -148,16 +172,24 @@ public class PropertyGrid : ContainerControl
     [Category("Appearance")]
     [Description("Sets whether to display the ToolBar at the top of the PropertyGrid.")]
     [DefaultValue(true)]
-    public bool ToolbarVisible { get; set; } = true;
+    public virtual bool ToolbarVisible
+    {
+        get => _toolbarVisible;
+        set { if (_toolbarVisible == value) return; _toolbarVisible = value; LayoutToolbar(); }
+    }
 
     [Category("Appearance")]
     [Description("Sets buttons to large (32x32) on the PropertyGrid tool bar.")]
     [DefaultValue(false)]
-    public bool LargeButtons { get; set; }
+    public bool LargeButtons
+    {
+        get => _largeButtons;
+        set { if (_largeButtons == value) return; _largeButtons = value; LayoutToolbar(); }
+    }
 
     [Description("Sets whether the commands window will be displayed for components with commands.")]
     [Browsable(false)]
-    public bool CanShowCommands => false;
+    public virtual bool CanShowCommands => _commands.Count != 0;
 
     [Category("Appearance")]
     [Description("The text color used for category headings. The background color is determined by the LineColor property.")]
@@ -244,63 +276,94 @@ public class PropertyGrid : ContainerControl
     /// <summary>Re-reads the selected object's properties, as WinForms' PropertyGrid.Refresh does.</summary>
     public override void Refresh()
     {
+        RefreshCommands();
+        UpdateToolbarState();
         Rebuild();
         base.Refresh();
     }
-
-    public void RefreshTabs(PropertyTabScope tabScope) => Rebuild();
 
     public void CollapseAllGridItems() => SetAllExpanded(false);
 
     public void ExpandAllGridItems() => SetAllExpanded(true);
 
-    private void SetAllExpanded(bool expanded)
+    private bool _batchExpanding;
+
+    private void OnExpansionChanged()
     {
-        if (_root == null) return;
-        foreach (var item in Flatten(_root.GridItems))
-        {
-            if (item.Expandable) item.Expanded = expanded;
-        }
+        if (_batchExpanding) return;
         LayoutRows();
         Invalidate();
     }
 
-    private static IEnumerable<GridItem> Flatten(GridItemCollection items)
+    private void SetAllExpanded(bool expanded)
     {
-        foreach (var item in items)
+        if (_root == null) return;
+        _batchExpanding = true;
+        try
         {
-            yield return item;
-            foreach (var child in Flatten(item.GridItems)) yield return child;
+            SetExpanded(_root.GridItems, expanded, 0);
+        }
+        finally
+        {
+            _batchExpanding = false;
+            OnExpansionChanged();
+        }
+    }
+
+    private static void SetExpanded(GridItemCollection items, bool expanded, int depth)
+    {
+        // Type converters can point back to their own component.
+        if (depth >= 10) return;
+        foreach (GridItem item in items)
+        {
+            if (expanded ? !item.Expandable : !item.Expanded) continue;
+            item.Expanded = expanded;
+            SetExpanded(item.GridItems, expanded, depth + 1);
         }
     }
 
     private void Rebuild()
     {
+        EndEdit(commit: true);
+        ShowIndicatorTip(null, default);
+        UseValueService(DesignService(typeof(IPropertyValueUIService)) as IPropertyValueUIService);
         var target = SelectedObject;
         if (target == null)
         {
             _root = null;
             _selected = null;
-            _rows.Clear();
+            LayoutRows();
             Invalidate();
             return;
         }
 
-        var properties = TypeDescriptor.GetProperties(target);
+        bool sameTarget = ReferenceEquals(target, _root?.Value);
+        string? selectedName = sameTarget ? _selected?.PropertyDescriptor?.Name : null;
+        selectedName ??= SelectedTab.GetDefaultProperty(target)?.Name;
+        if (!sameTarget) _scrollY = 0;
+        _root = new RootItem(this, target);
+        PopulateRoot(selectedName);
+    }
+
+    private void PopulateRoot(string? selectedName)
+    {
+        if (_root == null || SelectedObject is not { } target) return;
+        var properties = SelectedTab.GetProperties(null, target, _root.Filter);
+        var others = new List<PropertyDescriptorCollection>();
+        for (int i = 1; i < _selectedObjects.Length; i++)
+            others.Add(SelectedTab.GetProperties(null, _selectedObjects[i]!, _root.Filter));
         var visible = new List<PropertyDescriptor>();
         foreach (PropertyDescriptor property in properties)
         {
-            if (!property.IsBrowsable) continue;
-            // With more than one object selected, only the properties they share are shown.
-            if (_selectedObjects.Length > 1 && !SharedByAll(property)) continue;
+            if (others.Count > 0 && !SharedByAll(property, others)) continue;
             visible.Add(property);
         }
 
         bool alphabetical = _propertySort is PropertySort.Alphabetical or PropertySort.CategorizedAlphabetical;
         if (alphabetical) visible.Sort((a, b) => string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCulture));
 
-        _root = new RootItem(this, target);
-        if (_propertySort is PropertySort.Categorized or PropertySort.CategorizedAlphabetical)
+        _root.Children = new GridItemCollection(Array.Empty<GridItem>());
+        if (_root.Categorized)
         {
             var categories = new List<string>();
             var byCategory = new Dictionary<string, List<PropertyDescriptor>>(StringComparer.CurrentCulture);
@@ -330,24 +393,27 @@ public class PropertyGrid : ContainerControl
 
         LayoutRows();
 
-        // WinForms lands the selection on the first property as soon as an object is set.
-        _selected = null;
+        GridItem? selection = null;
         foreach (var row in _rows)
         {
             if (row.Item.GridItemType != GridItemType.Property) continue;
-            SelectItem(row.Item);
+            selection ??= row.Item;
+            if (row.Item.PropertyDescriptor?.Name != selectedName) continue;
+            selection = row.Item;
             break;
         }
+        SelectItem(selection);
         Invalidate();
     }
 
-    private bool SharedByAll(PropertyDescriptor property)
+    private static bool SharedByAll(PropertyDescriptor property, List<PropertyDescriptorCollection> others)
     {
-        foreach (var target in _selectedObjects)
+        if (property.Attributes.Contains(MergablePropertyAttribute.No)) return false;
+        foreach (var descriptors in others)
         {
-            if (target == null) return false;
-            var match = TypeDescriptor.GetProperties(target).Find(property.Name, false);
-            if (match == null || match.PropertyType != property.PropertyType) return false;
+            var match = descriptors.Find(property.Name, false);
+            if (match == null || match.PropertyType != property.PropertyType ||
+                match.Attributes.Contains(MergablePropertyAttribute.No)) return false;
         }
         return true;
     }
@@ -355,20 +421,10 @@ public class PropertyGrid : ContainerControl
     /// <summary>Writes a value to every selected object, so a multi-selection edits them all.</summary>
     internal void SetValueOnTargets(PropertyDescriptor property, object? value)
     {
-        foreach (var target in _selectedObjects)
-        {
-            if (target == null) continue;
-            var match = TypeDescriptor.GetProperties(target).Find(property.Name, false);
-            if (match == null || match.IsReadOnly) continue;
-            try
-            {
-                match.SetValue(target, value);
-            }
-            catch (Exception)
-            {
-                // A property that rejects the value keeps its old one; the row simply refreshes.
-            }
-        }
+        if (_root == null || SelectedObject == null) return;
+        var item = _selected is PropertyItem selected && selected.PropertyDescriptor == property ? selected :
+            new PropertyItem(this, _root, property, SelectedObject);
+        if (item.Write(value)) Invalidate();
     }
 
     // --- rows ------------------------------------------------------------------------------------------
@@ -390,6 +446,7 @@ public class PropertyGrid : ContainerControl
         _rows.Clear();
         if (_root != null) AddRows(_root.GridItems, 0);
 
+        LayoutCommands();
         var area = RowsRectangle;
         int content = _rows.Count * RowHeight;
         bool needed = content > area.Height;
@@ -397,7 +454,7 @@ public class PropertyGrid : ContainerControl
         _vscroll.Maximum = Math.Max(0, content - 1);
         _vscroll.LargeChange = Math.Max(1, area.Height);
         _vscroll.SmallChange = RowHeight;
-        _vscroll.Bounds = new Rectangle(Width - 1 - ScrollBarCore.Thickness, 1, ScrollBarCore.Thickness, Math.Max(0, area.Height));
+        _vscroll.Bounds = new Rectangle(Width - 1 - ScrollBarCore.Thickness, area.Top, ScrollBarCore.Thickness, Math.Max(0, area.Height));
         _vscroll.Enabled = Enabled;
         _scrollVisible = needed;
         _scrollY = Math.Clamp(_scrollY, 0, Math.Max(0, content - area.Height));
@@ -409,7 +466,7 @@ public class PropertyGrid : ContainerControl
 
     private void AddRows(GridItemCollection items, int depth)
     {
-        foreach (var item in items)
+        foreach (GridItem item in items)
         {
             _rows.Add(new PropertyGridRow(item, depth));
             if (item.Expanded) AddRows(item.GridItems, depth + 1);
@@ -420,12 +477,12 @@ public class PropertyGrid : ContainerControl
     {
         get
         {
-            int height = Math.Max(0, Height - 2 - (_helpVisible ? HelpHeight : 0));
-            return new Rectangle(1, 1, Math.Max(0, Width - 2), height);
+            int height = Math.Max(0, Height - 2 - ToolbarHeight - _commandsHeight - (_helpVisible ? HelpHeight : 0));
+            return new Rectangle(1, ToolbarHeight + 1, Math.Max(0, Width - 2), height);
         }
     }
 
-    private int HelpHeight => Math.Max(40, Font.Height * 3 + 10);
+    private int HelpHeight => PaneHeight(_helpHeightRatio, Math.Max(40, Font.Height * 3 + 10));
 
     private Rectangle HelpRectangle => new Rectangle(1, Math.Max(0, Height - 1 - HelpHeight), Math.Max(0, Width - 2), HelpHeight);
 
@@ -477,6 +534,8 @@ public class PropertyGrid : ContainerControl
     protected override void OnResize(EventArgs e)
     {
         base.OnResize(e);
+        if (_toolbar == null || _vscroll == null) return;
+        _toolbar.Width = Width;
         LayoutRows();
     }
 
@@ -488,6 +547,8 @@ public class PropertyGrid : ContainerControl
         EndEdit(commit: true);
         var old = _selected;
         _selected = item;
+        int index = item == null ? -1 : IndexOf(item);
+        if (index >= 0) EnsureRowVisible(index);
         OnSelectedGridItemChanged(new SelectedGridItemChangedEventArgs(old, item));
         Invalidate();
     }
@@ -495,19 +556,21 @@ public class PropertyGrid : ContainerControl
     public void ResetSelectedProperty()
     {
         if (_selected is not PropertyItem property) return;
-        var descriptor = property.PropertyDescriptor!;
         object? old = property.Value;
-        foreach (var target in _selectedObjects)
-        {
-            if (target != null && descriptor.CanResetValue(target)) descriptor.ResetValue(target);
-        }
+        if (!property.Write(null, reset: true)) return;
+        foreach (var item in property.GetIndicators()) item.Reset();
         OnPropertyValueChanged(new PropertyValueChangedEventArgs(property, old));
         Refresh();
     }
 
-    private void BeginEdit(PropertyItem item)
+    private void BeginEdit(PropertyItem item, bool showEditor = false)
     {
         if (item.IsReadOnly) return;
+        if (showEditor && item.EditStyle != UITypeEditorEditStyle.None)
+        {
+            item.EditCustom();
+            return;
+        }
         EndEdit(commit: true);
         _editing = item;
 
@@ -525,7 +588,7 @@ public class PropertyGrid : ContainerControl
             var box = new TextBox { BorderStyle = BorderStyle.None, Visible = false, Text = item.FormattedValue };
             box.KeyDown += (_, e) =>
             {
-                if (e.KeyCode == Keys.Return) { EndEdit(commit: true); e.Handled = true; }
+                if (e.KeyCode == Keys.Return) { EndEdit(commit: true, keepInvalid: true); e.Handled = true; }
                 else if (e.KeyCode == Keys.Escape) { EndEdit(commit: false); e.Handled = true; }
             };
             box.LostFocus += (_, _) => EndEdit(commit: true);
@@ -533,15 +596,17 @@ public class PropertyGrid : ContainerControl
         }
 
         Controls.Add(_editor);
+        _editor.BringToFront();
         PositionEditor();
         _editor.Visible = true;
         _editor.Focus();
+        if (showEditor && _editor is ComboBox dropDown) dropDown.DroppedDown = true;
     }
 
     private void CommitEditor()
     {
         if (_editing == null || _editor is not ComboBox combo) return;
-        ApplyEditorValue(combo.SelectedItem?.ToString());
+        ApplyEditorValue(_editing, combo.SelectedItem?.ToString());
     }
 
     private void PositionEditor()
@@ -566,35 +631,44 @@ public class PropertyGrid : ContainerControl
         return -1;
     }
 
-    private void EndEdit(bool commit)
+    private bool EndEdit(bool commit, bool keepInvalid = false)
     {
-        if (_editing == null || _editor == null) return;
+        if (_editing == null || _editor == null) return true;
+        var item = _editing;
+        var editor = _editor;
         string? text = _editor switch
         {
             TextBox box => box.Text,
             ComboBox combo => combo.SelectedItem?.ToString(),
             _ => null,
         };
-        var editor = _editor;
+        // A host can ask to validate without losing the text when a converter or setter rejects it.
+        // A setter may also replace the selected object and open a different editor.
+        if (commit && keepInvalid)
+        {
+            if (!ApplyEditorValue(item, text)) return false;
+            if (_editor != editor) return true;
+            commit = false;
+        }
         _editor = null;
+        _editing = null;
         Controls.Remove(editor);
         editor.Dispose();
-
-        if (commit) ApplyEditorValue(text);
-        _editing = null;
         Invalidate();
+        return !commit || ApplyEditorValue(item, text);
     }
 
-    private void ApplyEditorValue(string? text)
+    private bool ApplyEditorValue(PropertyItem item, string? text)
     {
-        var item = _editing;
-        if (item == null) return;
+        if (_propertySetDepth != 0 || text == item.FormattedValue) return true;
+        if (!item.TryParse(text, out object? parsed)) return false;
         object? old = item.Value;
-        if (item.TryParse(text, out object? parsed))
+        if (item.Write(parsed, reset: false, out bool accepted))
         {
-            SetValueOnTargets(item.PropertyDescriptor!, parsed);
+            LayoutRows();
             OnPropertyValueChanged(new PropertyValueChangedEventArgs(item, old));
         }
+        return accepted;
     }
 
     // --- input ------------------------------------------------------------------------------------------------
@@ -607,72 +681,72 @@ public class PropertyGrid : ContainerControl
         _ => base.IsInputKey(keyData),
     };
 
-    protected override void OnMouseDown(MouseEventArgs e)
+    protected override void OnMouseDown(MouseEventArgs me)
     {
         if (CanFocus) Focus();
-        if (e.Button == MouseButtons.Left && _scrollVisible && _vscroll.Bounds.Contains(e.Location))
+        if (me.Button == MouseButtons.Left && _scrollVisible && _vscroll.Bounds.Contains(me.Location))
         {
-            _vscroll.MouseDown(e.Location);
-            base.OnMouseDown(e);
+            _vscroll.MouseDown(me.Location);
+            base.OnMouseDown(me);
             return;
         }
 
-        if (e.Button == MouseButtons.Left && Math.Abs(e.X - SplitterPosition) <= 3 && RowsRectangle.Contains(e.Location))
+        if (me.Button == MouseButtons.Left && Math.Abs(me.X - SplitterPosition) <= 3 && RowsRectangle.Contains(me.Location))
         {
             _draggingSplitter = true;
             Capture = true;
-            base.OnMouseDown(e);
+            base.OnMouseDown(me);
             return;
         }
 
-        int index = RowAt(e.Location);
+        int index = RowAt(me.Location);
         if (index >= 0)
         {
             var row = _rows[index];
             SelectItem(row.Item);
 
             var glyph = GlyphBounds(index, row.Depth);
-            if (row.Item.Expandable && glyph.Contains(e.Location))
+            if (me.Button == MouseButtons.Left && row.Item.Expandable && glyph.Contains(me.Location))
             {
                 row.Item.Expanded = !row.Item.Expanded;
-                LayoutRows();
-                Invalidate();
             }
-            else if (row.Item is PropertyItem property && e.X > SplitterPosition)
+            else if (me.Button == MouseButtons.Left && row.Item is PropertyItem property && me.X > SplitterPosition)
             {
-                BeginEdit(property);
+                BeginEdit(property, EditButton(ValueBounds(index)).Contains(me.Location));
             }
         }
-        base.OnMouseDown(e);
+        base.OnMouseDown(me);
     }
 
-    protected override void OnMouseMove(MouseEventArgs e)
+    protected override void OnMouseMove(MouseEventArgs me)
     {
         if (_draggingSplitter)
         {
-            SplitterPosition = e.X;
-            base.OnMouseMove(e);
+            SplitterPosition = me.X;
+            base.OnMouseMove(me);
             return;
         }
-        if (_scrollVisible) _vscroll.MouseMove(e.Location, (e.Button & MouseButtons.Left) != 0);
-        Cursor = Math.Abs(e.X - SplitterPosition) <= 3 && RowsRectangle.Contains(e.Location) ? Cursors.VSplit : Cursors.Default;
-        base.OnMouseMove(e);
+        if (_scrollVisible) _vscroll.MouseMove(me.Location, (me.Button & MouseButtons.Left) != 0);
+        ShowIndicatorTip(IndicatorAt(me.Location), me.Location);
+        Cursor = Math.Abs(me.X - SplitterPosition) <= 3 && RowsRectangle.Contains(me.Location) ? Cursors.VSplit : Cursors.Default;
+        base.OnMouseMove(me);
     }
 
-    protected override void OnMouseUp(MouseEventArgs e)
+    protected override void OnMouseUp(MouseEventArgs me)
     {
         if (_draggingSplitter)
         {
             _draggingSplitter = false;
             Capture = false;
         }
-        if (_scrollVisible) _vscroll.MouseUp(e.Location);
-        base.OnMouseUp(e);
+        if (_scrollVisible) _vscroll.MouseUp(me.Location);
+        base.OnMouseUp(me);
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         _vscroll.MouseLeave();
+        ShowIndicatorTip(null, default);
         base.OnMouseLeave(e);
     }
 
@@ -690,8 +764,6 @@ public class PropertyGrid : ContainerControl
         if (_selected is { Expandable: true } item)
         {
             item.Expanded = !item.Expanded;
-            LayoutRows();
-            Invalidate();
         }
         base.OnDoubleClick(e);
     }
@@ -701,6 +773,10 @@ public class PropertyGrid : ContainerControl
         int index = _selected != null ? IndexOf(_selected) : -1;
         switch (e.KeyCode)
         {
+            case Keys.Down when e.Alt && _selected is PropertyItem dropDown:
+                BeginEdit(dropDown, showEditor: true);
+                e.Handled = true;
+                break;
             case Keys.Up when index > 0:
                 SelectRow(index - 1);
                 e.Handled = true;
@@ -715,27 +791,24 @@ public class PropertyGrid : ContainerControl
                 break;
             case Keys.Left when _selected is { Expandable: true, Expanded: true } collapse:
                 collapse.Expanded = false;
-                LayoutRows();
-                Invalidate();
                 e.Handled = true;
                 break;
             case Keys.Right when _selected is { Expandable: true, Expanded: false } expand:
                 expand.Expanded = true;
-                LayoutRows();
-                Invalidate();
                 e.Handled = true;
                 break;
             case Keys.Return or Keys.F4 when _selected is PropertyItem property:
-                BeginEdit(property);
+                BeginEdit(property, showEditor: e.KeyCode == Keys.F4);
                 e.Handled = true;
                 break;
         }
         base.OnKeyDown(e);
     }
 
-    private void SelectRow(int index)
+    private void SelectRow(int index) => SelectItem(_rows[index].Item);
+
+    private void EnsureRowVisible(int index)
     {
-        SelectItem(_rows[index].Item);
         var bounds = RowBounds(index);
         var area = RowsRectangle;
         if (bounds.Top < area.Top) ScrollTo(_scrollY - (area.Top - bounds.Top));
@@ -751,15 +824,15 @@ public class PropertyGrid : ContainerControl
         return new Rectangle(x, row.Y + (row.Height - GlyphWidth) / 2, GlyphWidth, GlyphWidth);
     }
 
-    protected override void OnPaintBackground(PaintEventArgs pevent)
+    protected override void OnPaintBackground(PaintEventArgs e)
     {
         using var brush = new SolidBrush(ViewBackColor);
-        pevent.Graphics.FillRectangle(brush, ClientRectangle);
+        e.Graphics.FillRectangle(brush, ClientRectangle);
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    protected override void OnPaint(PaintEventArgs pevent)
     {
-        var g = e.Graphics;
+        var g = pevent.Graphics;
         var area = RowsRectangle;
 
         var state = g.Save();
@@ -772,19 +845,37 @@ public class PropertyGrid : ContainerControl
         }
         g.Restore(state);
 
-        if (_helpVisible) PaintHelp(g);
-
-        using (var border = new Pen(Theme.WindowBorder))
+        using (var border = new Pen(ViewBorderColor))
         {
-            g.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
+            if (Width > 0 && area.Height > 0)
+                g.DrawRectangle(border, 0, area.Top - 1, Width - 1, area.Height + 1);
         }
-        base.OnPaint(e);
+        PaintCommands(g);
+        if (_helpVisible) PaintHelp(g);
+        base.OnPaint(pevent);
     }
 
     internal override void OnPaintOverlay(Graphics g)
     {
         if (_scrollVisible) _vscroll.Paint(g);
         base.OnPaintOverlay(g);
+    }
+
+    private void DrawRowText(Graphics g, string? text, Font font, Rectangle bounds, Color color, TextFormatFlags flags)
+    {
+        if (!UseCompatibleTextRendering)
+        {
+            TextRenderer.DrawText(g, text, font, bounds, color, flags);
+            return;
+        }
+        using var brush = new SolidBrush(color);
+        using var format = new StringFormat
+        {
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap,
+            Trimming = StringTrimming.EllipsisCharacter
+        };
+        g.DrawString(text, font, brush, bounds, format);
     }
 
     private void PaintRow(Graphics g, int index, PropertyGridRow row, Rectangle bounds)
@@ -794,12 +885,12 @@ public class PropertyGrid : ContainerControl
 
         if (row.Item.GridItemType == GridItemType.Category)
         {
-            using (var back = new SolidBrush(SystemColors.Control))
+            using (var back = new SolidBrush(CategorySplitterColor))
             {
                 g.FillRectangle(back, bounds);
             }
             using var bold = new Font(Font, FontStyle.Bold);
-            TextRenderer.DrawText(g, row.Item.Label, bold, new Rectangle(labelLeft + GlyphWidth + 4, bounds.Y, Math.Max(0, bounds.Width - labelLeft), bounds.Height),
+            DrawRowText(g, row.Item.Label, bold, new Rectangle(labelLeft + GlyphWidth + 4, bounds.Y, Math.Max(0, bounds.Width - labelLeft), bounds.Height),
                 CategoryForeColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
         else
@@ -811,16 +902,27 @@ public class PropertyGrid : ContainerControl
                 g.FillRectangle(back, labelRect);
             }
             var labelColor = selected ? SelectedItemWithFocusForeColor : ViewForeColor;
-            TextRenderer.DrawText(g, row.Item.Label, Font, labelRect, labelColor,
+            if (_valueService != null && row.Item is PropertyItem item)
+            {
+                var indicators = item.GetIndicators();
+                for (int i = 0; i < indicators.Length && labelRect.Width >= 18; i++)
+                {
+                    g.DrawImage(indicators[i].Image, IndicatorBounds(SplitterPosition, bounds.Y, i));
+                    labelRect.Width -= 18;
+                }
+            }
+            DrawRowText(g, row.Item.Label, Font, labelRect, labelColor,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
 
             var valueRect = ValueBounds(index);
             bool readOnly = row.Item is PropertyItem { IsReadOnly: true };
             if (!ReferenceEquals(row.Item, _editing))
             {
-                TextRenderer.DrawText(g, (row.Item as PropertyItem)?.FormattedValue ?? string.Empty, Font,
+                if (row.Item is PropertyItem property)
+                    valueRect = PaintValueEditor(g, property, valueRect, selected);
+                DrawRowText(g, (row.Item as PropertyItem)?.FormattedValue ?? string.Empty, Font,
                     new Rectangle(valueRect.X + 2, valueRect.Y, Math.Max(0, valueRect.Width - 4), valueRect.Height),
-                    readOnly ? Theme.DisabledText : ViewForeColor,
+                    readOnly ? DisabledItemForeColor : ViewForeColor,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
             }
         }
@@ -839,6 +941,15 @@ public class PropertyGrid : ContainerControl
 
     private void PaintGlyph(Graphics g, Rectangle box, bool expanded)
     {
+        if (CanShowVisualStyleGlyphs)
+        {
+            using var brush = new SolidBrush(ViewForeColor);
+            if (expanded) g.FillPolygon(brush, new Point(box.Right - 1, box.Top + 1),
+                new Point(box.Right - 1, box.Bottom - 1), new Point(box.Left + 1, box.Bottom - 1));
+            else g.FillPolygon(brush, new Point(box.Left + 2, box.Top), new Point(box.Right - 2, box.Top + 4),
+                new Point(box.Left + 2, box.Bottom - 1));
+            return;
+        }
         using var pen = new Pen(ViewForeColor);
         g.DrawRectangle(pen, box.X, box.Y, box.Width - 1, box.Height - 1);
         int cx = box.X + box.Width / 2;
@@ -854,9 +965,9 @@ public class PropertyGrid : ContainerControl
         {
             g.FillRectangle(back, help);
         }
-        using (var line = new Pen(LineColor))
+        using (var line = new Pen(HelpBorderColor))
         {
-            g.DrawLine(line, help.Left, help.Top, help.Right, help.Top);
+            if (Width > 0) g.DrawRectangle(line, 0, help.Top + 1, Width - 1, help.Height - 1);
         }
 
         var item = _selected;
@@ -874,7 +985,16 @@ public class PropertyGrid : ContainerControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _vscroll.Dispose();
+        if (disposing && !IsDisposed)
+        {
+            _valuePopup?.Dismiss();
+            _valueTip?.Dispose();
+            UseValueService(null);
+            EndEdit(commit: false);
+            ClearCommands();
+            DisposeToolbar();
+            _vscroll.Dispose();
+        }
         base.Dispose(disposing);
     }
 
@@ -882,7 +1002,7 @@ public class PropertyGrid : ContainerControl
 
     // --- item implementations --------------------------------------------------------------------------------------
 
-    private sealed class RootItem : GridItem
+    private sealed class RootItem : GridItem, PropertyGridInternal.IRootGridEntry
     {
         private readonly PropertyGrid _owner;
         private readonly object _target;
@@ -891,10 +1011,43 @@ public class PropertyGrid : ContainerControl
         {
             _owner = owner;
             _target = target;
-            Children = new GridItemCollection(Array.Empty<GridItem>());
+            _attributes = owner.BrowsableAttributes;
+            Filter = owner._propertyFilter;
+            Categorized = (owner.PropertySort & PropertySort.Categorized) != 0;
         }
 
-        internal GridItemCollection Children { get; }
+        private AttributeCollection _attributes;
+        internal GridItemCollection Children { get; set; } = GridItemCollection.Empty;
+        internal bool Categorized { get; private set; }
+        internal Attribute[] Filter { get; private set; }
+
+        public AttributeCollection BrowsableAttributes
+        {
+            get => _attributes;
+            set
+            {
+                _attributes = value ?? new AttributeCollection(BrowsableAttribute.Yes);
+                Filter = new Attribute[_attributes.Count];
+                _attributes.CopyTo(Filter, 0);
+                RefreshRoot();
+            }
+        }
+
+        public void ResetBrowsableAttributes() => BrowsableAttributes = new AttributeCollection(BrowsableAttribute.Yes);
+
+        public void ShowCategories(bool showCategories)
+        {
+            if (Categorized == showCategories) return;
+            Categorized = showCategories;
+            RefreshRoot();
+        }
+
+        private void RefreshRoot()
+        {
+            if (_owner._root != this) return;
+            _owner.EndEdit(commit: true);
+            if (_owner._root == this) _owner.PopulateRoot(_owner._selected?.PropertyDescriptor?.Name);
+        }
 
         public override GridItemCollection GridItems => Children;
         public override GridItemType GridItemType => GridItemType.Root;
@@ -931,7 +1084,12 @@ public class PropertyGrid : ContainerControl
         public override bool Expanded
         {
             get => _expanded;
-            set => _expanded = value;
+            set
+            {
+                if (_expanded == value) return;
+                _expanded = value;
+                _owner.OnExpansionChanged();
+            }
         }
 
         public override bool Select()
@@ -941,7 +1099,7 @@ public class PropertyGrid : ContainerControl
         }
     }
 
-    private sealed class PropertyItem : GridItem
+    private sealed partial class PropertyItem : GridItem
     {
         private readonly PropertyGrid _owner;
         private readonly object _target;
@@ -963,24 +1121,7 @@ public class PropertyGrid : ContainerControl
         public override GridItem? Parent { get; }
         public override PropertyDescriptor? PropertyDescriptor => _property;
 
-        public override object? Value
-        {
-            get
-            {
-                try
-                {
-                    return _property.GetValue(_target);
-                }
-                catch (Exception)
-                {
-                    return null;
-                }
-            }
-        }
-
         public string Description => _property.Description;
-
-        public bool IsReadOnly => _property.IsReadOnly;
 
         /// <summary>A value with sub-properties (Size, Point, Padding) can be expanded, as in the designer.</summary>
         public override bool Expandable
@@ -988,28 +1129,33 @@ public class PropertyGrid : ContainerControl
             get
             {
                 var converter = _property.Converter;
-                return converter.GetPropertiesSupported() && GridItems.Count > 0;
+                return converter.GetPropertiesSupported(Context) && GridItems.Count > 0;
             }
         }
 
         public override bool Expanded
         {
             get => _expanded;
-            set => _expanded = value;
+            set
+            {
+                if (_expanded == value) return;
+                _expanded = value;
+                _owner.OnExpansionChanged();
+            }
         }
 
         private GridItemCollection BuildChildren()
         {
             var converter = _property.Converter;
             object? value = Value;
-            if (value == null || !converter.GetPropertiesSupported()) return GridItemCollection.Empty;
-            var properties = converter.GetProperties(null, value, null);
+            if (value == null || !converter.GetPropertiesSupported(Context)) return GridItemCollection.Empty;
+            var properties = converter.GetProperties(Context, value, _owner._root?.Filter ?? _owner._propertyFilter);
             if (properties == null || properties.Count == 0) return GridItemCollection.Empty;
 
             var items = new List<GridItem>();
             foreach (PropertyDescriptor child in properties)
             {
-                if (child.IsBrowsable) items.Add(new PropertyItem(_owner, this, child, value));
+                items.Add(new PropertyItem(_owner, this, child, _target));
             }
             return new GridItemCollection(items);
         }
@@ -1022,7 +1168,7 @@ public class PropertyGrid : ContainerControl
                 if (value == null) return string.Empty;
                 try
                 {
-                    return _property.Converter.ConvertToString(null, CultureInfo.CurrentCulture, value) ?? string.Empty;
+                    return _property.Converter.ConvertToString(Context, CultureInfo.CurrentCulture, value) ?? string.Empty;
                 }
                 catch (Exception)
                 {
@@ -1039,13 +1185,13 @@ public class PropertyGrid : ContainerControl
             if (type.IsEnum) return Enum.GetNames(type);
 
             var converter = _property.Converter;
-            if (!converter.GetStandardValuesSupported()) return null;
-            var values = converter.GetStandardValues();
+            if (!converter.GetStandardValuesSupported(Context)) return null;
+            var values = converter.GetStandardValues(Context);
             if (values == null) return null;
             var result = new List<string>();
             foreach (var value in values)
             {
-                result.Add(converter.ConvertToString(null, CultureInfo.CurrentCulture, value) ?? string.Empty);
+                result.Add(converter.ConvertToString(Context, CultureInfo.CurrentCulture, value) ?? string.Empty);
             }
             return result.Count > 0 ? result.ToArray() : null;
         }
@@ -1056,7 +1202,7 @@ public class PropertyGrid : ContainerControl
             if (IsReadOnly) return false;
             try
             {
-                value = _property.Converter.ConvertFromString(null, CultureInfo.CurrentCulture, text ?? string.Empty);
+                value = _property.Converter.ConvertFromString(Context, CultureInfo.CurrentCulture, text ?? string.Empty);
                 return true;
             }
             catch (Exception)
@@ -1230,12 +1376,4 @@ public class PropertyGrid : ContainerControl
         add => base.TextChanged += value;
         remove => base.TextChanged -= value;
     }
-}
-
-public enum PropertyTabScope
-{
-    Static = 0,
-    Global = 1,
-    Document = 2,
-    Component = 3,
 }

@@ -2,227 +2,57 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>NetForms</title>
-<meta name="description" content="Windows Forms для Windows и Linux. Тот же API System.Windows.Forms, тот же дизайнер, на .NET 10.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetForms — Windows Forms для Windows и Linux</title>
+<meta name="description" content="NetForms — реализация API Windows Forms на .NET 10. Для работы с формами в VS Code есть визуальный редактор.">
 <meta property="og:title" content="NetForms — Windows Forms для Windows и Linux">
-<meta property="og:description" content="Меняете .csproj, код остаётся. Ваше WinForms-приложение работает на Linux.">
-<meta property="og:image" content="../assets/gallery-controls.png">
+<meta property="og:description" content="NetForms — реализация API Windows Forms на .NET 10. Для работы с формами в VS Code есть визуальный редактор.">
+<meta property="og:image" content="../assets/designer-ru.png">
 <link rel="icon" href="../assets/favicon.png" type="image/png">
-<link rel="alternate" hreflang="en" href="../">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=JetBrains+Mono:wght@400;500;600;700&display=swap">
+<link rel="alternate" hreflang="en" href="../index.html">
 <link rel="stylesheet" href="../assets/site.css">
+<script src="../assets/site.js" defer></script>
 </head>
 <body>
-<div class="wrap">
-
 <header class="topbar">
-  <a class="brand" href="./"><img src="../assets/logo.svg" alt="" width="32" height="32">NetForms</a>
-  <nav class="nav" aria-label="Главное меню">
-    <a href="#story">Зачем</a>
-    <a href="#status">Состояние</a>
-    <a href="#start">Начать</a>
-    <a href="docs/index.html">Документация</a>
-    <a href="https://github.com/Go-Forms/.NetForms">GitHub</a>
-    <a class="lang" href="../" hreflang="en" lang="en" data-lang-choice="en">EN</a>
-  </nav>
-</header>
-
-<main>
-  <div class="hero">
-    <div class="hero-copy">
-      <span class="eyebrow">System.Windows.Forms · .NET 10 · Windows + Linux</span>
-      <h1>WinForms <span class="strike">только для Windows</span> везде.</h1>
-      <p class="lede">NetForms — это Windows Forms для .NET 10, одинаково работающий на Windows и Linux.
-        Те же пространства имён, тот же <code>Application.Run(new MainForm())</code>, тот же
-        <code>InitializeComponent()</code>. Меняется файл проекта, а не код.</p>
-      <div class="cta-row">
-        <a class="btn primary" href="#start">Начать</a>
-        <a class="btn" href="docs/migrating.html">Перевести готовое приложение</a>
-      </div>
-    </div>
-
-    <div class="surface" aria-label="Форма WinForms в дизайнере; кнопка привязана к правому нижнему углу и едет за ним при изменении размера">
-      <div class="form">
-        <div class="form-title"><span>Склад</span><span class="caption-btns" aria-hidden="true"><span>–</span><span>□</span><span>×</span></span></div>
-        <div class="form-body">
-          <table class="grid-mini">
-            <thead><tr><th>Позиция</th><th>Кол-во</th><th>Место</th></tr></thead>
-            <tbody>
-              <tr><td>Провод ПВ1 2,5 мм²</td><td class="num">1 200 м</td><td>A-3</td></tr>
-              <tr class="sel"><td>Автомат 16 А</td><td class="num">84</td><td>B-1</td></tr>
-              <tr><td>Лоток 60×50</td><td class="num">36</td><td>A-1</td></tr>
-            </tbody>
-          </table>
-          <button type="button" class="anchored selected" tabindex="-1">Сохранить
-            <i class="grip tl"></i><i class="grip tc"></i><i class="grip tr"></i><i class="grip ml"></i><i class="grip mr"></i><i class="grip bl"></i><i class="grip bc"></i><i class="grip br"></i>
-          </button>
-        </div>
-        <i class="form-grip" aria-hidden="true"></i>
-      </div>
-      <div class="propchip" aria-hidden="true"><span>Anchor</span><span><b>Bottom, Right</b></span></div>
-    </div>
+  <div class="wrap">
+    <a class="brand" href="index.html" aria-current="page"><img src="../assets/logo.svg" alt="" width="32" height="32">NetForms</a>
+    <nav aria-label="Главное меню">
+      <a href="docs/index.html">Документация</a>
+      <a href="https://github.com/Go-Forms/.NetForms">GitHub</a>
+      <a href="../index.html" hreflang="en" lang="en" data-lang-choice="en">English</a>
+    </nav>
   </div>
-
-  <section id="story">
-    <div class="section-head">
-      <span class="eyebrow">Что происходит сейчас</span>
-      <h2>WinForms-проект на Linux падает дважды. Потом вы правите один файл.</h2>
+</header>
+<main class="wrap home">
+  <section id="story" class="intro">
+    <div>
+      <h1>Windows Forms для Windows и Linux</h1>
+      <p>NetForms реализует API Windows Forms на .NET 10. Формы можно редактировать в VS Code и хранить в привычных файлах <code>.Designer.cs</code> и <code>.resx</code>.</p>
+      <p><a href="docs/designer.html">Редактор форм для VS Code</a></p>
     </div>
-    <div class="steps">
-      <div class="step">
-        <div class="step-label">Собрать</div>
-<pre class="term"><span class="p">$</span> dotnet build
-<span class="err">error NETSDK1100:</span> To build a project
-targeting Windows on this operating
-system, set the EnableWindowsTargeting
-property to true.</pre>
-      </div>
-      <div class="step">
-        <div class="step-label">Заставить</div>
-<pre class="term"><span class="p">$</span> dotnet run -p:EnableWindowsTargeting=true
-You must install or update .NET
-to run this application.
-Framework: <span class="err">'Microsoft.WindowsDesktop.App'</span>
-<span class="err">No frameworks were found.</span></pre>
-      </div>
-      <div class="step">
-        <div class="step-label">Поправить файл проекта</div>
-<pre class="term"><span class="del">-  &lt;TargetFramework&gt;net8.0-windows&lt;/…&gt;</span>
-<span class="del">-  &lt;UseWindowsForms&gt;true&lt;/…&gt;</span>
-<span class="add">+  &lt;TargetFramework&gt;net10.0&lt;/…&gt;</span>
-<span class="add">+  &lt;PackageReference Include="NetForms"</span>
-<span class="add">+     Version="0.1.5" /&gt;</span></pre>
-      </div>
-    </div>
-    <div class="fix">
-      <div class="section-head" style="margin:0">
-        <h3>То же приложение, на Linux</h3>
-        <p>Проект ровно в том виде, в каком его создаёт Visual Studio, после <code>netforms-convert --apply</code>:
-          собран из пакетов NuGet и запущен под X11. Ни одна строка C# не менялась. <code>netforms-convert</code>
-          переводит и проекты .NET Framework 4.x и заранее говорит, что не перенесётся, — с файлом и строкой.</p>
-      </div>
-      <figure class="shot">
-        <img src="../assets/hello-linux.png" alt="Окно HelloForms с надписью и кнопкой Click me на Linux" width="284" height="140">
-        <figcaption>HelloForms, Ubuntu 24.04, .NET 10</figcaption>
-      </figure>
-    </div>
+    <a href="../assets/designer-ru.png"><img src="../assets/designer-ru.png" width="1200" height="720" alt="Открыть снимок редактора NetForms с формой, панелью элементов и свойствами"></a>
   </section>
-
-  <section id="look">
-    <div class="section-head">
-      <span class="eyebrow">Рисует NetForms, проектируется в VS Code</span>
-      <h2>Ваши контролы, ваш дизайнер.</h2>
-      <p>Каждый контрол NetForms рисует сам через SkiaSharp, поэтому форма выглядит одинаково на обеих системах.
-        Avalonia 12 делает только то, что делал Win32: окна, ввод, IME, буфер обмена, системные диалоги файлов, DPI.
-        Расширение VS Code открывает любой <code>*.Designer.cs</code> как холст и записывает его так же, как Visual Studio.</p>
-    </div>
-    <div class="shots">
-      <figure>
-        <img src="../assets/designer-ru.png" alt="Дизайнер NetForms в VS Code на русском: панель элементов, холст формы и свойства" width="1200" height="720">
-        <figcaption>NetForms Designer: панель элементов, лоток компонентов, свойства и события, линии привязки. Работает без сети, интерфейс на русском.</figcaption>
-      </figure>
-      <figure>
-        <img src="../assets/gallery-controls.png" alt="Витрина контролов: вкладки, группа, флажки, переключатели, поля ввода, списки, счётчик, ползунок, индикатор" width="584" height="340">
-        <figcaption>Витрина контролов. Эталонное изображение теста совпадает по пикселям на Windows и Linux.</figcaption>
-      </figure>
-    </div>
-  </section>
-
-  <section id="status">
-    <div class="section-head">
-      <span class="eyebrow">Выпуск 0.1.5 · измерено, а не на глаз</span>
-      <h2>Насколько это WinForms?</h2>
-      <p>Каждое число — результат теста в CI: API сверяется с эталонными сборками настоящего WinForms, поведение
-        сравнивается с ним на Windows, реальные проекты переводятся и собираются.</p>
-    </div>
-    <div class="stats">
-      <div class="stat"><span class="n">761<small> / 1254</small></span><span class="l">типов WinForms и System.Drawing с полным API; ещё 141 — частично</span></div>
-      <div class="stat"><span class="n">641<small> / 641</small></span><span class="l">тестов проходят; раскладка, порядок событий и метрики текста сверяются с настоящим WinForms</span></div>
-      <div class="stat"><span class="n">7<small> / 7</small></span><span class="l">рабочих приложений на .NET Framework 4.8 переводятся и собираются без ручных правок</span></div>
-      <div class="stat"><span class="n">31<small> / 45</small></span><span class="l">открытых WinForms-проектов переводятся и собираются без ручных правок</span></div>
-    </div>
-
-    <div class="two" style="margin-top:28px">
-      <div class="table-scroll">
-        <table class="propgrid">
-          <tbody>
-            <tr><th colspan="2">Работает</th></tr>
-            <tr><td>Раскладка</td><td>Anchor, Dock, TableLayoutPanel, FlowLayoutPanel, AutoSize, AutoScroll</td></tr>
-            <tr><td>Контролы</td><td>От Button до DataGridView: текст, списки, деревья, ListView (все виды), RichTextBox, выбор дат, MDI</td></tr>
-            <tr><td>Данные</td><td>BindingSource, DataSet и DataTable, master-detail, правка в DataGridView с её событиями</td></tr>
-            <tr><td>Меню</td><td>MenuStrip, ToolStrip, StatusStrip, ContextMenuStrip, NotifyIcon</td></tr>
-            <tr><td>Рисование</td><td>System.Drawing на Skia, метрики TextRenderer, свой OnPaint</td></tr>
-            <tr><td>Ресурсы</td><td>картинки и значки в .resx, Properties.Settings, app.config</td></tr>
-            <tr><td>Печать</td><td>PrintDocument, диалоги печати, параметров страницы и предпросмотра; CUPS в Linux, winspool в Windows, PDF</td></tr>
-            <tr><td>Перетаскивание</td><td>DoDragDrop, DragEnter/Over/Drop, файлы и текст из других приложений</td></tr>
-            <tr><td>Дизайнер</td><td>свои контролы и библиотеки контролов из NuGet на панели элементов, живые на холсте</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="table-scroll">
-        <table class="propgrid">
-          <tbody>
-            <tr><th colspan="2">Пока нет</th></tr>
-            <tr><td>Доступность</td><td><span class="status part">только модель</span> AccessibleObject есть; экранные дикторы контролы пока не видят</td></tr>
-            <tr><td>Перетаскивание наружу</td><td><span class="status part">частично</span> из других приложений принимается; вытащить из приложения пока нельзя</td></tr>
-            <tr><td>WebBrowser</td><td><span class="status no">нет</span> контрол Internet Explorer; WebView2 — только Windows</td></tr>
-            <tr><td>Тёмная тема, DPI</td><td><span class="status part">частично</span> одна светлая тема; масштабируется, но DeviceDpi = 96</td></tr>
-            <tr><td>Win32</td><td><span class="status no">так задумано</span> Handle равен нулю, WndProc не вызывается</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </div>
-    <p style="margin-top:18px"><a href="docs/compatibility.html">Полное руководство по совместимости</a> ·
-      <a href="../docs/api/index.html">Покрытие API по типам</a></p>
-  </section>
-
-  <section id="start">
-    <div class="section-head">
-      <span class="eyebrow">.NET 10 SDK · Windows 10+ или Linux x64/arm64</span>
-      <h2>Начать</h2>
-      <p>Документация по API — от Microsoft: всё, что написано на
-        <a href="https://learn.microsoft.com/ru-ru/dotnet/desktop/winforms/">learn.microsoft.com/ru-ru/dotnet/desktop/winforms</a>, относится и к NetForms.</p>
-    </div>
-    <div class="start">
-      <div class="codebox">
-        <h3>Новое приложение</h3>
-<pre class="term" id="new-app"><span class="p"># шаблоны проекта и форм</span>
-dotnet new install NetForms.Templates::0.1.5
+  <div class="start">
+    <section id="start">
+      <h2>Новое приложение</h2>
+      <p>Для запуска нужен <a href="docs/install.html">.NET 10 SDK</a>.</p>
+      <pre><code>dotnet new install NetForms.Templates
 dotnet new netforms -n MyApp
 cd MyApp
-dotnet run</pre>
-        <button class="copy" type="button" data-done="Скопировано" data-select="Выделено — нажмите Ctrl+C">Копировать</button>
-      </div>
-      <div class="codebox">
-        <h3>Готовое WinForms-приложение</h3>
-<pre class="term" id="convert"><span class="p"># сначала отчёт, потом --apply</span>
-dotnet tool install -g NetForms.Convert
-netforms-convert MyApp.csproj
-netforms-convert MyApp.csproj --apply
-dotnet run</pre>
-        <button class="copy" type="button" data-done="Скопировано" data-select="Выделено — нажмите Ctrl+C">Копировать</button>
-      </div>
-    </div>
-    <p style="margin-top:20px">Пошагово для Windows, Ubuntu, Debian, Fedora, Astra Linux, РЕД ОС и ALT, VS Code и закрытых сетей: <a href="docs/install.html">Установка и настройка</a>.</p>
-    <p style="margin-top:12px">Визуальный дизайнер: установите <b>NetForms Designer</b> из VS Code Marketplace или Open VSX
-      (<code>netforms.netforms-designer</code>) и откройте любой <code>*.Designer.cs</code>.</p>
-  </section>
+dotnet run</code></pre>
+    </section>
+    <section id="status">
+      <h2>Перенос проекта</h2>
+      <p>Сначала проверьте зависимости от Windows и <a href="docs/compatibility.html">различия платформ</a>. Конвертер покажет, какие файлы потребуется изменить.</p>
+      <p><a href="docs/migrating.html">Как перенести проект WinForms</a></p>
+      <p><a href="docs/index.html">Покрытие API и команды NetForms</a></p>
+    </section>
+  </div>
 </main>
-
-<footer>
-  <span>NetForms · лицензия MIT · Windows — товарный знак Microsoft Corporation; NetForms — независимый проект, не связанный с Microsoft.</span>
-  <nav aria-label="Ссылки">
-    <a href="https://github.com/Go-Forms/.NetForms">GitHub</a>
-    <a href="https://www.nuget.org/packages/NetForms">NuGet</a>
-    <a href="docs/index.html">Документация</a>
-    <a href="https://github.com/Go-Forms/.NetForms/blob/main/CHANGELOG.md">Изменения</a>
-  </nav>
+<footer class="wrap">
+  <span>NetForms · Независимый проект под лицензией MIT</span>
+  <nav aria-label="Ссылки"><a href="https://www.nuget.org/packages/NetForms">NuGet</a><a href="https://github.com/Go-Forms/.NetForms/blob/main/CHANGELOG.md">Изменения</a></nav>
 </footer>
-
-</div>
-<script src="../assets/site.js" defer></script>
 </body>
 </html>

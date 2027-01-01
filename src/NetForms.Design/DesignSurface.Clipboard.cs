@@ -88,7 +88,9 @@ public sealed partial class DesignSurface
                 continue;
             }
             var visibility = pd.SerializationVisibility;
-            if (visibility == DesignerSerializationVisibility.Hidden) continue;
+            // WinForms hides these retired references even on forms that still use them.
+            bool legacyMenu = instance is Form && pd.Name == "Menu" || instance is Control && pd.Name == "ContextMenu";
+            if (visibility == DesignerSerializationVisibility.Hidden && !legacyMenu) continue;
             object? value;
             try { value = pd.GetValue(instance); }
             catch (Exception) { continue; }
@@ -98,14 +100,14 @@ public sealed partial class DesignSurface
                 CaptureContent(instance, pd, value, node);
                 continue;
             }
-            if (pd.IsReadOnly) continue;
+            if (pd.IsReadOnly || legacyMenu && value == null) continue;
             if (component != null && component.ShadowProperties.TryGetValue(pd.Name, out var shadow))
             {
                 if (shadow is false) (node.Props ??= new())[pd.Name] = "False";
                 continue;
             }
             bool force = instance is Control and not ToolStripDropDown && pd.Name is "Location" or "Size";
-            if (!force && !ShouldSerialize(pd, instance)) continue;
+            if (!force && !legacyMenu && !ShouldSerialize(pd, instance)) continue;
             if (value is IComponent referenced)
             {
                 if (Model.FindByInstance(referenced)?.Name is { } name) (node.Refs ??= new())[pd.Name] = name;
@@ -272,6 +274,11 @@ public sealed partial class DesignSurface
                 ToolStripItem { Owner: { } owner } => owner,
                 ColumnHeader { ListView: { } list } => list,
                 DataGridViewColumn { DataGridView: { } grid } => grid,
+                ToolBarButton { Parent: { } tools } => tools,
+                StatusBarPanel { Parent: { } status } => status,
+                MenuItem { Parent: { } menu } => menu,
+                DataGridTableStyle { DataGrid: { } grid } => grid,
+                DataGridColumnStyle { DataGridTableStyle: { } style } => style,
                 _ => Root,
             };
             placed.Add((node, where));
@@ -384,6 +391,16 @@ public sealed partial class DesignSurface
                 };
             case ColumnHeader:
                 return target as ListView ?? throw new DesignerEditException("Select a ListView to paste a column into.");
+            case ToolBarButton:
+                return target as ToolBar ?? throw new DesignerEditException("Select a ToolBar for this button.");
+            case StatusBarPanel:
+                return target as StatusBar ?? throw new DesignerEditException("Select a StatusBar for this panel.");
+            case MenuItem:
+                return target as Menu ?? throw new DesignerEditException("Select a menu for this item.");
+            case DataGridTableStyle:
+                return target as DataGrid ?? throw new DesignerEditException("Select a DataGrid for this table style.");
+            case DataGridColumnStyle:
+                return target as DataGridTableStyle ?? throw new DesignerEditException("Select a table style for this column.");
             case DataGridViewColumn:
                 return target as DataGridView ?? throw new DesignerEditException("Select a DataGridView to paste a column into.");
             default:

@@ -226,6 +226,7 @@ public class ToolStripPanel : ContainerControl
 
     protected virtual void OnRendererChanged(EventArgs e)
     {
+        Renderer.InitializePanel(this);
         Invalidate();
         RendererChanged?.Invoke(this, e);
     }
@@ -619,7 +620,7 @@ public class ToolStripPanel : ContainerControl
             return InnerList.Count - 1;
         }
 
-        public void AddRange(ToolStripPanelRow[] value)
+        public void AddRange(params ToolStripPanelRow[] value)
         {
             ArgumentNullException.ThrowIfNull(value);
             foreach (var row in value) Add(row);

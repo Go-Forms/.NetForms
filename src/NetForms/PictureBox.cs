@@ -14,8 +14,11 @@ public enum PictureBoxSizeMode
 }
 
 [DefaultProperty("Image")]
-public class PictureBox : Control, ISupportInitialize
+[Docking(DockingBehavior.Ask)]
+public partial class PictureBox : Control, ISupportInitialize
 {
+    protected override ImeMode DefaultImeMode => ImeMode.Disable;
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -70,30 +73,49 @@ public class PictureBox : Control, ISupportInitialize
         get => _image;
         set
         {
-            if (ReferenceEquals(_image, value)) return;
-            _image = value;
-            if (_sizeMode == PictureBoxSizeMode.AutoSize) AdjustToImage();
-            Invalidate();
+            AbandonLoad();
+            _loadOnPaint = false;
+            InstallImage(value, false);
         }
     }
 
-    internal bool ShouldSerializeImage() => _image != null;
+    internal bool ShouldSerializeImage() => _image != null && !_fromLocation;
 
     [Category("Asynchronous")]
     [Description("Image to display when the load of another image fails.")]
     [Localizable(true)]
-    public Image? ErrorImage { get; set; }
+    public Image? ErrorImage
+    {
+        get => _errorChanged ? _errorImage : s_error.Value;
+        set
+        {
+            _errorImage = value;
+            _errorChanged = true;
+        }
+    }
 
     [Category("Asynchronous")]
     [Description("Image to display while another image is loading.")]
     [Localizable(true)]
-    public Image? InitialImage { get; set; }
+    public Image? InitialImage
+    {
+        get => _initialChanged ? _initialImage : s_initial.Value;
+        set
+        {
+            _initialImage = value;
+            _initialChanged = true;
+        }
+    }
 
     [Category("Asynchronous")]
     [Description("Disk or Web location to load image from.")]
     [DefaultValue(null)]
     [Localizable(true)]
-    public string? ImageLocation { get; set; }
+    public string? ImageLocation
+    {
+        get => _imageLocation;
+        set => SetLocation(value, explicitLoad: false);
+    }
 
     [Category("Asynchronous")]
     [Description("Controls whether processing will stop until the image is loaded.")]
@@ -110,6 +132,7 @@ public class PictureBox : Control, ISupportInitialize
         get => _sizeMode;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(PictureBoxSizeMode));
             if (_sizeMode == value) return;
             _sizeMode = value;
             if (value == PictureBoxSizeMode.AutoSize) AdjustToImage();
@@ -118,9 +141,9 @@ public class PictureBox : Control, ISupportInitialize
         }
     }
 
-    internal bool ShouldSerializeInitialImage() => InitialImage != null;
+    internal bool ShouldSerializeInitialImage() => _initialChanged;
 
-    internal bool ShouldSerializeErrorImage() => ErrorImage != null;
+    internal bool ShouldSerializeErrorImage() => _errorChanged;
 
     [Category("Appearance")]
     [Description("Controls what type of border the PictureBox should have.")]
@@ -130,6 +153,7 @@ public class PictureBox : Control, ISupportInitialize
         get => _borderStyle;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(BorderStyle));
             if (_borderStyle == value) return;
             _borderStyle = value;
             if (_sizeMode == PictureBoxSizeMode.AutoSize) AdjustToImage();
@@ -143,19 +167,12 @@ public class PictureBox : Control, ISupportInitialize
 
     private void AdjustToImage()
     {
-        if (_image == null) return;
+        if (_image == null || _placeholder) return;
         Size = new Size(_image.Width + 2 * BorderSize, _image.Height + 2 * BorderSize);
     }
 
     public override Size GetPreferredSize(Size proposedSize) =>
         _image == null ? Size : new Size(_image.Width + 2 * BorderSize, _image.Height + 2 * BorderSize);
-
-    public void Load(string url) => Image = System.Drawing.Image.FromFile(url);
-
-    public void Load()
-    {
-        if (!string.IsNullOrEmpty(ImageLocation)) Load(ImageLocation);
-    }
 
     /// <summary>The rectangle the image is drawn into for the current SizeMode.</summary>
     internal Rectangle ImageRectangle
@@ -166,7 +183,7 @@ public class PictureBox : Control, ISupportInitialize
             int b = BorderSize;
             var client = new Rectangle(b, b, Math.Max(0, Width - 2 * b), Math.Max(0, Height - 2 * b));
             var img = _image.Size;
-            switch (_sizeMode)
+            switch (_placeholder ? PictureBoxSizeMode.CenterImage : _sizeMode)
             {
                 case PictureBoxSizeMode.StretchImage:
                     return client;
@@ -187,8 +204,15 @@ public class PictureBox : Control, ISupportInitialize
 
     protected override void OnPaint(PaintEventArgs pe)
     {
+        if (_loadOnPaint && !_initializing)
+        {
+            if (WaitOnLoad) Load();
+            else LoadAsync();
+        }
         if (_image != null)
         {
+            UpdateAnimation();
+            if (_animatedImage != null) ImageAnimator.UpdateFrames(_animatedImage);
             var rect = ImageRectangle;
             if (rect.Width > 0 && rect.Height > 0)
             {
@@ -209,7 +233,7 @@ public class PictureBox : Control, ISupportInitialize
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
-    public new bool AllowDrop { get => base.AllowDrop; set => base.AllowDrop = value; }
+    public override bool AllowDrop { get => base.AllowDrop; set => base.AllowDrop = value; }
 
     [Category("Focus")]
     [DefaultValue(true)]
@@ -380,7 +404,11 @@ public class PictureBox : Control, ISupportInitialize
     }
 
     // WinForms implements these explicitly; the designer writes ((ISupportInitialize)x).BeginInit().
-    void ISupportInitialize.BeginInit() { }
+    void ISupportInitialize.BeginInit() => _initializing = true;
 
-    void ISupportInitialize.EndInit() { }
+    void ISupportInitialize.EndInit()
+    {
+        _initializing = false;
+        if (WaitOnLoad && _loadOnPaint) Load();
+    }
 }

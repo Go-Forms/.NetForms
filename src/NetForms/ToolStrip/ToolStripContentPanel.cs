@@ -11,6 +11,7 @@ namespace System.Windows.Forms;
 [DefaultEvent("Load")]
 [InitializationEvent("Load")]
 [ToolboxItem(false)]
+[Docking(DockingBehavior.Never)]
 public class ToolStripContentPanel : Panel
 {
     private ToolStripRenderer? _renderer;
@@ -220,6 +221,7 @@ public class ToolStripContentPanel : Panel
 
     protected virtual void OnRendererChanged(EventArgs e)
     {
+        Renderer.InitializeContentPanel(this);
         Invalidate();
         RendererChanged?.Invoke(this, e);
     }

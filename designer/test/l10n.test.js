@@ -33,5 +33,5 @@ test('every package.json %key% is in package.nls.json and package.nls.ru.json', 
 
 test('the webview scripts parse', () => {
 	const vm = require('node:vm');
-	for (const f of ['media/geometry.js', 'media/designer.js']) new vm.Script(read(f), { filename: f });
+	for (const f of ['media/geometry.js', 'media/interaction.js', 'media/designer.js']) new vm.Script(read(f), { filename: f });
 });

@@ -4,6 +4,32 @@ using System.Globalization;
 
 namespace System.Windows.Forms;
 
+/// <summary>Resolves e.g. TreeView.StateImageList from an item in either property editor.</summary>
+internal static class RelatedImages
+{
+    public static ImageList? Find(object? instance, PropertyDescriptor? property)
+    {
+        if (instance is object[] targets) instance = targets.Length == 0 ? null : targets[0];
+        var path = (property?.Attributes[typeof(RelatedImageListAttribute)] as RelatedImageListAttribute)?.RelatedImageList;
+        if (string.IsNullOrEmpty(path))
+        {
+            if (instance is TabPage { Parent: TabControl tabs }) return tabs.ImageList;
+            path = "ImageList";
+        }
+        foreach (var name in path.Split('.'))
+        {
+            if (instance == null) return null;
+            instance = TypeDescriptor.GetProperties(instance)[name]?.GetValue(instance);
+        }
+        return instance as ImageList;
+    }
+}
+
+internal sealed class NoneExcludedImageIndexConverter : ImageIndexConverter
+{
+    protected override bool IncludeNoneAsStandardValue => false;
+}
+
 /// <summary>
 /// ImageIndex in the property grid: an integer, or "(none)" for -1, with the indices of the owner's
 /// ImageList as the standard values.
@@ -27,7 +53,7 @@ public class ImageIndexConverter : Int32Converter
     public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context)
     {
         var values = new List<object>();
-        if (context?.Instance != null && TypeDescriptor.GetProperties(context.Instance)["ImageList"]?.GetValue(context.Instance) is ImageList list)
+        if (RelatedImages.Find(context?.Instance, context?.PropertyDescriptor) is { } list)
             for (int i = 0; i < list.Images.Count; i++) values.Add(i);
         if (IncludeNoneAsStandardValue) values.Add(-1);
         return new StandardValuesCollection(values);
@@ -57,8 +83,8 @@ public class ImageKeyConverter : StringConverter
     public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context)
     {
         var values = new List<object>();
-        if (context?.Instance != null && TypeDescriptor.GetProperties(context.Instance)["ImageList"]?.GetValue(context.Instance) is ImageList list)
-            foreach (string? key in list.Images.Keys) if (!string.IsNullOrEmpty(key)) values.Add(key);
+        if (RelatedImages.Find(context?.Instance, context?.PropertyDescriptor) is { } list)
+            foreach (string? key in list.Images.Keys) values.Add(key ?? string.Empty);
         if (IncludeNoneAsStandardValue) values.Add(string.Empty);
         return new StandardValuesCollection(values);
     }

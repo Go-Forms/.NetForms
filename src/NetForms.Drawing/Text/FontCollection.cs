@@ -7,7 +7,7 @@ namespace System.Drawing.Text;
 
 public abstract class FontCollection : IDisposable
 {
-    public abstract FontFamily[] Families { get; }
+    public virtual FontFamily[] Families => Array.Empty<FontFamily>();
 
     public void Dispose()
     {
@@ -25,6 +25,7 @@ public sealed class InstalledFontCollection : FontCollection
     {
         get
         {
+            if (Font.InstalledFamilies() is { } windows) return windows;
             var names = SKFontManager.Default.GetFontFamilies();
             var result = new FontFamily[names.Length];
             for (int i = 0; i < names.Length; i++) result[i] = new FontFamily(names[i]);

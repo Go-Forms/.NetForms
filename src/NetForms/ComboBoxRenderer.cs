@@ -24,24 +24,14 @@ public static class ComboBoxRenderer
     public static void DrawTextBox(Graphics g, Rectangle bounds, string? comboBoxText, Font? font, TextFormatFlags flags, ComboBoxState state) =>
         DrawTextBox(g, bounds, comboBoxText, font, Rectangle.Inflate(bounds, -3, -3), flags, state);
 
-    public static void DrawTextBox(Graphics g, Rectangle bounds, string? comboBoxText, Font? font, Rectangle textBounds, TextFormatFlags flags, ComboBoxState state)
-    {
-        ArgumentNullException.ThrowIfNull(g);
-        if (bounds.Width <= 0 || bounds.Height <= 0) return;
-        bool enabled = state != ComboBoxState.Disabled;
-        using (var b = new SolidBrush(enabled ? SystemColors.Window : SystemColors.Control)) g.FillRectangle(b, bounds);
-        Color border = state switch
+    public static void DrawTextBox(Graphics g, Rectangle bounds, string? comboBoxText, Font? font, Rectangle textBounds, TextFormatFlags flags, ComboBoxState state) =>
+        TextBoxRenderer.DrawTextBox(g, bounds, comboBoxText, font, textBounds, flags, state switch
         {
-            ComboBoxState.Disabled => Theme.ButtonBorderDisabled,
-            ComboBoxState.Hot or ComboBoxState.Pressed => Theme.WindowBorderFocused,
-            _ => Theme.WindowBorder,
-        };
-        using (var p = new Pen(border)) g.DrawRectangle(p, bounds.X, bounds.Y, bounds.Width - 1, bounds.Height - 1);
-        if (!string.IsNullOrEmpty(comboBoxText))
-        {
-            TextRenderer.DrawText(g, comboBoxText, font ?? Control.DefaultFont, textBounds, enabled ? SystemColors.WindowText : Theme.DisabledText, flags);
-        }
-    }
+            ComboBoxState.Disabled => TextBoxState.Disabled,
+            ComboBoxState.Pressed => TextBoxState.Selected,
+            ComboBoxState.Hot => TextBoxState.Hot,
+            _ => TextBoxState.Normal,
+        });
 
     public static void DrawDropDownButton(Graphics g, Rectangle bounds, ComboBoxState state)
     {

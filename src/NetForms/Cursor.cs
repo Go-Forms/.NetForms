@@ -1,44 +1,52 @@
 using System;
+using System.Drawing;
+using System.Runtime.CompilerServices;
+using NetForms.Platform;
 
 namespace System.Windows.Forms;
 
-/// <summary>A named mouse cursor. Only identity for now; the platform maps the name to a native cursor.</summary>
+/// <summary>A system cursor or a cursor image with a hot spot.</summary>
 [System.ComponentModel.TypeConverter(typeof(CursorConverter))]
-public sealed class Cursor : IDisposable
+public sealed partial class Cursor : IDisposable, System.Runtime.Serialization.ISerializable
 {
+    void System.Runtime.Serialization.ISerializable.GetObjectData(System.Runtime.Serialization.SerializationInfo info,
+        System.Runtime.Serialization.StreamingContext context) =>
+        throw new PlatformNotSupportedException("Use CursorConverter to store a cursor.");
+
     private Cursor(string name, bool named) => Name = name;
 
     /// <summary>A cursor the platform knows by name (the Cursors set).</summary>
     internal static Cursor Named(string name) => new(name, named: true);
 
-    /// <summary>
-    /// A cursor from a .cur/.ico file. The platform layer shows named cursors only (decision 116): a custom
-    /// one is kept - its image, size and hot spot - and shown as the default arrow.
-    /// </summary>
-    public Cursor(System.IO.Stream stream)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        Name = "Default";
-        try
-        {
-            using var icon = new System.Drawing.Icon(stream);
-            Size = icon.Size;
-            _image = icon.ToBitmap();
-        }
-        catch (ArgumentException)
-        {
-        }
-    }
+    /// <summary>Reads a cursor without taking ownership of the stream.</summary>
+    public Cursor(System.IO.Stream stream) : this(stream, false) { }
 
-    public Cursor(string fileName) : this(OpenFile(fileName)) { }
+    public Cursor(string fileName) : this(OpenFile(fileName), true) { }
 
     public Cursor(Type type, string resource) : this(type.Module.Assembly.GetManifestResourceStream(type, resource)
-        ?? throw new ArgumentException($"Resource '{resource}' cannot be found in class '{type.FullName}'.")) { }
+        ?? throw new ArgumentException($"Resource '{resource}' cannot be found in class '{type.FullName}'."), true) { }
+
+    private Cursor(System.IO.Stream stream, bool owned)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        try
+        {
+            Name = "System.Windows.Forms.Cursor";
+            using var buffer = new System.IO.MemoryStream();
+            stream.CopyTo(buffer);
+            _source = buffer.ToArray();
+            (_image, _hotSpot) = Decode(_source);
+        }
+        finally { if (owned) stream.Dispose(); }
+    }
 
     public Cursor(IntPtr handle)
     {
         if (handle == IntPtr.Zero) throw new ArgumentException("Parameter is not valid.", nameof(handle));
-        Name = "Default";
+        Name = "System.Windows.Forms.Cursor";
+        _borrowed = true;
+        _handle = new System.Drawing.WindowsBitmap.IconHandle(handle, ownsHandle: false);
+        if (OperatingSystem.IsWindows()) _image = System.Drawing.WindowsBitmap.ReadIcon(handle, out _hotSpot);
     }
 
     private static System.IO.Stream OpenFile(string fileName)
@@ -47,27 +55,25 @@ public sealed class Cursor : IDisposable
         return System.IO.File.OpenRead(fileName.Replace('\\', System.IO.Path.DirectorySeparatorChar));
     }
 
-    private readonly System.Drawing.Bitmap? _image;
+    private System.Drawing.Bitmap? _image;
 
     internal string Name { get; }
 
     public System.Drawing.Size Size { get; } = new(32, 32);
 
-    public System.Drawing.Point HotSpot => System.Drawing.Point.Empty;
-
-    public IntPtr Handle => IntPtr.Zero;
-
-    public IntPtr CopyHandle() => IntPtr.Zero;
+    public System.Drawing.Point HotSpot { get { LoadSystemImage(); return _hotSpot; } }
 
     public object? Tag { get; set; }
 
     public void Draw(System.Drawing.Graphics g, System.Drawing.Rectangle targetRect)
     {
+        LoadSystemImage();
         if (_image != null) g.DrawImage(_image, targetRect.X, targetRect.Y, Size.Width, Size.Height);
     }
 
     public void DrawStretched(System.Drawing.Graphics g, System.Drawing.Rectangle targetRect)
     {
+        LoadSystemImage();
         if (_image != null) g.DrawImage(_image, targetRect);
     }
 
@@ -87,26 +93,102 @@ public sealed class Cursor : IDisposable
         }
     }
 
-    /// <summary>The pointer in screen coordinates. Setting it is not supported by the platform layer (decision 116) and does nothing.</summary>
-    public static System.Drawing.Point Position
+    // A view host has no system cursor of its own. Keep its logical position
+    // and clipping region isolated from other, independently installed hosts.
+    private sealed class PointerState
     {
-        get => Control.MousePosition;
-        set { }
+        internal Point Position;
+        internal Rectangle Clip;
+
+        internal Point Move(Point value)
+        {
+            if (Clip.Width > 0 && Clip.Height > 0)
+            {
+                value.X = Math.Clamp(value.X, Clip.Left, (int)Math.Min(int.MaxValue, (long)Clip.Left + Clip.Width - 1));
+                value.Y = Math.Clamp(value.Y, Clip.Top, (int)Math.Min(int.MaxValue, (long)Clip.Top + Clip.Height - 1));
+            }
+            return Position = value;
+        }
     }
 
-    public static System.Drawing.Rectangle Clip { get; set; }
+    private static readonly ConditionalWeakTable<IPlatform, PointerState> s_pointers = new();
 
-    public static void Hide() { }
+    public static Point Position
+    {
+        get
+        {
+            var host = Application.Platform;
+            return host.Desktop?.CursorPosition ?? s_pointers.GetOrCreateValue(host).Position;
+        }
+        set
+        {
+            var host = Application.Platform;
+            if (host.Desktop is { } desktop) desktop.CursorPosition = value;
+            else s_pointers.GetOrCreateValue(host).Move(value);
+        }
+    }
 
-    public static void Show() { }
+    public static Rectangle Clip
+    {
+        get
+        {
+            var host = Application.Platform;
+            if (host.Desktop is { } desktop) return desktop.CursorClip;
+            var bounds = s_pointers.GetOrCreateValue(host).Clip;
+            return bounds.IsEmpty ? SystemInformation.VirtualScreen : bounds;
+        }
+        set
+        {
+            var host = Application.Platform;
+            if (host.Desktop is { } desktop) desktop.CursorClip = value;
+            else
+            {
+                var pointer = s_pointers.GetOrCreateValue(host);
+                pointer.Clip = value;
+                pointer.Move(pointer.Position);
+            }
+        }
+    }
 
-    public void Dispose() => _image?.Dispose();
+    internal static Point RecordPointer(Point position)
+    {
+        var host = Application.Platform;
+        // A system cursor already arrives clipped. Never warp it in response
+        // to an input event, which would produce a feedback loop.
+        return host.Desktop != null ? position : s_pointers.GetOrCreateValue(host).Move(position);
+    }
+
+    [ThreadStatic] private static int t_hideCount;
+    internal static Cursor Invisible { get; } = Named("None");
+    internal static bool IsHidden => t_hideCount > 0;
+
+    public static void Hide()
+    {
+        if (++t_hideCount == 1) Form.ActiveForm?.UpdateCursor();
+    }
+
+    public static void Show()
+    {
+        if (t_hideCount > 0 && --t_hideCount == 0) Form.ActiveForm?.UpdateCursor();
+    }
+
+    public void Dispose()
+    {
+        if (!IsCustom || _disposed) return;
+        _disposed = true;
+        _handle?.Dispose();
+        _image?.Dispose();
+    }
 
     public override string ToString() => "[Cursor: " + Name + "]";
 
-    public override bool Equals(object? obj) => obj is Cursor c && c.Name == Name;
+    public override bool Equals(object? obj) => obj is Cursor c && (ReferenceEquals(this, c) ||
+        (!IsCustom && !c.IsCustom && Identity == c.Identity) ||
+        (!_disposed && !c._disposed && OperatingSystem.IsWindows() &&
+         (_borrowed || c._borrowed) && Handle != IntPtr.Zero && Handle == c.Handle));
 
-    public override int GetHashCode() => Name.GetHashCode();
+    public override int GetHashCode() => OperatingSystem.IsWindows() && !_disposed
+        ? Handle.GetHashCode() : Identity.GetHashCode();
 
     public static bool operator ==(Cursor? left, Cursor? right) => left is null ? right is null : left.Equals(right);
 
@@ -132,6 +214,18 @@ public static class Cursors
     public static Cursor HSplit { get; } = Cursor.Named("HSplit");
     public static Cursor VSplit { get; } = Cursor.Named("VSplit");
     public static Cursor UpArrow { get; } = Cursor.Named("UpArrow");
+
+    public static Cursor NoMove2D { get; } = Cursor.Named(nameof(NoMove2D));
+    public static Cursor NoMoveHoriz { get; } = Cursor.Named(nameof(NoMoveHoriz));
+    public static Cursor NoMoveVert { get; } = Cursor.Named(nameof(NoMoveVert));
+    public static Cursor PanEast { get; } = Cursor.Named(nameof(PanEast));
+    public static Cursor PanNE { get; } = Cursor.Named(nameof(PanNE));
+    public static Cursor PanNorth { get; } = Cursor.Named(nameof(PanNorth));
+    public static Cursor PanNW { get; } = Cursor.Named(nameof(PanNW));
+    public static Cursor PanSE { get; } = Cursor.Named(nameof(PanSE));
+    public static Cursor PanSouth { get; } = Cursor.Named(nameof(PanSouth));
+    public static Cursor PanSW { get; } = Cursor.Named(nameof(PanSW));
+    public static Cursor PanWest { get; } = Cursor.Named(nameof(PanWest));
 
     // The OLE drag cursors (not public in WinForms either): what a drag shows while GiveFeedback keeps the defaults.
     internal static Cursor DragCopy { get; } = Cursor.Named("DragCopy");

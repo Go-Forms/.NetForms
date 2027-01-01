@@ -17,39 +17,66 @@ public enum FlowDirection
 /// <summary>Per-control flow settings (flow breaks), as WinForms exposes them through LayoutSettings.</summary>
 public class FlowLayoutSettings : LayoutSettings
 {
-    private readonly Dictionary<Control, bool> _breaks = new();
+    private readonly Dictionary<object, bool> _breaks = new();
+    private readonly Control _owner;
+    private FlowDirection _direction;
+    private bool _wrap = true;
 
-    internal FlowLayoutSettings(FlowLayoutPanel owner) => Owner = owner;
-
-    internal FlowLayoutPanel Owner { get; }
+    internal FlowLayoutSettings(Control owner)
+    {
+        _owner = owner;
+        if (owner is ToolStripDropDown)
+        {
+            _direction = FlowDirection.TopDown;
+            _wrap = false;
+        }
+    }
 
     public override LayoutEngine LayoutEngine => FlowLayout.Instance;
 
     public FlowDirection FlowDirection
     {
-        get => Owner.FlowDirection;
-        set => Owner.FlowDirection = value;
+        get => _owner is FlowLayoutPanel panel ? panel.FlowDirection : _direction;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(FlowDirection));
+            if (_owner is FlowLayoutPanel panel) panel.FlowDirection = value;
+            else if (_direction != value)
+            {
+                _direction = value;
+                _owner.PerformLayout(_owner, nameof(FlowDirection));
+            }
+        }
     }
 
     public bool WrapContents
     {
-        get => Owner.WrapContents;
-        set => Owner.WrapContents = value;
+        get => _owner is FlowLayoutPanel panel ? panel.WrapContents : _wrap;
+        set
+        {
+            if (_owner is FlowLayoutPanel panel) panel.WrapContents = value;
+            else if (_wrap != value)
+            {
+                _wrap = value;
+                _owner.PerformLayout(_owner, nameof(WrapContents));
+            }
+        }
     }
 
-    public bool GetFlowBreak(object child) => child is Control c && _breaks.TryGetValue(c, out var b) && b;
+    public bool GetFlowBreak(object child) => child != null && _breaks.ContainsKey(child);
 
     public void SetFlowBreak(object child, bool value)
     {
-        if (child is not Control c) throw new ArgumentException("A Control is required.", nameof(child));
-        _breaks[c] = value;
-        Owner.PerformLayout(c, "FlowBreak");
+        if (child is not (Control or ToolStripItem)) throw new ArgumentException("A control or ToolStrip item is required.", nameof(child));
+        if (value) _breaks[child] = true;
+        else _breaks.Remove(child);
+        _owner.PerformLayout(child as Control ?? _owner, "FlowBreak");
     }
 }
 
 public abstract class LayoutSettings
 {
-    public abstract LayoutEngine LayoutEngine { get; }
+    public virtual LayoutEngine LayoutEngine => null!;
 }
 
 /// <summary>
@@ -61,6 +88,7 @@ public abstract class LayoutSettings
 /// <remarks>An extender provider, as in WinForms: FlowBreak is a property it gives its children.</remarks>
 [ProvideProperty("FlowBreak", typeof(Control))]
 [DefaultProperty("FlowDirection")]
+[Docking(DockingBehavior.Ask)]
 public class FlowLayoutPanel : Panel, IExtenderProvider
 {
     bool IExtenderProvider.CanExtend(object obj) => obj is Control control && control.Parent == this;
@@ -147,20 +175,23 @@ internal sealed class FlowLayout : LayoutEngine
         int limit = horizontal ? Math.Max(0, availableWidth - pad.Horizontal) : Math.Max(0, display.Height);
         bool wrap = panel.WrapContents;
 
-        var rows = new List<List<Control>>();
+        var rows = new List<List<(Control Child, Size Size)>>();
         var rowExtents = new List<int>();
-        var current = new List<Control>();
+        var current = new List<(Control, Size)>();
         int along = 0, cross = 0;
         // WinForms measures the row a flow break ends one control too far: the control after the break
         // counts towards that row's height too (checked against WinForms, CompatScenarios flow/break*).
         int brokenRow = -1;
 
-        foreach (var child in panel.Controls)
+        foreach (Control child in panel.Controls)
         {
             if (!child.VisibleOwn) continue;
             var m = child.Margin;
-            int size = horizontal ? child.Width + m.Horizontal : child.Height + m.Vertical;
-            int crossSize = horizontal ? child.Height + m.Vertical : child.Width + m.Horizontal;
+            // Measure once and use the same dimensions for wrapping and positioning.
+            // Measuring the panel itself must leave its children untouched.
+            var measured = child.LayoutAutoSize ? child.PreferredSize : child.Size;
+            int size = horizontal ? measured.Width + m.Horizontal : measured.Height + m.Vertical;
+            int crossSize = horizontal ? measured.Height + m.Vertical : measured.Width + m.Horizontal;
             if (brokenRow >= 0)
             {
                 rowExtents[brokenRow] = Math.Max(rowExtents[brokenRow], crossSize);
@@ -170,11 +201,11 @@ internal sealed class FlowLayout : LayoutEngine
             {
                 rows.Add(current);
                 rowExtents.Add(cross);
-                current = new List<Control>();
+                current = new List<(Control, Size)>();
                 along = 0;
                 cross = 0;
             }
-            current.Add(child);
+            current.Add((child, measured));
             along += size;
             cross = Math.Max(cross, crossSize);
             if (panel.GetFlowBreak(child))
@@ -182,7 +213,7 @@ internal sealed class FlowLayout : LayoutEngine
                 rows.Add(current);
                 rowExtents.Add(cross);
                 brokenRow = rows.Count - 1;
-                current = new List<Control>();
+                current = new List<(Control, Size)>();
                 along = 0;
                 cross = 0;
             }
@@ -199,7 +230,7 @@ internal sealed class FlowLayout : LayoutEngine
         {
             int extent = rowExtents[r];
             int alongPos = 0;
-            foreach (var child in rows[r])
+            foreach (var (child, measured) in rows[r])
             {
                 var m = child.Margin;
                 if (apply)
@@ -209,21 +240,21 @@ internal sealed class FlowLayout : LayoutEngine
                     {
                         int x = panel.FlowDirection == FlowDirection.LeftToRight
                             ? display.X + alongPos + m.Left
-                            : display.Right - alongPos - m.Right - child.Width;
-                        var (y, h) = CrossPlacement(child, display.Y + crossPos, extent, m.Top, m.Bottom, child.Height, vertical: true);
-                        bounds = new Rectangle(x, y, child.Width, h);
+                            : display.Right - alongPos - m.Right - measured.Width;
+                        var (y, h) = CrossPlacement(child, display.Y + crossPos, extent, m.Top, m.Bottom, measured.Height, vertical: true);
+                        bounds = new Rectangle(x, y, measured.Width, h);
                     }
                     else
                     {
                         int y = panel.FlowDirection == FlowDirection.TopDown
                             ? display.Y + alongPos + m.Top
-                            : display.Bottom - alongPos - m.Bottom - child.Height;
-                        var (x, w) = CrossPlacement(child, display.X + crossPos, extent, m.Left, m.Right, child.Width, vertical: false);
-                        bounds = new Rectangle(x, y, w, child.Height);
+                            : display.Bottom - alongPos - m.Bottom - measured.Height;
+                        var (x, w) = CrossPlacement(child, display.X + crossPos, extent, m.Left, m.Right, measured.Width, vertical: false);
+                        bounds = new Rectangle(x, y, w, measured.Height);
                     }
                     child.SetBoundsFromLayout(bounds);
                 }
-                alongPos += horizontal ? child.Width + m.Horizontal : child.Height + m.Vertical;
+                alongPos += horizontal ? measured.Width + m.Horizontal : measured.Height + m.Vertical;
             }
             maxAlong = Math.Max(maxAlong, alongPos);
             crossPos += extent;

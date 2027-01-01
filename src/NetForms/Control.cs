@@ -1,3 +1,4 @@
+using NetForms.Platform;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -10,11 +11,11 @@ namespace System.Windows.Forms;
 /// The base of every visual element. Owns its bounds (relative to the parent's client
 /// area), its children, ambient properties (Font/ForeColor/BackColor inherit from the
 /// parent), layout (Anchor/Dock), painting (<see cref="Invalidate()"/> → <see cref="OnPaint"/>)
-/// and the mouse/keyboard/focus events - the same contract as WinForms' Control, without HWNDs.
+/// and the mouse, keyboard and focus events. Child controls share the form's drawing surface.
 /// </summary>
 [DefaultEvent("Click")]
 [DefaultProperty("Text")]
-public partial class Control : Component, IWin32Window
+public partial class Control : Component, IWin32Window, ISynchronizeInvoke, IDropTarget
 {
     private static Font? s_defaultFont;
 
@@ -45,16 +46,26 @@ public partial class Control : Component, IWin32Window
 
     public Control() : this(string.Empty) { }
 
-    public Control(string? text)
+    public Control(string? text) : this(text, autoInstall: true) { }
+
+    internal Control(string? text, bool autoInstall)
     {
+        if (autoInstall && WindowsFormsSynchronizationContext.AutoInstall)
+        {
+            Application.MarkStarted();
+            WindowsFormsSynchronizationContext.InstallIfNeeded();
+        }
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.CacheText | ControlStyles.StandardClick |
                  ControlStyles.Selectable | ControlStyles.StandardDoubleClick | ControlStyles.UserPaint |
                  ControlStyles.UseTextForAccessibility, true);
         var size = DefaultSize;
+        _specifiedSize = size;
         _width = size.Width;
         _height = size.Height;
         _padding = DefaultPadding;
         _margin = DefaultMargin;
+        _minimumSize = DefaultMinimumSize;
+        _maximumSize = DefaultMaximumSize;
         if (!string.IsNullOrEmpty(text)) _text = text;
     }
 
@@ -126,7 +137,16 @@ public partial class Control : Component, IWin32Window
     [Description("The name that will be reported to accessibility clients.")]
     [DefaultValue(null)]
     [Localizable(true)]
-    public string? AccessibleName { get; set; }
+    public string? AccessibleName
+    {
+        get => field;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            NotifyAutomation(AccessibilityChange.Name);
+        }
+    }
 
     [Category("Accessibility")]
     [Description("The description that will be reported to accessibility clients.")]
@@ -177,7 +197,16 @@ public partial class Control : Component, IWin32Window
         }
     }
 
-    protected virtual bool GetTopLevel() => false;
+    private bool _isTopLevel;
+
+    protected virtual bool GetTopLevel() => _isTopLevel;
+
+    protected void SetTopLevel(bool value)
+    {
+        if (value && Parent != null) throw new ArgumentException("A child control cannot be top-level.", nameof(value));
+        if (this is Form form) form.TopLevel = value;
+        else _isTopLevel = value;
+    }
 
     public Form? FindForm()
     {
@@ -224,12 +253,19 @@ public partial class Control : Component, IWin32Window
 
     internal void AssignParent(Control? value)
     {
-        var old = _parent;
+        var oldFont = Font;
+        var oldBack = BackColor;
+        var oldFore = ForeColor;
+        int oldDpi = DeviceDpi;
+        var oldDirection = RightToLeft;
         _parent = value;
+        if (!Disposing && DeviceDpi != oldDpi) InitializeDpiTree(oldDpi, DeviceDpi);
         OnParentChanged(EventArgs.Empty);
-        if (old?.Font != Font) OnFontChanged(EventArgs.Empty);
-        if (old?.BackColor != BackColor) OnBackColorChanged(EventArgs.Empty);
-        if (old?.ForeColor != ForeColor) OnForeColorChanged(EventArgs.Empty);
+        if (!Equals(oldFont, Font)) OnFontChanged(EventArgs.Empty);
+        else if (this is Label && value != null) AdjustSizeToPreferred();
+        if (oldFore != ForeColor) OnForeColorChanged(EventArgs.Empty);
+        if (oldBack != BackColor) OnBackColorChanged(EventArgs.Empty);
+        if (oldDirection != RightToLeft) OnRightToLeftChanged(EventArgs.Empty);
         // WinForms: a created control that takes its BindingContext from the parent rebinds to the new one.
         if (!_hasOwnBindingContext && Created) OnBindingContextChanged(EventArgs.Empty);
     }
@@ -381,7 +417,14 @@ public partial class Control : Component, IWin32Window
     /// GrowOnly - the documented default of Button/CheckBox/Panel/GroupBox/Form - never
     /// goes below the size user code last set.
     /// </summary>
-    internal virtual AutoSizeMode AutoSizeModeCore => AutoSizeMode.GrowAndShrink;
+    internal virtual AutoSizeMode AutoSizeModeCore => _explicitAutoSizeMode ?? AutoSizeMode.GrowAndShrink;
+
+    private AutoSizeMode? _explicitAutoSizeMode;
+
+    protected AutoSizeMode GetAutoSizeMode() => _explicitAutoSizeMode ?? AutoSizeMode.GrowOnly;
+
+    protected void SetAutoSizeMode(AutoSizeMode mode) =>
+        _explicitAutoSizeMode = mode == AutoSizeMode.GrowAndShrink ? mode : AutoSizeMode.GrowOnly;
 
     [Category("Layout")]
     [Description("Specifies the minimum size of the control.")]
@@ -393,7 +436,7 @@ public partial class Control : Component, IWin32Window
         {
             if (_minimumSize == value) return;
             _minimumSize = value;
-            SetBounds(_x, _y, _width, _height, BoundsSpecified.Size);
+            if (!value.IsEmpty) Size = new Size(Math.Max(_width, value.Width), Math.Max(_height, value.Height));
         }
     }
 
@@ -407,7 +450,9 @@ public partial class Control : Component, IWin32Window
         {
             if (_maximumSize == value) return;
             _maximumSize = value;
-            SetBounds(_x, _y, _width, _height, BoundsSpecified.Size);
+            // Setting a nonempty limit intersects the current size immediately. A zero
+            // component is unrestricted again on subsequent calls to SetBounds.
+            if (!value.IsEmpty) Size = new Size(Math.Min(_width, value.Width), Math.Min(_height, value.Height));
         }
     }
 
@@ -420,6 +465,16 @@ public partial class Control : Component, IWin32Window
         if ((specified & BoundsSpecified.Width) == 0) width = _width;
         if ((specified & BoundsSpecified.Height) == 0) height = _height;
 
+        // Layout changes only the live bounds. Keep explicit changes on each
+        // individual axis so undocking can recover the user's rectangle.
+        if (_undockedBounds is { } saved && !_adjustingSize)
+        {
+            if ((specified & BoundsSpecified.X) != 0) saved.X = x;
+            if ((specified & BoundsSpecified.Y) != 0) saved.Y = y;
+            if ((specified & BoundsSpecified.Width) != 0) saved.Width = width;
+            if ((specified & BoundsSpecified.Height) != 0) saved.Height = height;
+            _undockedBounds = saved;
+        }
         if ((specified & BoundsSpecified.Size) != 0 && !_adjustingSize)
         {
             _specifiedSize = new Size((specified & BoundsSpecified.Width) != 0 ? width : _specifiedSize.Width, (specified & BoundsSpecified.Height) != 0 ? height : _specifiedSize.Height);
@@ -446,8 +501,13 @@ public partial class Control : Component, IWin32Window
 
     protected virtual void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
     {
-        width = ApplySizeConstraints(width, _minimumSize.Width, _maximumSize.Width);
-        height = ApplySizeConstraints(height, _minimumSize.Height, _maximumSize.Height);
+        // Before creation, WinForms keeps the signed remainder of an overfilled dock
+        // layout. Size constraints and the live surface both require nonnegative bounds.
+        if (IsHandleCreated || !_minimumSize.IsEmpty || !_maximumSize.IsEmpty || GetTopLevel())
+        {
+            width = ApplySizeConstraints(width, _minimumSize.Width, _maximumSize.Width);
+            height = ApplySizeConstraints(height, _minimumSize.Height, _maximumSize.Height);
+        }
 
         bool moved = _x != x || _y != y;
         bool resized = _width != width || _height != height;
@@ -470,6 +530,10 @@ public partial class Control : Component, IWin32Window
         }
         _parent?.Invalidate();
     }
+
+    private protected Size ConstrainPreferredSize(Size preferred) => new(
+        ApplySizeConstraints(preferred.Width, MinimumSize.Width, MaximumSize.Width),
+        ApplySizeConstraints(preferred.Height, MinimumSize.Height, MaximumSize.Height));
 
     private static int ApplySizeConstraints(int value, int min, int max)
     {
@@ -552,6 +616,7 @@ public partial class Control : Component, IWin32Window
             if (value != (AnchorStyles.Top | AnchorStyles.Left) && _dock != DockStyle.None)
             {
                 _dock = DockStyle.None;
+                RestoreUndockedBounds();
             }
             if (_parent != null) DefaultLayout.UpdateAnchorInfo(this);
             _parent?.PerformLayout(this, nameof(Anchor));
@@ -567,19 +632,26 @@ public partial class Control : Component, IWin32Window
         get => _dock;
         set
         {
+            if (value is < DockStyle.None or > DockStyle.Fill)
+                throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DockStyle));
             if (_dock == value) return;
+            _undockedBounds ??= Bounds;
             _dock = value;
-            if (value != DockStyle.None)
-            {
-                _anchor = AnchorStyles.Top | AnchorStyles.Left;
-            }
-            else if (_parent != null)
-            {
-                DefaultLayout.UpdateAnchorInfo(this);
-            }
+            if (value != DockStyle.None) _anchor = AnchorStyles.Top | AnchorStyles.Left;
+            RestoreUndockedBounds();
+            if (_parent != null && value == DockStyle.None) DefaultLayout.UpdateAnchorInfo(this);
             OnDockChanged(EventArgs.Empty);
             _parent?.PerformLayout(this, nameof(Dock));
         }
+    }
+
+    private Rectangle? _undockedBounds;
+
+    private void RestoreUndockedBounds()
+    {
+        if (_undockedBounds is not { } saved) return;
+        if (_dock == DockStyle.None) _undockedBounds = null;
+        SetBoundsFromLayout(saved);
     }
 
     [Category("Layout")]
@@ -590,10 +662,12 @@ public partial class Control : Component, IWin32Window
         get => _padding;
         set
         {
+            value = NonNegative(value);
             if (_padding == value) return;
             _padding = value;
             OnPaddingChanged(EventArgs.Empty);
             PerformLayout(this, nameof(Padding));
+            if (_autoSize && this is ButtonBase or Label) AdjustSizeToPreferred();
         }
     }
 
@@ -605,6 +679,7 @@ public partial class Control : Component, IWin32Window
         get => _margin;
         set
         {
+            value = NonNegative(value);
             if (_margin == value) return;
             _margin = value;
             OnMarginChanged(EventArgs.Empty);
@@ -626,7 +701,18 @@ public partial class Control : Component, IWin32Window
             if (_autoSize == value) return;
             _autoSize = value;
             OnAutoSizeChanged(EventArgs.Empty);
-            if (value) AdjustSizeToPreferred();
+            if (value)
+            {
+                if (!SizedByParentLayout) AdjustSizeToPreferred();
+            }
+            else if (this is ButtonBase or Label)
+            {
+                // A manual size set while AutoSize was active is restored on exit.
+                // Keep the anchor offsets captured from that size, even if the
+                // parent has since moved the control during layout.
+                SetBoundsCore(_x, _y, _specifiedSize.Width, _specifiedSize.Height, BoundsSpecified.None);
+                if (this is Label) _parent?.LayoutEngine.InitLayout(this, BoundsSpecified.Size);
+            }
             _parent?.PerformLayout(this, nameof(AutoSize));
         }
     }
@@ -640,10 +726,10 @@ public partial class Control : Component, IWin32Window
     /// <summary>Resize to <see cref="PreferredSize"/>; controls that auto-size call this when their content changes.</summary>
     internal void AdjustSizeToPreferred()
     {
-        if (!_autoSize || _adjustingSize) return;
+        if (!LayoutAutoSize || _adjustingSize) return;
         if (SizedByParentLayout)
         {
-            // A strip in a ToolStripPanel row: the row gives it its preferred size (or more, stretched).
+            // A button or strip is measured by the parent, including deferred layout.
             _adjustingSize = true;
             try { _parent?.PerformLayout(this, nameof(AutoSize)); }
             finally { _adjustingSize = false; }
@@ -659,6 +745,9 @@ public partial class Control : Component, IWin32Window
             return;
         }
         var pref = GetPreferredSize(Size.Empty);
+        // The host resizes its client area. PreferredSize also accounts for
+        // the non-client area expected by a caller measuring a top-level form.
+        if (this is Form form && GetTopLevel()) pref -= form.PreferredFrameSize;
         if (AutoSizeModeCore == AutoSizeMode.GrowOnly)
         {
             pref = new Size(Math.Max(pref.Width, _specifiedSize.Width), Math.Max(pref.Height, _specifiedSize.Height));
@@ -681,7 +770,7 @@ public partial class Control : Component, IWin32Window
 
     private bool _adjustingSize;
 
-    /// <summary>Its parent's layout sizes it even though it is AutoSize (a ToolStrip in a ToolStripPanel).</summary>
+    /// <summary>The parent chooses the size when applying its layout.</summary>
     internal virtual bool SizedByParentLayout => false;
 
     [Browsable(false)]
@@ -716,7 +805,7 @@ public partial class Control : Component, IWin32Window
             // designer code (bounds set before ClientSize) come out right.
             if (_controls != null)
             {
-                foreach (var child in _controls) LayoutEngine.InitLayout(child, BoundsSpecified.All);
+                foreach (Control child in _controls) LayoutEngine.InitLayout(child, BoundsSpecified.All);
             }
         }
         else if (_layoutSuspendCount == 0 && _layoutDeferred)
@@ -822,7 +911,7 @@ public partial class Control : Component, IWin32Window
     [Localizable(true)]
     public virtual Font Font
     {
-        get => _font ?? _parent?.Font ?? DefaultFont;
+        get => _font ?? _parent?.Font ?? _ambientProperties?.Font ?? DefaultFont;
         set
         {
             if (ReferenceEquals(_font, value)) return;
@@ -832,7 +921,7 @@ public partial class Control : Component, IWin32Window
         }
     }
 
-    public void ResetFont() => Font = null!;
+    public virtual void ResetFont() => Font = null!;
 
     [Category("Appearance")]
     [Description("The background color of the component.")]
@@ -841,7 +930,7 @@ public partial class Control : Component, IWin32Window
         get
         {
             if (!_backColor.IsEmpty) return _backColor;
-            return _parent?.BackColor ?? DefaultBackColor;
+            return InheritedBackColor;
         }
         set
         {
@@ -858,7 +947,7 @@ public partial class Control : Component, IWin32Window
     internal bool IsBackColorSet => !_backColor.IsEmpty;
 
     /// <summary>The ambient colour as the base class computes it, for controls whose own default is SystemColors.Window.</summary>
-    internal Color AmbientBackColor => _backColor.IsEmpty ? (_parent?.BackColor ?? DefaultBackColor) : _backColor;
+    internal Color AmbientBackColor => _backColor.IsEmpty ? InheritedBackColor : _backColor;
 
     [Category("Appearance")]
     [Description("The foreground color of this component, which is used to display text.")]
@@ -867,7 +956,7 @@ public partial class Control : Component, IWin32Window
         get
         {
             if (!_foreColor.IsEmpty) return _foreColor;
-            return _parent?.ForeColor ?? DefaultForeColor;
+            return InheritedForeColor;
         }
         set
         {
@@ -888,7 +977,7 @@ public partial class Control : Component, IWin32Window
     {
         // As in WinForms: a control with a cursor of its own by default (a text box's I-beam, a link's
         // hand) shows it; only controls whose default is the arrow inherit the parent's cursor.
-        get => _cursor ?? (DefaultCursor != Cursors.Default ? DefaultCursor : _parent?.Cursor ?? DefaultCursor);
+        get => UseWaitCursor ? Cursors.WaitCursor : _cursor ?? (DefaultCursor != Cursors.Default ? DefaultCursor : _parent?.Cursor ?? _ambientProperties?.Cursor ?? DefaultCursor);
         set
         {
             if (ReferenceEquals(_cursor, value)) return;
@@ -912,21 +1001,57 @@ public partial class Control : Component, IWin32Window
     [Localizable(true)]
     public virtual RightToLeft RightToLeft
     {
-        get => _rightToLeft;
+        get => _rightToLeft == RightToLeft.Inherit ? _parent?.RightToLeft ?? RightToLeft.No : _rightToLeft;
         set
         {
+            if (value is < RightToLeft.No or > RightToLeft.Inherit)
+                throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(RightToLeft));
             if (_rightToLeft == value) return;
+            var old = RightToLeft;
             _rightToLeft = value;
-            OnRightToLeftChanged(EventArgs.Empty);
+            if (old != RightToLeft) OnRightToLeftChanged(EventArgs.Empty);
         }
     }
 
-    private RightToLeft _rightToLeft = RightToLeft.No;
+    private RightToLeft _rightToLeft = RightToLeft.Inherit;
+
+    [Obsolete("Use RightToLeft instead.")]
+    protected internal bool RenderRightToLeft => RightToLeft == RightToLeft.Yes;
 
     [Category("Appearance")]
     [Description("When this property is true, the Cursor property of the control and its child controls is set to WaitCursor.")]
     [DefaultValue(false)]
-    public bool UseWaitCursor { get; set; }
+    public bool UseWaitCursor
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (_controls != null)
+                foreach (Control child in _controls) child.UseWaitCursor = value;
+            TopLevelForm?.UpdateCursor();
+        }
+    }
+
+    private bool? _compatibleRendering;
+
+    private protected bool CompatibleRendering
+    {
+        get => _compatibleRendering ?? Application.CompatibleTextRenderingDefault;
+        set
+        {
+            bool old = CompatibleRendering;
+            _compatibleRendering = value;
+            if (old == value) return;
+            if (AutoSize)
+            {
+                if (!SizedByParentLayout) AdjustSizeToPreferred();
+                _parent?.PerformLayout(this, "UseCompatibleTextRendering");
+            }
+            Invalidate();
+        }
+    }
 
     // --- state ---------------------------------------------------------------------
 
@@ -949,6 +1074,7 @@ public partial class Control : Component, IWin32Window
     {
         if (_visible == value) return;
         _visible = value;
+        if (value && _parent is { Created: true }) CreateControl();
         OnVisibleChanged(EventArgs.Empty);
         _parent?.PerformLayout(this, nameof(Visible));
         _parent?.Invalidate();
@@ -1075,9 +1201,13 @@ public partial class Control : Component, IWin32Window
         for (Control? c = this; c != null; c = c._parent)
         {
             var menu = c.ContextMenuStrip;
-            if (menu == null) continue;
-            menu.SourceControl = this;
-            menu.Show(this, clientPoint);
+            if (menu != null)
+            {
+                menu.SourceControl = this;
+                menu.Show(this, clientPoint);
+            }
+            else if (c.ContextMenu is { } classic) classic.Show(this, clientPoint);
+            else continue;
             return;
         }
     }
@@ -1087,27 +1217,40 @@ public partial class Control : Component, IWin32Window
     [Localizable(true)]
     public ImeMode ImeMode
     {
-        get => _imeMode;
+        get => ImeModeBase;
+        set => ImeModeBase = value;
+    }
+
+    private ImeMode ResolvedImeMode => (_imeMode ?? DefaultImeMode) is ImeMode.Inherit
+        ? _parent?.ImeModeBase ?? ImeMode.NoControl : _imeMode ?? DefaultImeMode;
+
+    protected virtual ImeMode ImeModeBase
+    {
+        get => ResolvedImeMode;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(ImeMode));
             if (_imeMode == value) return;
+            var old = ResolvedImeMode;
             _imeMode = value;
-            OnImeModeChanged(EventArgs.Empty);
+            if (old != ResolvedImeMode) OnImeModeChanged(EventArgs.Empty);
         }
     }
 
-    private ImeMode _imeMode = ImeMode.Inherit;
+    protected static ImeMode PropagatingImeMode => Form.ActiveForm?.PropagatedImeMode ?? ImeMode.Inherit;
 
-    /// <summary>True once the control lives in a shown form (the "handle created" moment of WinForms).</summary>
+    private ImeMode? _imeMode;
+
+    /// <summary>True once the control is attached to its UI thread, including hosts without native handles.</summary>
     [Description("Indicates whether the control has a handle associated with it.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool IsHandleCreated => TopLevelForm?.IsWindowCreated == true;
+    public bool IsHandleCreated => _handleThreadId != 0;
 
     [Description("Determines if the control has been fully created.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool Created => IsHandleCreated || (_createControlCalled && TopLevelForm == null);
+    public bool Created => _createControlCalled;
 
     [Description("Determines if this control has been disposed.")]
     [Browsable(false)]
@@ -1123,17 +1266,19 @@ public partial class Control : Component, IWin32Window
     [Description("Determines if this control is in the process of recreating its handle.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool RecreatingHandle => false;
+    public bool RecreatingHandle => _recreatingHandle;
 
     [Description("Determines if Invoke or BeginInvoke should be used to access this control cross-thread.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool InvokeRequired => !Application.IsUIThread;
+    public bool InvokeRequired => MarshalingControl is { } owner && owner._handleThreadId != Environment.CurrentManagedThreadId;
+
+    internal bool EnabledOwn => _enabled;
 
     [Description("The native handle for this control.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public IntPtr Handle => IntPtr.Zero;
+    public IntPtr Handle => GetWindowHandle();
 
     protected bool GetStyle(ControlStyles flag) => (_controlStyle & flag) == flag;
 
@@ -1148,7 +1293,7 @@ public partial class Control : Component, IWin32Window
         set => SetStyle(ControlStyles.OptimizedDoubleBuffer, value);
     }
 
-    protected virtual bool CanEnableIme => false;
+    protected virtual bool CanEnableIme => DefaultImeMode != ImeMode.Disable;
 
     [Category("Focus")]
     [Description("Checks if this control can be selected.")]
@@ -1160,7 +1305,7 @@ public partial class Control : Component, IWin32Window
     [Description("Checks if this control can receive the focus.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public virtual bool CanFocus => IsHandleCreated && IsVisibleAndEnabledChain();
+    public virtual bool CanFocus => IsHandleCreated && TopLevelForm?.IsWindowCreated == true && IsVisibleAndEnabledChain();
 
     private bool IsVisibleAndEnabledChain()
     {
@@ -1205,34 +1350,6 @@ public partial class Control : Component, IWin32Window
         return Graphics.FromImage(bmp);
     }
 
-    public IAsyncResult BeginInvoke(Delegate method) => BeginInvoke(method, null);
-
-    public IAsyncResult BeginInvoke(Delegate method, params object?[]? args)
-    {
-        ArgumentNullException.ThrowIfNull(method);
-        var tcs = new System.Threading.Tasks.TaskCompletionSource<object?>();
-        Application.Post(() =>
-        {
-            try { tcs.SetResult(method.DynamicInvoke(args)); }
-            catch (Exception ex) { tcs.SetException(ex); }
-        });
-        return tcs.Task;
-    }
-
-    public object? Invoke(Delegate method) => Invoke(method, null);
-
-    public object? Invoke(Delegate method, params object?[]? args)
-    {
-        ArgumentNullException.ThrowIfNull(method);
-        if (!InvokeRequired) return method.DynamicInvoke(args);
-        var task = (System.Threading.Tasks.Task<object?>)BeginInvoke(method, args);
-        return task.GetAwaiter().GetResult();
-    }
-
-    public void Invoke(Action method) => Invoke((Delegate)method, null);
-
-    public object? EndInvoke(IAsyncResult asyncResult) => ((System.Threading.Tasks.Task<object?>)asyncResult).GetAwaiter().GetResult();
-
     // --- disposal ------------------------------------------------------------------
 
     protected override void Dispose(bool disposing)
@@ -1240,6 +1357,10 @@ public partial class Control : Component, IWin32Window
         if (disposing && !_isDisposed)
         {
             Disposing = true;
+            if (HasMessageHandle) DestroyHandle();
+            ReleaseControlHandle();
+            if (_contextMenu != null) _contextMenu.Disposed -= ContextMenuDisposed;
+            _contextMenu = null;
             _dataBindings?.Clear();
             if (_controls != null)
             {
@@ -1464,8 +1585,16 @@ public partial class Control : Component, IWin32Window
     protected virtual void OnKeyPress(KeyPressEventArgs e) => KeyPress?.Invoke(this, e);
     protected virtual void OnEnter(EventArgs e) => Enter?.Invoke(this, e);
     protected virtual void OnLeave(EventArgs e) => Leave?.Invoke(this, e);
-    protected virtual void OnGotFocus(EventArgs e) => GotFocus?.Invoke(this, e);
-    protected virtual void OnLostFocus(EventArgs e) => LostFocus?.Invoke(this, e);
+    protected virtual void OnGotFocus(EventArgs e)
+    {
+        GotFocus?.Invoke(this, e);
+        NotifyAutomation(AccessibilityChange.Focus);
+    }
+    protected virtual void OnLostFocus(EventArgs e)
+    {
+        LostFocus?.Invoke(this, e);
+        NotifyAutomation(AccessibilityChange.Focus);
+    }
     protected virtual void OnValidating(CancelEventArgs e) => Validating?.Invoke(this, e);
     protected virtual void OnValidated(EventArgs e) => Validated?.Invoke(this, e);
     protected virtual void OnInvalidated(InvalidateEventArgs e) => Invalidated?.Invoke(this, e);
@@ -1514,6 +1643,7 @@ public partial class Control : Component, IWin32Window
     protected virtual void OnTextChanged(EventArgs e)
     {
         TextChanged?.Invoke(this, e);
+        NotifyAutomation(this is TextBoxBase or ComboBox or UpDownBase ? AccessibilityChange.Value : AccessibilityChange.Name);
         AdjustSizeToPreferred();
         Invalidate();
     }
@@ -1525,7 +1655,7 @@ public partial class Control : Component, IWin32Window
         Invalidate();
         if (_controls != null)
         {
-            foreach (var c in _controls)
+            foreach (Control c in _controls)
             {
                 if (c._font == null) c.OnParentFontChanged(e);
             }
@@ -1540,7 +1670,7 @@ public partial class Control : Component, IWin32Window
         Invalidate();
         if (_controls != null)
         {
-            foreach (var c in _controls)
+            foreach (Control c in _controls)
             {
                 if (c._foreColor == Color.Empty) c.OnParentForeColorChanged(e);
             }
@@ -1555,7 +1685,7 @@ public partial class Control : Component, IWin32Window
         Invalidate();
         if (_controls != null)
         {
-            foreach (var c in _controls)
+            foreach (Control c in _controls)
             {
                 if (c._backColor == Color.Empty) c.OnParentBackColorChanged(e);
             }
@@ -1567,10 +1697,11 @@ public partial class Control : Component, IWin32Window
     protected virtual void OnEnabledChanged(EventArgs e)
     {
         EnabledChanged?.Invoke(this, e);
+        NotifyAutomation(AccessibilityChange.State);
         Invalidate();
         if (_controls != null)
         {
-            foreach (var c in _controls) c.OnParentEnabledChanged(e);
+            foreach (Control c in _controls) c.OnParentEnabledChanged(e);
         }
     }
 
@@ -1579,11 +1710,13 @@ public partial class Control : Component, IWin32Window
     protected virtual void OnVisibleChanged(EventArgs e)
     {
         VisibleChanged?.Invoke(this, e);
+        _parent?.NotifyAutomation(AccessibilityChange.Children);
         if (_controls != null)
         {
-            foreach (var c in _controls)
+            // Visibility callbacks can reorder MDI children or close the form being shown.
+            foreach (var c in _controls.ToArray())
             {
-                if (c._visible) c.OnParentVisibleChanged(e);
+                if (c._parent == this && c._visible) c.OnParentVisibleChanged(e);
             }
         }
     }
@@ -1597,52 +1730,87 @@ public partial class Control : Component, IWin32Window
     protected virtual void OnAutoSizeChanged(EventArgs e) => AutoSizeChanged?.Invoke(this, e);
     protected virtual void OnTabStopChanged(EventArgs e) => TabStopChanged?.Invoke(this, e);
     protected virtual void OnTabIndexChanged(EventArgs e) => TabIndexChanged?.Invoke(this, e);
-    protected virtual void OnControlAdded(ControlEventArgs e) => ControlAdded?.Invoke(this, e);
-    protected virtual void OnControlRemoved(ControlEventArgs e) => ControlRemoved?.Invoke(this, e);
+    protected virtual void OnControlAdded(ControlEventArgs e)
+    {
+        ControlAdded?.Invoke(this, e);
+        NotifyAutomation(AccessibilityChange.Children);
+    }
+    protected virtual void OnControlRemoved(ControlEventArgs e)
+    {
+        ControlRemoved?.Invoke(this, e);
+        NotifyAutomation(AccessibilityChange.Children);
+    }
 
     protected virtual void OnCreateControl() { }
 
-    /// <summary>
-    /// Forces creation of the control (in WinForms: its handle). Here: the top-level form's window, or - for a
-    /// control without a form - the "created" state alone, which is what data binding waits for.
-    /// </summary>
+    private volatile int _handleThreadId;
+    private bool _createControlCalled;
+    private bool _destroyingHandle;
+
+    /// <summary>Creates the visible control tree. Hosts share a surface, so requesting an HWND remains lazy.</summary>
     public void CreateControl()
     {
-        bool alreadyCreated = Created;
-        TopLevelForm?.CreateWindowIfNeeded();
-        RaiseCreateControl();
-        if (!_hasOwnBindingContext && _parent != null && !alreadyCreated) OnBindingContextChanged(EventArgs.Empty);
-    }
-
-    private bool _createControlCalled;
-
-    /// <summary>OnCreateControl, once per control (WinForms' Created state guards it the same way).</summary>
-    private void RaiseCreateControl()
-    {
-        if (_createControlCalled) return;
+        if (Created || !Visible || Disposing || IsDisposed) return;
         _createControlCalled = true;
-        OnCreateControl();
+        try
+        {
+            EnsureControlHandle();
+            if (_controls != null)
+            {
+                foreach (var child in _controls.ToArray())
+                    if (child._parent == this) child.CreateControl();
+            }
+            if (!Created) return; // A callback disposed the control.
+            OnCreateControl();
+            if (!_hasOwnBindingContext && _parent != null) OnBindingContextChanged(EventArgs.Empty);
+        }
+        catch
+        {
+            _createControlCalled = false;
+            throw;
+        }
     }
 
-    /// <summary>
-    /// The window of the form exists: every control is created, children first, as WinForms' CreateControl
-    /// walks the tree (a container's OnCreateControl then binds the data bindings of all it contains).
-    /// </summary>
-    internal void RaiseCreateControlRecursive()
+    internal void EnsureControlHandle()
     {
-        if (_controls != null)
+        if (_handleThreadId != 0) return;
+        Application.MarkStarted();
+        _handleThreadId = Environment.CurrentManagedThreadId;
+        try
         {
-            foreach (var c in _controls.ToArray()) c.RaiseCreateControlRecursive();
+            if (_width < 0 || _height < 0)
+                SetBoundsCore(_x, _y, Math.Max(0, _width), Math.Max(0, _height), BoundsSpecified.None);
+            if (IsHandleCreated) OnHandleCreated(EventArgs.Empty);
         }
-        RaiseCreateControl();
+        catch
+        {
+            _handleThreadId = 0;
+            throw;
+        }
     }
 
-    internal void RaiseHandleCreatedRecursive()
+    private void ReleaseControlHandle()
     {
-        OnHandleCreated(EventArgs.Empty);
-        if (_controls != null)
+        if (!IsHandleCreated || _destroyingHandle) return;
+        _destroyingHandle = true;
+        try { OnHandleDestroyed(EventArgs.Empty); }
+        finally
         {
-            foreach (var c in _controls) c.RaiseHandleCreatedRecursive();
+            _handleThreadId = 0;
+            _destroyingHandle = false;
+            if (!RecreatingHandle)
+            {
+                _createControlCalled = false;
+                System.Threading.Interlocked.Exchange(ref _callbacks, null)?.Close();
+            }
         }
+    }
+
+    internal void ReleaseControlTree()
+    {
+        if (!HasMessageHandle) ReleaseControlHandle();
+        if (_controls == null) return;
+        foreach (var child in _controls.ToArray())
+            if (child._parent == this) child.ReleaseControlTree();
     }
 }

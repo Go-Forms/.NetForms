@@ -4,6 +4,14 @@ NetForms includes material from the projects below. Their licences apply to that
 
 ---
 
+## Microsoft Accessibility
+
+The [Accessibility interop assembly](https://www.nuget.org/packages/Accessibility/4.6.0-preview3-27504-2)
+provides the Microsoft Active Accessibility COM contracts. Copyright (c) Microsoft Corporation.
+Distributed under the [MIT license](https://github.com/dotnet/corefx/blob/master/LICENSE.TXT).
+
+---
+
 ## dotnet/winforms
 
 <https://github.com/dotnet/winforms> — MIT License, Copyright (c) .NET Foundation and Contributors.
@@ -84,6 +92,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## AngleSharp
+
+<https://github.com/AngleSharp/AngleSharp> — MIT License, Copyright 2013-2027, AngleSharp.
+
+The WebBrowser control uses the AngleSharp NuGet package to parse HTML and build its document
+object model. The packaged designer includes AngleSharp.dll. The MIT permission notice and
+warranty disclaimer above apply to this library as well.
 
 ---
 

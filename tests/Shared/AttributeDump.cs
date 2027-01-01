@@ -135,7 +135,12 @@ public static class AttributeDump
         var fresh = FreshInstance(type);
         using (fresh as IDisposable)
         {
-            foreach (PropertyDescriptor pd in TypeDescriptor.GetProperties(type))
+            // Reading Handle creates the native control and can change Size, CanFocus and
+            // other properties. Compare fresh instances before that request on both sides.
+            var properties = TypeDescriptor.GetProperties(type).Cast<PropertyDescriptor>()
+                .OrderBy(p => p.Name == nameof(Control.Handle))
+                .ThenBy(p => p.Name, StringComparer.Ordinal);
+            foreach (var pd in properties)
             {
                 dump.Members[pd.Name] = new MemberDump
                 {

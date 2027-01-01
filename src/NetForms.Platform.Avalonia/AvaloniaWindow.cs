@@ -11,7 +11,7 @@ using AvaloniaSize = Avalonia.Size;
 namespace NetForms.Platform.Avalonia;
 
 /// <summary>One Avalonia Window per Form. Sizes and positions are DIPs; the window is sized by its client area.</summary>
-internal sealed class AvaloniaWindow : IPlatformWindow
+internal sealed partial class AvaloniaWindow : IPlatformWindow
 {
     /// <summary>The Avalonia window behind this one; the platform needs it to own native dialogs.</summary>
     internal Window Native => _window;
@@ -41,6 +41,7 @@ internal sealed class AvaloniaWindow : IPlatformWindow
         _window.Opened += (_, _) =>
         {
             _shown = true;
+            SetFrameAppearance(_appearance);
             // PositionChanged fires before Opened, when the frame offset is not known yet, so the
             // client origin is only correct from here on: re-read it and tell the form.
             var origin = ClientOriginOnScreen(_window.Position);
@@ -52,6 +53,7 @@ internal sealed class AvaloniaWindow : IPlatformWindow
             _surface.Focus();
             _host.Shown();
         };
+        if (OperatingSystem.IsWindows()) Win32Properties.AddWndProcHookCallback(_window, OnPlatformMessage);
         _window.Closing += (_, e) =>
         {
             if (_closed) return;
@@ -59,6 +61,8 @@ internal sealed class AvaloniaWindow : IPlatformWindow
         };
         _window.Closed += (_, _) =>
         {
+            _surface.ReleaseBuffer();
+            if (OperatingSystem.IsWindows()) Win32Properties.RemoveWndProcHookCallback(_window, OnPlatformMessage);
             if (_closed) return;
             _closed = true;
             _host.Closed();
@@ -237,6 +241,8 @@ internal sealed class AvaloniaWindow : IPlatformWindow
         set => _window.Topmost = value;
     }
 
+    public double Opacity { get => _window.Opacity; set => _window.Opacity = value; }
+
     public bool ShowActivated
     {
         get => _window.ShowActivated;
@@ -252,6 +258,8 @@ internal sealed class AvaloniaWindow : IPlatformWindow
     public bool IsActive => _window.IsActive;
 
     public double Scaling => _window.DesktopScaling;
+
+    public IntPtr NativeHandle => _closed ? IntPtr.Zero : _window.TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
 
     public void Show()
     {
@@ -284,36 +292,14 @@ internal sealed class AvaloniaWindow : IPlatformWindow
     public void Activate() => _window.Activate();
 
     public void Invalidate(Rectangle? area) => _surface.Invalidate(area);
+    public bool NotifyAccessibility(IAccessibleNode source, AccessibilityChange change, string? text) =>
+        _surface.NotifyAccessibility(source, change, text);
 
     /// <summary>Avalonia captures the pointer implicitly between press and release, which is what WinForms needs.</summary>
     public void SetCapture(bool capture) { }
 
-    public void SetCursor(string cursorName)
-    {
-        var type = cursorName switch
-        {
-            "Hand" => StandardCursorType.Hand,
-            "IBeam" => StandardCursorType.Ibeam,
-            "Wait" => StandardCursorType.Wait,
-            "Cross" => StandardCursorType.Cross,
-            "No" => StandardCursorType.No,
-            "SizeAll" => StandardCursorType.SizeAll,
-            "SizeNS" => StandardCursorType.SizeNorthSouth,
-            "SizeWE" => StandardCursorType.SizeWestEast,
-            "SizeNESW" => StandardCursorType.BottomLeftCorner,
-            "SizeNWSE" => StandardCursorType.BottomRightCorner,
-            "Help" => StandardCursorType.Help,
-            "AppStarting" => StandardCursorType.AppStarting,
-            "HSplit" => StandardCursorType.SizeNorthSouth,
-            "VSplit" => StandardCursorType.SizeWestEast,
-            "UpArrow" => StandardCursorType.UpArrow,
-            "DragCopy" => StandardCursorType.DragCopy,
-            "DragMove" => StandardCursorType.DragMove,
-            "DragLink" => StandardCursorType.DragLink,
-            _ => StandardCursorType.Arrow,
-        };
-        _surface.Cursor = new global::Avalonia.Input.Cursor(type);
-    }
+    public void SetCursor(string cursorName) => _surface.SetCursor(cursorName);
+    public void SetCursor(byte[] png, Point hotSpot) => _surface.SetCursor(png, hotSpot);
 
     public void Dispose()
     {

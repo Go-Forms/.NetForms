@@ -45,20 +45,27 @@ public sealed partial class DesignSurface
 
     /// <summary>A node's picture as the editor shows it: "" (the tree's own), a key, or "#3" for an index.</summary>
     private static string ImageChoice(string key, int index) =>
-        !string.IsNullOrEmpty(key) ? key : index >= 0 ? "#" + index.ToString(CultureInfo.InvariantCulture) : "";
+        !string.IsNullOrEmpty(key) ? (key.StartsWith('#') ? "#" + key : key)
+        : index == -1 ? "" : "#" + index.ToString(CultureInfo.InvariantCulture);
 
     /// <summary>The pictures a node can take: the tree's ImageList, by key where they have keys, else by index; with thumbnails.</summary>
     private static void TreeImages(DesignerPropertyRow row, TreeView tree)
     {
-        var images = tree.ImageList;
-        if (images == null || images.Images.Count == 0) return;
-        row.TreeImages = new List<string>();
-        row.Previews = new List<string>();
-        for (int i = 0; i < images.Images.Count; i++)
+        (row.TreeImages, row.Previews) = Choices(tree.ImageList, int.MaxValue);
+        (row.TreeStateImages, row.StatePreviews) = Choices(tree.StateImageList, 15);
+
+        static (List<string>? Names, List<string>? Pictures) Choices(ImageList? images, int max)
         {
-            var key = i < images.Images.Keys.Count ? images.Images.Keys[i] : null;
-            row.TreeImages.Add(string.IsNullOrEmpty(key) ? "#" + i.ToString(CultureInfo.InvariantCulture) : key);
-            row.Previews.Add(Thumbnail(images.Images[i]) ?? "");
+            if (images == null || images.Images.Count == 0) return (null, null);
+            var names = new List<string>();
+            var pictures = new List<string>();
+            var keys = images.Images.Keys;
+            for (int i = 0; i < Math.Min(images.Images.Count, max); i++)
+            {
+                names.Add(ImageChoice(i < keys.Count ? keys[i] ?? "" : "", i));
+                pictures.Add(Thumbnail(images.Images[i]) ?? "");
+            }
+            return (names, pictures);
         }
     }
 
@@ -132,6 +139,8 @@ public sealed partial class DesignSurface
             index(-1);
             key("");
         }
+        else if (choice == "#-2") index(-2);
+        else if (choice.StartsWith("##", StringComparison.Ordinal)) key(choice[1..]);
         else if (choice.StartsWith('#') && int.TryParse(choice.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out var i)) index(i);
         else key(choice);
     }

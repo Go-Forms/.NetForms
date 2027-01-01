@@ -10,11 +10,13 @@
          assemblies and native libraries flow to the application, its MSBuild logic (XAML compilation,
          ApplicationIcon as an AvaloniaResource) does not. -->
     <PackageReference Include="Avalonia" PrivateAssets="build;buildTransitive;analyzers;contentfiles" />
-    <PackageReference Include="Avalonia.Desktop" PrivateAssets="build;buildTransitive;analyzers;contentfiles" />
     <PackageReference Include="Avalonia.Skia" PrivateAssets="build;buildTransitive;analyzers;contentfiles" />
     <PackageReference Include="SkiaSharp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../NetForms.Platform/NetForms.Platform.csproj" />
+    <Compile Remove="AvaloniaPlatform.cs;AvaloniaWindow.cs;AvaloniaTrayIcon.cs;NetFormsApp.cs" />
+    <InternalsVisibleTo Include="NetForms.Platform.Avalonia.Desktop" />
+    <InternalsVisibleTo Include="NetForms.Tests" />
   </ItemGroup>
 </Project>

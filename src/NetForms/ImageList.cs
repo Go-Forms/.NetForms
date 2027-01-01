@@ -249,7 +249,7 @@ public sealed class ImageList : Component
             return true;
         }
 
-        public void AddRange(Image[] images)
+        public void AddRange(params Image[] images)
         {
             ArgumentNullException.ThrowIfNull(images);
             foreach (var image in images) Add(image);
@@ -321,8 +321,8 @@ public sealed class ImageList : Component
 
         public void CopyTo(Image[] array, int arrayIndex) => _images.CopyTo(array, arrayIndex);
 
-        public IEnumerator<Image> GetEnumerator() => _images.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _images.GetEnumerator();
+        IEnumerator<Image> IEnumerable<Image>.GetEnumerator() => _images.GetEnumerator();
+        public IEnumerator GetEnumerator() => _images.GetEnumerator();
 
         bool IList.IsFixedSize => false;
         bool ICollection.IsSynchronized => false;

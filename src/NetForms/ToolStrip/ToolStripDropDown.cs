@@ -13,7 +13,7 @@ public enum ToolStripDropDownDirection
     BelowRight = 3,
     Left = 4,
     Right = 5,
-    Default = 6,
+    Default = 7,
 }
 
 public enum ToolStripDropDownCloseReason
@@ -48,7 +48,7 @@ public class ToolStripDropDownClosedEventArgs : EventArgs
 /// this control fills it (without docking: its Dock stays None, as in WinForms) and keeps the whole
 /// ToolStrip machinery (items, layout, renderer).
 /// </summary>
-public class ToolStripDropDown : ToolStrip
+public partial class ToolStripDropDown : ToolStrip
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -155,6 +155,11 @@ public class ToolStripDropDown : ToolStrip
         GripStyle = ToolStripGripStyle.Hidden;
         CanOverflow = false;
         LayoutStyle = ToolStripLayoutStyle.Flow;
+        if (LayoutSettings is FlowLayoutSettings flow)
+        {
+            flow.FlowDirection = FlowDirection.TopDown;
+            flow.WrapContents = false;
+        }
         // The drop-down fills its window, but not through Dock: in WinForms the drop-down IS the
         // window and its Dock stays None, which is what the designer must read (and not write).
         _host = new DropDownHost(this);
@@ -163,9 +168,34 @@ public class ToolStripDropDown : ToolStrip
 
     protected override Size DefaultSize => new Size(100, 25);
 
+    // Construction changes layout and grip settings before a drop-down has a
+    // host. Its default bounds survive until the first actual menu layout.
+    internal override bool LayoutAutoSize => _host != null && base.LayoutAutoSize;
+
+    protected override LayoutSettings? CreateLayoutSettings(ToolStripLayoutStyle style)
+        => base.CreateLayoutSettings(style);
+
+    protected internal override Size MaxItemSize
+    {
+        get
+        {
+            Size available = Screen.GetWorkingArea(LastScreenLocation ?? Point.Empty).Size;
+            return new Size(Math.Max(0, available.Width - Padding.Horizontal), Math.Max(0, available.Height - Padding.Vertical));
+        }
+    }
+
+    [Browsable(false)]
+    public override ToolStripTextDirection TextDirection { get => base.TextDirection; set => base.TextDirection = value; }
+
+    protected virtual bool TopMost => true;
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool TopLevel { get; set; } = true;
+
     protected override DockStyle DefaultDock => DockStyle.None;
 
-    protected override Padding DefaultPadding => new Padding(1);
+    protected override Padding DefaultPadding => new Padding(1, 2, 1, 2);
 
     [Category("Appearance")]
     [Description("Specifies the background color of the ToolStrip.")]
@@ -204,13 +234,32 @@ public class ToolStripDropDown : ToolStrip
     [Description("Indicates whether the opacity of the control can be adjusted.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool AllowTransparency { get; set; }
+    public bool AllowTransparency
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (!value) Opacity = 1d;
+        }
+    }
 
     [Category("Window Style")]
     [Description("The opacity percentage of the control.")]
     [DefaultValue(1D)]
     [Browsable(false)]
-    public double Opacity { get; set; } = 1.0;
+    [TypeConverter(typeof(OpacityConverter))]
+    public double Opacity
+    {
+        get;
+        set
+        {
+            field = Math.Clamp(value, 0, 1);
+            if (field < 1d) AllowTransparency = true;
+            if (_host != null) _host.Opacity = field;
+        }
+    } = 1d;
 
     public bool DropShadowEnabled { get; set; } = true;
 
@@ -276,15 +325,17 @@ public class ToolStripDropDown : ToolStrip
 
     // --- show / close ----------------------------------------------------------------------
 
-    protected override void SetVisibleCore(bool value)
+    protected override void SetVisibleCore(bool visible)
     {
-        if (value) Show();
+        if (visible) Show();
         else Close();
     }
 
-    public void Show() => ShowCore(null, LastScreenLocation ?? Point.Empty);
+    public new void Show() => ShowCore(null, LastScreenLocation ?? Point.Empty);
 
     public void Show(Point screenLocation) => ShowCore(null, screenLocation);
+
+    public void Show(Point position, ToolStripDropDownDirection direction) => ShowCore(null, position, direction);
 
     public void Show(int x, int y) => ShowCore(null, new Point(x, y));
 
@@ -305,6 +356,7 @@ public class ToolStripDropDown : ToolStrip
 
     private void ShowCore(Control? anchor, Point screenLocation, ToolStripDropDownDirection direction = ToolStripDropDownDirection.Default)
     {
+        if (!Enum.IsDefined(direction)) throw new InvalidEnumArgumentException(nameof(direction), (int)direction, typeof(ToolStripDropDownDirection));
         var opening = new CancelEventArgs();
         OnOpening(opening);
         if (opening.Cancel) return;
@@ -316,12 +368,15 @@ public class ToolStripDropDown : ToolStrip
         screenLocation = ClampToScreen(screenLocation, size);
         LastScreenLocation = screenLocation;
 
-        var anchorControl = anchor ?? _ownerItem?.Owner ?? (Control?)Form.ActiveForm;
+        var anchorControl = anchor ?? _ownerItem?.GetCurrentParent() ?? (Control?)Form.ActiveForm;
         if (anchorControl == null) return;
 
+        _host.TopMost = TopLevel && TopMost;
+        _host.Opacity = Opacity;
         ToolStripManager.RegisterOpenDropDown(this);
         _host.ShowAt(anchorControl, screenLocation, size);
         PerformLayout();
+        if (_ownerItem?.Owner is MenuStrip menu) menu.SetMenuActive(true);
         OnOpened(EventArgs.Empty);
         (_ownerItem as ToolStripDropDownItem)?.RaiseDropDownOpened();
     }
@@ -368,11 +423,17 @@ public class ToolStripDropDown : ToolStrip
         {
             _closing = false;
         }
+        NotifyClosed(reason);
+    }
+
+    private void NotifyClosed(ToolStripDropDownCloseReason reason)
+    {
         OnClosed(new ToolStripDropDownClosedEventArgs(reason));
         if (_ownerItem is ToolStripDropDownItem owner)
         {
             owner.RaiseDropDownClosed();
             owner.Invalidate();
+            if (owner.Owner is MenuStrip menu) menu.SetMenuActive(false);
         }
     }
 
@@ -422,7 +483,7 @@ public class ToolStripDropDown : ToolStrip
         base.HandleItemClick(item);
         (_ownerItem as ToolStripDropDownItem)?.RaiseDropDownItemClicked(item);
         // A leaf item closes the whole menu; a submenu parent keeps it open.
-        if (_autoClose && item is not ToolStripDropDownItem { HasDropDownItems: true })
+        if (_autoClose && item.DismissWhenClicked && item is not ToolStripDropDownItem { HasDropDownItems: true })
         {
             CloseChain(ToolStripDropDownCloseReason.ItemClicked);
         }
@@ -431,7 +492,7 @@ public class ToolStripDropDown : ToolStrip
     /// <summary>True when a click at this point in the owner form lands on the item that opened us.</summary>
     internal bool IsClickOnOwnerItem(Point ownerFormPoint)
     {
-        if (_ownerItem?.Owner is not ToolStrip strip || strip is ToolStripDropDown) return false;
+        if (_ownerItem?.GetCurrentParent() is not ToolStrip strip || strip is ToolStripDropDown) return false;
         var local = strip.PointFromForm(ownerFormPoint);
         return _ownerItem.Bounds.Contains(local);
     }
@@ -457,8 +518,11 @@ public class ToolStripDropDown : ToolStrip
             _dropDown = dropDown;
             Dismissed += (_, _) =>
             {
+                if (_dropDown._closing) return;
                 ToolStripManager.UnregisterOpenDropDown(_dropDown);
                 _dropDown.CloseChildDropDowns(ToolStripDropDownCloseReason.AppClicked);
+                _dropDown.SelectItem(null);
+                _dropDown.NotifyClosed(ToolStripDropDownCloseReason.AppClicked);
             };
         }
 
@@ -711,9 +775,8 @@ public class ToolStripDropDown : ToolStrip
 
 /// <summary>
 /// The vertical menu a <see cref="ToolStripMenuItem"/> drops down: one item per row, full width, with
-/// the check/image column down the left. WinForms folds the image margin into the drop-down's Padding;
-/// we let items span the full width and draw the margin under them, which lays out the same but keeps
-/// item bounds intuitive (docs/PLAN.md).
+/// a shared leading check/image column and space reserved for shortcuts and submenu arrows.
+/// The display rectangle excludes the image column, but item hit testing includes it.
 /// </summary>
 public class ToolStripDropDownMenu : ToolStripDropDown
 {
@@ -736,7 +799,12 @@ public class ToolStripDropDownMenu : ToolStripDropDown
         IsAutoGenerated = isAutoGenerated;
     }
 
-    protected override Padding DefaultPadding => new Padding(1, 2, 1, 2);
+    private Padding? _menuPadding;
+    private Size _menuItemSize;
+
+    protected override Padding DefaultPadding => _menuPadding ?? new Padding(8, 2, 1, 2);
+
+    internal Size MenuItemSize => _menuItemSize;
 
     [Category("Appearance")]
     [Description("Specifies whether the image margin will be shown.")]
@@ -780,8 +848,8 @@ public class ToolStripDropDownMenu : ToolStripDropDown
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
     public override ToolStripLayoutStyle LayoutStyle
     {
-        get => ToolStripLayoutStyle.Flow;
-        set { }
+        get => base.LayoutStyle;
+        set => base.LayoutStyle = value;
     }
 
     protected internal override ToolStripItem CreateDefaultItem(string? text, Image? image, EventHandler? onClick)
@@ -790,11 +858,17 @@ public class ToolStripDropDownMenu : ToolStripDropDown
         return new ToolStripMenuItem(text, image, onClick);
     }
 
-    private protected override void LayoutItems()
+    protected internal override Size MaxItemSize => DisplayRectangle.Size;
+
+    protected override void SetDisplayedItems()
     {
-        var display = DisplayRectangle;
-        int y = display.Top;
-        foreach (var item in Items)
+        bool rtl = RightToLeft == RightToLeft.Yes;
+        _menuPadding = rtl ? new Padding(1, 2, ImageMarginWidth + 9, 2) : new Padding(ImageMarginWidth + 8, 2, 1, 2);
+        Padding = _menuPadding.Value;
+        var preferred = MeasureMenu();
+        int width = AutoSize ? preferred.Width : Width;
+        int y = Padding.Top;
+        foreach (ToolStripItem item in Items)
         {
             if (!item.Available)
             {
@@ -802,27 +876,43 @@ public class ToolStripDropDownMenu : ToolStripDropDown
                 continue;
             }
             var margin = item.Margin;
-            var pref = item.GetPreferredSize(new Size(display.Width, 0));
+            var pref = item.GetPreferredSize(new Size(width, 0));
+            int inset = item is ToolStripSeparator ? 2 : 0;
+            int itemWidth = item is ToolStripSeparator ? width - 4 : width - 1;
             y += margin.Top;
-            item.SetBounds(new Rectangle(display.Left + margin.Left, y, Math.Max(0, display.Width - margin.Horizontal), pref.Height));
+            item.SetBounds(new Rectangle(inset + margin.Left, y, Math.Max(0, itemWidth - margin.Horizontal), pref.Height));
             item.Placement = ToolStripItemPlacement.Main;
             AddDisplayedItem(item);
             y += pref.Height + margin.Bottom;
         }
     }
 
-    public override Size GetPreferredSize(Size proposedSize)
+    public override Size GetPreferredSize(Size proposedSize) => MeasureMenu();
+
+    private Size MeasureMenu()
     {
-        int width = 0, height = 0;
-        foreach (var item in Items)
+        _menuItemSize = Size.Empty;
+        int menuWidth = ImageMarginWidth + ToolStripMenuItem.MenuFrameWidth;
+        int rowHeight = 0, rows = 0, otherWidth = 0, otherHeight = 0;
+        foreach (ToolStripItem item in Items)
         {
             if (!item.Available) continue;
             var pref = item.GetPreferredSize(Size.Empty);
-            width = Math.Max(width, pref.Width + item.Margin.Horizontal);
-            height += pref.Height + item.Margin.Vertical;
+            if (item is ToolStripMenuItem { AutoSize: true })
+            {
+                menuWidth = Math.Max(menuWidth, pref.Width + item.Margin.Horizontal);
+                rowHeight = Math.Max(rowHeight, pref.Height);
+                rows++;
+            }
+            else
+            {
+                otherWidth = Math.Max(otherWidth, pref.Width + item.Margin.Horizontal);
+                otherHeight += pref.Height;
+            }
+            otherHeight += item.Margin.Vertical;
         }
-        var padding = Padding;
-        return new Size(Math.Max(width + padding.Horizontal, 32), height + padding.Vertical);
+        _menuItemSize = new Size(menuWidth, rowHeight);
+        return new Size(Math.Max(menuWidth, otherWidth) + 1, rows * rowHeight + otherHeight + Padding.Vertical);
     }
 
     protected override void OnPaintBackground(PaintEventArgs e)
@@ -831,7 +921,8 @@ public class ToolStripDropDownMenu : ToolStripDropDown
         if (ImageMarginWidth > 0)
         {
             var display = DisplayRectangle;
-            var bounds = new Rectangle(display.Left, display.Top, ImageMarginWidth, display.Height);
+            int x = RightToLeft == RightToLeft.Yes ? Width - ImageMarginWidth - 1 : 0;
+            var bounds = new Rectangle(x, display.Top, ImageMarginWidth, display.Height);
             Renderer.DrawImageMargin(new ToolStripRenderEventArgs(e.Graphics, this, bounds, BackColor));
         }
     }
@@ -851,13 +942,20 @@ public class ToolStripOverflow : ToolStripDropDown
     /// <summary>The overflow shows items that belong to the strip; it never takes ownership of them.</summary>
     internal void SetItems(IReadOnlyList<ToolStripItem> items)
     {
+        // Moving a hosted control between strips triggers layout immediately. Only expose
+        // the new list to that layout, so a returning control keeps its new strip bounds.
+        var previous = _borrowed.ToArray();
         _borrowed.Clear();
         _borrowed.AddRange(items);
+        foreach (var old in previous)
+            if (old.GetCurrentParent() == this && !_borrowed.Contains(old)) SetItemParent(old, old.Owner);
+        foreach (var item in _borrowed) SetItemParent(item, this);
+        ItemsChanged();
     }
 
     internal bool HasItems => _borrowed.Count > 0;
 
-    private protected override void LayoutItems()
+    protected override void SetDisplayedItems()
     {
         var display = DisplayRectangle;
         int y = display.Top;
@@ -865,13 +963,13 @@ public class ToolStripOverflow : ToolStripDropDown
         {
             if (!item.Available) continue;
             var pref = item.GetPreferredSize(new Size(display.Width, 0));
-            item.SetBounds(new Rectangle(display.Left, y, display.Width, pref.Height));
+            item.SetBounds(new Rectangle(display.Left, y, Math.Max(display.Width, pref.Width), pref.Height));
             AddDisplayedItem(item);
             y += pref.Height;
         }
     }
 
-    public override Size GetPreferredSize(Size proposedSize)
+    public override Size GetPreferredSize(Size constrainingSize)
     {
         int width = 0, height = 0;
         foreach (var item in _borrowed)

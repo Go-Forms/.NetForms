@@ -10,26 +10,42 @@ public abstract partial class Image
 {
     public delegate bool GetThumbnailImageAbort();
 
-    /// <summary>NetForms keeps every image as 32-bit ARGB (decoded formats are converted on load).</summary>
-    public PixelFormat PixelFormat => PixelFormat.Format32bppArgb;
+    /// <summary>Logical format of the image. Indexed formats also retain their pixel indices.</summary>
+    public PixelFormat PixelFormat { get; internal set; } = PixelFormat.Format32bppArgb;
 
     public ImageFormat RawFormat { get; internal set; } = ImageFormat.MemoryBmp;
 
-    public SizeF PhysicalDimension => new(Width, Height);
+    public SizeF PhysicalDimension => this is Metafile metafile
+        ? new SizeF(metafile.GetMetafileHeader().Frame.Width * 2540f / HorizontalResolution,
+            metafile.GetMetafileHeader().Frame.Height * 2540f / VerticalResolution)
+        : new(Width, Height);
 
-    public int Flags => 0x00000002; // ImageFlagsHasAlpha
+    public int Flags { get; internal set; } = (int)ImageFlags.HasAlpha;
 
     public RectangleF GetBounds(ref GraphicsUnit pageUnit)
     {
         pageUnit = GraphicsUnit.Pixel;
-        return new RectangleF(0, 0, Width, Height);
+        return this is Metafile metafile ? metafile.GetMetafileHeader().Frame : new RectangleF(0, 0, Width, Height);
     }
 
-    public static Image FromFile(string filename, bool useEmbeddedColorManagement) => FromFile(filename);
+    public static Image FromFile(string filename, bool useEmbeddedColorManagement)
+    {
+        ArgumentNullException.ThrowIfNull(filename);
+        var path = WindowsPath.ForReading(filename);
+        if (!File.Exists(path)) throw new FileNotFoundException(filename, filename);
+        using var stream = File.OpenRead(path);
+        return FromStream(stream, useEmbeddedColorManagement);
+    }
 
-    public static Image FromStream(Stream stream, bool useEmbeddedColorManagement) => FromStream(stream);
+    public static Image FromStream(Stream stream, bool useEmbeddedColorManagement) =>
+        FromStream(stream, useEmbeddedColorManagement, true);
 
-    public static Image FromStream(Stream stream, bool useEmbeddedColorManagement, bool validateImageData) => FromStream(stream);
+    public static Image FromStream(Stream stream, bool useEmbeddedColorManagement, bool validateImageData)
+    {
+        byte[] bytes = Bitmap.ReadRemaining(stream);
+        return MetafileRecords.Recognizes(bytes) ? new Metafile(bytes)
+            : new Bitmap(bytes, useEmbeddedColorManagement, validateImageData);
+    }
 
     public static int GetPixelFormatSize(PixelFormat pixfmt) => ((int)pixfmt >> 8) & 0xFF;
 
@@ -52,6 +68,8 @@ public abstract partial class Image
     {
         var src = SkBitmap ?? throw new ObjectDisposedException(nameof(Image));
         int value = (int)rotateFlipType;
+        if ((uint)value > 7) throw new ArgumentException("Invalid rotation or reflection.");
+        if (value == 0) return;
         int turns = value & 3;
         bool flipX = (value & 4) != 0;
         int w = src.Width, h = src.Height;
@@ -61,11 +79,21 @@ public abstract partial class Image
         {
             canvas.Clear(SKColors.Transparent);
             canvas.Translate(nw / 2f, nh / 2f);
-            canvas.RotateDegrees(90 * turns);
             if (flipX) canvas.Scale(-1, 1);
+            canvas.RotateDegrees(90 * turns);
             canvas.Translate(-w / 2f, -h / 2f);
             canvas.DrawBitmap(src, 0, 0);
         }
+        RotateIndices(w, h, turns, flipX);
+        if (turns % 2 != 0)
+            (HorizontalResolution, VerticalResolution) = (VerticalResolution, HorizontalResolution);
+        if (Frames != null)
+        {
+            ImageAnimator.Forget(this);
+            Frames = null;
+            ActiveFrame = 0;
+        }
+        RawFormat = ImageFormat.MemoryBmp;
         SkBitmap = dst;
         src.Dispose();
     }

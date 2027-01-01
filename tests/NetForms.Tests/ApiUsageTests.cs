@@ -60,7 +60,8 @@ public class ApiUsageTests
         var compilation = CSharpCompilation.Create("keys", references: files.Select(f => MetadataReference.CreateFromFile(f)));
         var symbol = compilation.GetTypeByMetadataName(typeName)!;
         var byRoslyn = symbol.GetMembers().Where(m =>
-                m.DeclaredAccessibility is Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal
+                m.DeclaredAccessibility is Microsoft.CodeAnalysis.Accessibility.Public or Microsoft.CodeAnalysis.Accessibility.Protected
+                    or Microsoft.CodeAnalysis.Accessibility.ProtectedOrInternal
                 && m is not INamedTypeSymbol
                 && m is not IMethodSymbol { MethodKind: MethodKind.PropertyGet or MethodKind.PropertySet or MethodKind.EventAdd or MethodKind.EventRemove })
             .Select(ApiUsage.Key).ToHashSet();
@@ -195,6 +196,51 @@ public class ApiUsageTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ScanAssignsNestedSourcesToTheClosestProjectAndSkipsBuildOutputs()
+    {
+        var root = Directory.CreateTempSubdirectory("netforms-projects-");
+        try
+        {
+            Write(root.FullName, "Repo/App.csproj", "<Project />");
+            Write(root.FullName, "Repo/Program.cs", "class App : System.Windows.Forms.Form { }");
+            Write(root.FullName, "Repo/Library/Controls.csproj", "<Project />");
+            Write(root.FullName, "Repo/Library/Widgets/Button.cs", "class MyButton : System.Windows.Forms.Button { }");
+            Write(root.FullName, "Repo/Library/bin/Ignore.cs", "class Ignore : System.Windows.Forms.Panel { }");
+            Write(root.FullName, "Repo/obj/Other.cs", "class Other : System.Windows.Forms.Label { }");
+            var sets = new List<string>();
+            var scan = ApiUsage.Scan(root.FullName.Replace('\\', '/'), Pack, (_, _) => false,
+                (_, compilation) => sets.Add($"{compilation.AssemblyName}/{Path.GetFileName(Assert.Single(compilation.SyntaxTrees).FilePath)}"));
+            Assert.Equal(2, scan.Projects);
+            Assert.Equal(new[] { "App/Program.cs", "Controls/Button.cs" }, sets);
+            Assert.True(scan.References >= 2);
+            string report = ApiUsage.Markdown(scan, (_, _) => "missing");
+            Assert.Contains("All resolved references", report);
+            Assert.DoesNotContain("## By member", report);
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public void SourceComparisonOnlyReportsErrorsAddedByTheReplacement()
+    {
+        string repo = Path.GetFullPath("Example");
+        var file = CSharpSyntaxTree.ParseText("class A { void Run() { Unknown(); Before(); } }", path: Path.Combine(repo, "Code", "A.cs"));
+        var references = new[] { MetadataReference.CreateFromFile(typeof(object).Assembly.Location) };
+        var compilation = CSharpCompilation.Create("Example", [file], references,
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+        var replacement = compilation.ReplaceSyntaxTree(file, CSharpSyntaxTree.ParseText(
+            "class A { void Run() { Unknown(); Changed(); } }", path: file.FilePath));
+        var result = SourceComparison.Compare(repo, compilation, replacement);
+        Assert.Equal(2, result.ReferenceErrors);
+        Assert.Equal(2, result.ImplementationErrors);
+        var issue = Assert.Single(result.Additional);
+        Assert.Equal("Code/A.cs", issue.File);
+        Assert.Equal("CS0103", issue.Code);
+        Assert.Contains("Changed", issue.Message);
+        Assert.Empty(SourceComparison.Compare(repo, compilation, compilation).Additional);
     }
 
     private static void Write(string root, string path, string text)

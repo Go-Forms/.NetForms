@@ -21,6 +21,9 @@ jobs:
           dotnet-version: 10.0.x
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
+      - name: Check .NET 10 API compatibility and documentation counts
+        run: dotnet run --project tools/NetForms.ApiDiff -c Release --no-build -- --extended --check --summary docs/api/coverage.json
+      - run: git diff --exit-code -- docs/api/coverage.json
 
       # Windows only: the oracles. The shared scenarios, the design-time metadata and what the designer
       # serializes are taken from the real System.Windows.Forms, and the test suite diffs NetForms

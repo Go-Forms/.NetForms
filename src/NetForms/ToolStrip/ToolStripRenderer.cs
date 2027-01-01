@@ -12,8 +12,8 @@ public enum ToolStripGripStyle
 
 public enum ToolStripGripDisplayStyle
 {
-    Vertical = 0,
-    Horizontal = 1,
+    Horizontal = 0,
+    Vertical = 1,
 }
 
 public enum ToolStripLayoutStyle
@@ -104,6 +104,7 @@ public class ToolStripItemTextRenderEventArgs : ToolStripItemRenderEventArgs
         TextColor = textColor;
         TextFont = textFont;
         TextFormat = format;
+        TextDirection = item.TextDirection;
         TextAlign = ContentAlignment.MiddleCenter;
     }
 
@@ -190,6 +191,14 @@ public class ToolStripSeparatorRenderEventArgs : ToolStripItemRenderEventArgs
     public bool Vertical { get; }
 }
 
+public delegate void ToolStripArrowRenderEventHandler(object? sender, ToolStripArrowRenderEventArgs e);
+public delegate void ToolStripGripRenderEventHandler(object? sender, ToolStripGripRenderEventArgs e);
+public delegate void ToolStripItemImageRenderEventHandler(object? sender, ToolStripItemImageRenderEventArgs e);
+public delegate void ToolStripItemRenderEventHandler(object? sender, ToolStripItemRenderEventArgs e);
+public delegate void ToolStripItemTextRenderEventHandler(object? sender, ToolStripItemTextRenderEventArgs e);
+public delegate void ToolStripRenderEventHandler(object? sender, ToolStripRenderEventArgs e);
+public delegate void ToolStripSeparatorRenderEventHandler(object? sender, ToolStripSeparatorRenderEventArgs e);
+
 // --- the renderer --------------------------------------------------------------------
 
 /// <summary>
@@ -201,37 +210,171 @@ public abstract class ToolStripRenderer
 {
     protected ToolStripRenderer() { }
 
+    protected internal virtual void Initialize(ToolStrip toolStrip) { }
+    protected internal virtual void InitializeItem(ToolStripItem item) { }
+    protected internal virtual void InitializePanel(ToolStripPanel toolStripPanel) { }
+    protected internal virtual void InitializeContentPanel(ToolStripContentPanel contentPanel) { }
+
+    protected static int Offset2X = 2;
+    protected static int Offset2Y = 2;
+
+    protected static void ScaleArrowOffsetsIfNeeded() => ScaleArrowOffsetsIfNeeded(96);
+
+    protected static void ScaleArrowOffsetsIfNeeded(int dpi)
+    {
+        Offset2X = Offset2Y = Math.Max(1, (int)Math.Round(dpi / 48d));
+    }
+
+    public event ToolStripRenderEventHandler? RenderToolStripBackground;
+    public event ToolStripRenderEventHandler? RenderToolStripBorder;
+    public event ToolStripGripRenderEventHandler? RenderGrip;
+    public event ToolStripRenderEventHandler? RenderImageMargin;
+    public event ToolStripRenderEventHandler? RenderStatusStripSizingGrip;
+    public event ToolStripItemRenderEventHandler? RenderButtonBackground;
+    public event ToolStripItemRenderEventHandler? RenderDropDownButtonBackground;
+    public event ToolStripItemRenderEventHandler? RenderSplitButtonBackground;
+    public event ToolStripItemRenderEventHandler? RenderLabelBackground;
+    public event ToolStripItemRenderEventHandler? RenderMenuItemBackground;
+    public event ToolStripItemRenderEventHandler? RenderOverflowButtonBackground;
+    public event ToolStripItemRenderEventHandler? RenderItemBackground;
+    public event ToolStripItemRenderEventHandler? RenderToolStripStatusLabelBackground;
+    public event ToolStripSeparatorRenderEventHandler? RenderSeparator;
+    public event ToolStripItemTextRenderEventHandler? RenderItemText;
+    public event ToolStripItemImageRenderEventHandler? RenderItemImage;
+    public event ToolStripItemImageRenderEventHandler? RenderItemCheck;
+    public event ToolStripArrowRenderEventHandler? RenderArrow;
+
     // --- strip -----------------------------------------------------------------------
 
-    public void DrawToolStripBackground(ToolStripRenderEventArgs e) => OnRenderToolStripBackground(e);
-    public void DrawToolStripBorder(ToolStripRenderEventArgs e) => OnRenderToolStripBorder(e);
-    public void DrawGrip(ToolStripGripRenderEventArgs e) => OnRenderGrip(e);
-    public void DrawImageMargin(ToolStripRenderEventArgs e) => OnRenderImageMargin(e);
-    public void DrawStatusStripSizingGrip(ToolStripRenderEventArgs e) => OnRenderStatusStripSizingGrip(e);
-    public void DrawToolStripPanelBackground(ToolStripPanelRenderEventArgs e) => OnRenderToolStripPanelBackground(e);
-    public void DrawToolStripContentPanelBackground(ToolStripContentPanelRenderEventArgs e) => OnRenderToolStripContentPanelBackground(e);
+    public void DrawToolStripBackground(ToolStripRenderEventArgs e)
+    {
+        OnRenderToolStripBackground(e);
+        RenderToolStripBackground?.Invoke(this, e);
+    }
+
+    public void DrawToolStripBorder(ToolStripRenderEventArgs e)
+    {
+        OnRenderToolStripBorder(e);
+        RenderToolStripBorder?.Invoke(this, e);
+    }
+
+    public void DrawGrip(ToolStripGripRenderEventArgs e)
+    {
+        OnRenderGrip(e);
+        RenderGrip?.Invoke(this, e);
+    }
+
+    public void DrawImageMargin(ToolStripRenderEventArgs e)
+    {
+        OnRenderImageMargin(e);
+        RenderImageMargin?.Invoke(this, e);
+    }
+
+    public void DrawStatusStripSizingGrip(ToolStripRenderEventArgs e)
+    {
+        OnRenderStatusStripSizingGrip(e);
+        RenderStatusStripSizingGrip?.Invoke(this, e);
+    }
+
+    public void DrawToolStripPanelBackground(ToolStripPanelRenderEventArgs e)
+    {
+        OnRenderToolStripPanelBackground(e);
+        RenderToolStripPanelBackground?.Invoke(this, e);
+    }
+
+    public void DrawToolStripContentPanelBackground(ToolStripContentPanelRenderEventArgs e)
+    {
+        OnRenderToolStripContentPanelBackground(e);
+        RenderToolStripContentPanelBackground?.Invoke(this, e);
+    }
+
 
     public event ToolStripPanelRenderEventHandler? RenderToolStripPanelBackground;
     public event ToolStripContentPanelRenderEventHandler? RenderToolStripContentPanelBackground;
 
     // --- item backgrounds -------------------------------------------------------------
 
-    public void DrawButtonBackground(ToolStripItemRenderEventArgs e) => OnRenderButtonBackground(e);
-    public void DrawDropDownButtonBackground(ToolStripItemRenderEventArgs e) => OnRenderDropDownButtonBackground(e);
-    public void DrawSplitButton(ToolStripItemRenderEventArgs e) => OnRenderSplitButtonBackground(e);
-    public void DrawLabelBackground(ToolStripItemRenderEventArgs e) => OnRenderLabelBackground(e);
-    public void DrawMenuItemBackground(ToolStripItemRenderEventArgs e) => OnRenderMenuItemBackground(e);
-    public void DrawOverflowButtonBackground(ToolStripItemRenderEventArgs e) => OnRenderOverflowButtonBackground(e);
-    public void DrawItemBackground(ToolStripItemRenderEventArgs e) => OnRenderItemBackground(e);
-    public void DrawToolStripStatusLabelBackground(ToolStripItemRenderEventArgs e) => OnRenderToolStripStatusLabelBackground(e);
-    public void DrawSeparator(ToolStripSeparatorRenderEventArgs e) => OnRenderSeparator(e);
+    public void DrawButtonBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderButtonBackground(e);
+        RenderButtonBackground?.Invoke(this, e);
+    }
+
+    public void DrawDropDownButtonBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderDropDownButtonBackground(e);
+        RenderDropDownButtonBackground?.Invoke(this, e);
+    }
+
+    public void DrawSplitButton(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderSplitButtonBackground(e);
+        RenderSplitButtonBackground?.Invoke(this, e);
+    }
+
+    public void DrawLabelBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderLabelBackground(e);
+        RenderLabelBackground?.Invoke(this, e);
+    }
+
+    public void DrawMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderMenuItemBackground(e);
+        RenderMenuItemBackground?.Invoke(this, e);
+    }
+
+    public void DrawOverflowButtonBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderOverflowButtonBackground(e);
+        RenderOverflowButtonBackground?.Invoke(this, e);
+    }
+
+    public void DrawItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderItemBackground(e);
+        RenderItemBackground?.Invoke(this, e);
+    }
+
+    public void DrawToolStripStatusLabelBackground(ToolStripItemRenderEventArgs e)
+    {
+        OnRenderToolStripStatusLabelBackground(e);
+        RenderToolStripStatusLabelBackground?.Invoke(this, e);
+    }
+
+    public void DrawSeparator(ToolStripSeparatorRenderEventArgs e)
+    {
+        OnRenderSeparator(e);
+        RenderSeparator?.Invoke(this, e);
+    }
+
 
     // --- item content -----------------------------------------------------------------
 
-    public void DrawItemText(ToolStripItemTextRenderEventArgs e) => OnRenderItemText(e);
-    public void DrawItemImage(ToolStripItemImageRenderEventArgs e) => OnRenderItemImage(e);
-    public void DrawItemCheck(ToolStripItemImageRenderEventArgs e) => OnRenderItemCheck(e);
-    public void DrawArrow(ToolStripArrowRenderEventArgs e) => OnRenderArrow(e);
+    public void DrawItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        OnRenderItemText(e);
+        RenderItemText?.Invoke(this, e);
+    }
+
+    public void DrawItemImage(ToolStripItemImageRenderEventArgs e)
+    {
+        OnRenderItemImage(e);
+        RenderItemImage?.Invoke(this, e);
+    }
+
+    public void DrawItemCheck(ToolStripItemImageRenderEventArgs e)
+    {
+        OnRenderItemCheck(e);
+        RenderItemCheck?.Invoke(this, e);
+    }
+
+    public void DrawArrow(ToolStripArrowRenderEventArgs e)
+    {
+        OnRenderArrow(e);
+        RenderArrow?.Invoke(this, e);
+    }
+
 
     // --- overridables ------------------------------------------------------------------
 
@@ -240,8 +383,8 @@ public abstract class ToolStripRenderer
     protected virtual void OnRenderGrip(ToolStripGripRenderEventArgs e) { }
     protected virtual void OnRenderImageMargin(ToolStripRenderEventArgs e) { }
     protected virtual void OnRenderStatusStripSizingGrip(ToolStripRenderEventArgs e) { }
-    protected virtual void OnRenderToolStripPanelBackground(ToolStripPanelRenderEventArgs e) => RenderToolStripPanelBackground?.Invoke(this, e);
-    protected virtual void OnRenderToolStripContentPanelBackground(ToolStripContentPanelRenderEventArgs e) => RenderToolStripContentPanelBackground?.Invoke(this, e);
+    protected virtual void OnRenderToolStripPanelBackground(ToolStripPanelRenderEventArgs e) { }
+    protected virtual void OnRenderToolStripContentPanelBackground(ToolStripContentPanelRenderEventArgs e) { }
     protected virtual void OnRenderButtonBackground(ToolStripItemRenderEventArgs e) { }
     protected virtual void OnRenderDropDownButtonBackground(ToolStripItemRenderEventArgs e) { }
     protected virtual void OnRenderSplitButtonBackground(ToolStripItemRenderEventArgs e) { }
@@ -257,21 +400,41 @@ public abstract class ToolStripRenderer
     {
         if (string.IsNullOrEmpty(e.Text)) return;
         var flags = e.TextFormat;
-        if (e.Item.Owner is ToolStrip strip && !strip.ShowKeyboardCuesInternal) flags |= TextFormatFlags.HidePrefix;
-        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, e.TextColor, flags);
+        if (!e.Item.ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
+        if (e.Item.RightToLeft == RightToLeft.Yes) flags |= TextFormatFlags.RightToLeft;
+        var bounds = e.TextRectangle;
+        if (e.TextDirection is ToolStripTextDirection.Vertical90 or ToolStripTextDirection.Vertical270)
+        {
+            var state = e.Graphics.Save();
+            try
+            {
+                bool clockwise = e.TextDirection == ToolStripTextDirection.Vertical90;
+                e.Graphics.TranslateTransform(clockwise ? bounds.Right : bounds.Left, clockwise ? bounds.Top : bounds.Bottom);
+                e.Graphics.RotateTransform(clockwise ? 90 : -90);
+                TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, new Rectangle(0, 0, bounds.Height, bounds.Width), e.TextColor, flags);
+            }
+            finally { e.Graphics.Restore(state); }
+        }
+        else TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, bounds, e.TextColor, flags);
     }
 
     protected virtual void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
     {
         var image = e.Image;
         if (image == null || e.ImageRectangle.Width <= 0 || e.ImageRectangle.Height <= 0) return;
-        if (!e.Item.Enabled)
+        using var disabled = e.Item.Enabled ? null : CreateDisabledImage(image);
+        if (e.Item.RightToLeftAutoMirrorImage && e.Item.RightToLeft == RightToLeft.Yes)
         {
-            using var disabled = CreateDisabledImage(image);
-            e.Graphics.DrawImage(disabled, e.ImageRectangle);
-            return;
+            var state = e.Graphics.Save();
+            try
+            {
+                e.Graphics.TranslateTransform(e.ImageRectangle.Right + e.ImageRectangle.Left, 0);
+                e.Graphics.ScaleTransform(-1, 1);
+                e.Graphics.DrawImage(disabled ?? image, e.ImageRectangle);
+            }
+            finally { e.Graphics.Restore(state); }
         }
-        e.Graphics.DrawImage(image, e.ImageRectangle);
+        else e.Graphics.DrawImage(disabled ?? image, e.ImageRectangle);
     }
 
     protected virtual void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
@@ -290,13 +453,15 @@ public abstract class ToolStripRenderer
         if (r.Width <= 0 || r.Height <= 0) return;
         var middle = new Point(r.Left + r.Width / 2, r.Top + r.Height / 2);
 
-        // A 5x3 (or 3x5) solid triangle, the size Win32 draws menu and combo arrows at.
+        ScaleArrowOffsetsIfNeeded(e.Item.GetCurrentParent()?.DeviceDpi ?? 96);
+        int x = Offset2X, y = Offset2Y;
+        int halfX = Math.Max(1, x / 2), halfY = Math.Max(1, y / 2);
         Point[] points = e.Direction switch
         {
-            ArrowDirection.Up => new[] { new Point(middle.X - 2, middle.Y + 1), new Point(middle.X + 2, middle.Y + 1), new Point(middle.X, middle.Y - 1) },
-            ArrowDirection.Left => new[] { new Point(middle.X + 1, middle.Y - 2), new Point(middle.X + 1, middle.Y + 2), new Point(middle.X - 1, middle.Y) },
-            ArrowDirection.Right => new[] { new Point(middle.X - 1, middle.Y - 2), new Point(middle.X - 1, middle.Y + 2), new Point(middle.X + 1, middle.Y) },
-            _ => new[] { new Point(middle.X - 2, middle.Y - 1), new Point(middle.X + 2, middle.Y - 1), new Point(middle.X, middle.Y + 1) },
+            ArrowDirection.Up => new[] { new Point(middle.X - x, middle.Y + halfY), new Point(middle.X + x, middle.Y + halfY), new Point(middle.X, middle.Y - halfY) },
+            ArrowDirection.Left => new[] { new Point(middle.X + halfX, middle.Y - y), new Point(middle.X + halfX, middle.Y + y), new Point(middle.X - halfX, middle.Y) },
+            ArrowDirection.Right => new[] { new Point(middle.X - halfX, middle.Y - y), new Point(middle.X - halfX, middle.Y + y), new Point(middle.X + halfX, middle.Y) },
+            _ => new[] { new Point(middle.X - x, middle.Y - halfY), new Point(middle.X + x, middle.Y - halfY), new Point(middle.X, middle.Y + halfY) },
         };
         using var brush = new SolidBrush(e.ArrowColor);
         e.Graphics.FillPolygon(brush, points);
@@ -308,7 +473,7 @@ public abstract class ToolStripRenderer
     public static Image CreateDisabledImage(Image normalImage)
     {
         ArgumentNullException.ThrowIfNull(normalImage);
-        var source = new Bitmap(normalImage);
+        using var source = new Bitmap(normalImage);
         var result = new Bitmap(source.Width, source.Height);
         for (int y = 0; y < source.Height; y++)
         {

@@ -108,10 +108,10 @@ public class ToolTip : Component, IExtenderProvider
         };
     }
 
-    public ToolTip(IContainer container) : this()
+    public ToolTip(IContainer cont) : this()
     {
-        ArgumentNullException.ThrowIfNull(container);
-        container.Add(this);
+        ArgumentNullException.ThrowIfNull(cont);
+        cont.Add(this);
     }
 
     [Category("Behavior")]
@@ -130,7 +130,7 @@ public class ToolTip : Component, IExtenderProvider
         set
         {
             _active = value;
-            if (!value) HidePopup();
+            if (!value) { StopTimer(); HidePopup(); }
         }
     }
 
@@ -226,6 +226,8 @@ public class ToolTip : Component, IExtenderProvider
 
     public void RemoveAll()
     {
+        StopTimer();
+        _hoverControl = null;
         foreach (var c in _texts.Keys) Detach(c);
         _texts.Clear();
         HidePopup();
@@ -252,7 +254,20 @@ public class ToolTip : Component, IExtenderProvider
 
     public void Show(string? text, IWin32Window window, int x, int y, int duration) => Show(text, window, new Point(x, y), duration);
 
-    public void Hide(IWin32Window window) => HidePopup();
+    public void Hide(IWin32Window win) => HidePopup();
+
+    protected virtual CreateParams CreateParams => new()
+    {
+        ClassName = "tooltips_class32",
+        Style = (ShowAlways ? 1 : 0) | (StripAmpersands ? 0 : 2) |
+            (UseAnimation ? 0 : 0x10) | (UseFading ? 0 : 0x20) | (IsBalloon ? 0x40 : 0)
+    };
+
+    protected void StopTimer()
+    {
+        _showTimer.Stop();
+        _hideTimer.Stop();
+    }
 
     protected virtual void OnPopup(PopupEventArgs e) => Popup?.Invoke(this, e);
     protected virtual void OnDraw(DrawToolTipEventArgs e) => Draw?.Invoke(this, e);
@@ -307,21 +322,33 @@ public class ToolTip : Component, IExtenderProvider
 
     private void ShowFor(Control control, string? text, Point clientPoint, int duration)
     {
-        if (string.IsNullOrEmpty(text) || control.IsDisposed) return;
+        if (duration < 0) throw new ArgumentOutOfRangeException(nameof(duration));
+        if (!Active || string.IsNullOrEmpty(text) || control.IsDisposed) return;
         var form = control.FindForm();
         if (form == null || !form.IsWindowCreated) return;
-        if (!ShowAlways && !form.IsWindowActive) return;
+        int style = CreateParams.Style;
+        if ((style & 1) == 0 && !form.IsWindowActive) return;
 
         var font = control.Font;
-        var textSize = TextRenderer.MeasureText(text, font, new Size(400, int.MaxValue), TextFormatFlags.WordBreak | (StripAmpersands ? 0 : TextFormatFlags.NoPrefix));
+        var flags = TextFormatFlags.WordBreak | ((style & 2) == 0 ? 0 : TextFormatFlags.NoPrefix);
+        var textSize = TextRenderer.MeasureText(text, font, new Size(400, int.MaxValue), flags);
         var size = new Size(textSize.Width + 8, textSize.Height + 6);
-        var args = new PopupEventArgs(form, control, IsBalloon, size);
+        int titleHeight = 0;
+        if (!string.IsNullOrEmpty(ToolTipTitle))
+        {
+            using var bold = new Font(font, font.Style | FontStyle.Bold);
+            Size title = TextRenderer.MeasureText(ToolTipTitle, bold);
+            titleHeight = Math.Max(16, title.Height) + 3;
+            size.Height += titleHeight;
+            size.Width = Math.Max(size.Width, title.Width + 8 + (ToolTipIcon == ToolTipIcon.None ? 0 : 20));
+        }
+        var args = new PopupEventArgs(form, control, (style & 0x40) != 0, size);
         OnPopup(args);
         if (args.Cancel) return;
         size = args.ToolTipSize;
 
         _popup ??= new TipPopup(this);
-        _popup.Configure(control, text, font, size);
+        _popup.Configure(control, text, font, size, flags, titleHeight);
         var screen = control.PointToScreen(new Point(clientPoint.X, clientPoint.Y + 20));
         _popup.ShowAt(control, screen, size);
 
@@ -361,11 +388,15 @@ public class ToolTip : Component, IExtenderProvider
         private Control? _control;
         private string _text = string.Empty;
         private Font? _font;
+        private TextFormatFlags _flags;
+        private int _titleHeight;
 
         public TipPopup(ToolTip owner) => _owner = owner;
 
-        public void Configure(Control control, string text, Font font, Size size)
+        public void Configure(Control control, string text, Font font, Size size, TextFormatFlags flags, int titleHeight)
         {
+            _flags = flags;
+            _titleHeight = titleHeight;
             _control = control;
             _text = text;
             _font = font;
@@ -382,7 +413,23 @@ public class ToolTip : Component, IExtenderProvider
             }
             args.DrawBackground();
             args.DrawBorder();
-            args.DrawText(TextFormatFlags.WordBreak | (_owner.StripAmpersands ? TextFormatFlags.Default : TextFormatFlags.NoPrefix));
+            if (_titleHeight == 0) { args.DrawText(_flags); return; }
+            var icon = _owner.ToolTipIcon switch
+            {
+                ToolTipIcon.Info => SystemIcons.Information,
+                ToolTipIcon.Warning => SystemIcons.Warning,
+                ToolTipIcon.Error => SystemIcons.Error,
+                _ => null
+            };
+            if (icon != null) e.Graphics.DrawIcon(icon, new Rectangle(4, 3, 16, 16));
+            int x = icon == null ? 4 : 24;
+            using var bold = new Font(_font ?? DefaultFont, (_font ?? DefaultFont).Style | FontStyle.Bold);
+            TextRenderer.DrawText(e.Graphics, _owner.ToolTipTitle, bold,
+                new Rectangle(x, 3, Math.Max(0, ClientSize.Width - x - 4), _titleHeight), _owner.ForeColor,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(e.Graphics, _text, _font ?? DefaultFont,
+                new Rectangle(4, 3 + _titleHeight, Math.Max(0, ClientSize.Width - 8), Math.Max(0, ClientSize.Height - _titleHeight - 6)),
+                _owner.ForeColor, _flags);
         }
     }
 }

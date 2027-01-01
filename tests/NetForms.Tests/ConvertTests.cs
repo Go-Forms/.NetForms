@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using NetForms.Converter;
+using NetForms.Design;
 using Xunit;
 using static NetForms.Tests.DesignerCodeReaderTests;
 
@@ -85,7 +86,47 @@ public sealed class ConvertTests : IDisposable
         // A second run changes nothing: the project already uses NetForms.
         Assert.True(new ProjectConverter().Analyze(project).AlreadyNetForms);
 
+        // A ProjectReference copies System.Windows.Forms.dll, but the SDK doesn't list
+        // the facade in deps.json. Exercise ResourceManager in the application process,
+        // without the test runner or the design host resolving types on its behalf.
+        var dir = Path.GetDirectoryName(project)!;
+        using (var surface = DesignSurface.Open(Path.Combine(dir, "MainForm.Designer.cs")))
+        {
+            surface.Apply([new DesignerOp { Op = "setProp", Prop = "Localizable", Value = "True" }]);
+            surface.Apply([new DesignerOp { Op = "setProp", Prop = "Language", Value = "fr" }]);
+            surface.Apply([new DesignerOp { Op = "setProp", Id = "button1", Prop = "Text", Value = "Valider" }]);
+            surface.Save();
+        }
+        var program = Path.Combine(dir, "Program.cs");
+        var original = File.ReadAllText(program);
+        Assert.Contains("ApplicationConfiguration.Initialize();", original);
+        File.WriteAllText(program, original.Replace("ApplicationConfiguration.Initialize();", """
+            if (Environment.GetCommandLineArgs().Contains("--check-resources"))
+            {
+                if (Application.SetHighDpiMode(HighDpiMode.SystemAware))
+                {
+                    if (Application.HighDpiMode != HighDpiMode.SystemAware || Application.SetHighDpiMode(HighDpiMode.PerMonitorV2))
+                        throw new InvalidOperationException("The selected process DPI mode must be retained.");
+                }
+                Application.SetCompatibleTextRenderingDefault(true);
+                ApplicationConfiguration.Initialize();
+                System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("fr-CA");
+                using var form = new MainForm();
+                var button = (Button)form.Controls["button1"]!;
+                if (button.UseCompatibleTextRendering)
+                    throw new InvalidOperationException("SDK startup must select TextRenderer.");
+                bool locked = false;
+                try { Application.SetCompatibleTextRenderingDefault(true); }
+                catch (InvalidOperationException) { locked = true; }
+                if (!locked) throw new InvalidOperationException("The controls have already been created.");
+                if (button.Anchor != (AnchorStyles.Bottom | AnchorStyles.Right) || button.Text != "Valider")
+                    throw new InvalidOperationException("The generated form did not load its resources.");
+                return;
+            }
+            ApplicationConfiguration.Initialize();
+            """));
         Dotnet.Succeed(_dir, "build", project, "-c", "Release", "-nologo", "-v", "quiet");
+        Dotnet.Succeed(_dir, Path.Combine(dir, "bin", "Release", "net10.0", "Hello.dll"), "--check-resources");
     }
 
     [Fact]
@@ -111,14 +152,39 @@ public sealed class ConvertTests : IDisposable
                 public class Editor : Form
                 {
                     private readonly WebBrowser _browser = new WebBrowser();
+                    private System.Windows.Forms.LegacyOnlyControl? _missing;
                 }
                 """));
         var report = new ProjectConverter().Analyze(project);
         Assert.False(report.Compiled);
         Assert.Contains(report.Issues, i => i.Category == "Windows API" && i.Line == 7);
         Assert.Contains(report.Issues, i => i.Category == "Win32 messages" && i.Message.Contains("WndProc"));
-        Assert.Contains(report.Issues, i => i.Category.StartsWith("Missing in NetForms") && i.Message.Contains("WebBrowser"));
+        Assert.Contains(report.Issues, i => i.Category.StartsWith("Missing in NetForms") && i.Message.Contains("LegacyOnlyControl"));
+        Assert.Single(report.Issues, i => i.Category == "WebBrowser" && i.Severity == "warning");
         Assert.All(report.Issues.Where(i => i.Severity == "error"), i => Assert.NotNull(i.File));
+    }
+
+    [Fact]
+    public void WebBrowserCompilesAndWarnsOnlyForTheWindowsFormsType()
+    {
+        var project = MakeProject("Html", VisualStudioProject,
+            ("Viewer.cs", """
+                public class Viewer : Form
+                {
+                    public WebBrowser Browser { get; } = new WebBrowser { DocumentText = "<b>OK</b>" };
+                }
+                """),
+            ("Other.cs", """
+                namespace Custom;
+                public class WebBrowser { }
+                public class Other { public WebBrowser Browser { get; } = new(); }
+                """));
+        var report = new ProjectConverter().Analyze(project);
+        Assert.True(report.Compiled);
+        var warning = Assert.Single(report.Issues, i => i.Category == "WebBrowser");
+        Assert.Equal("warning", warning.Severity);
+        Assert.EndsWith("Viewer.cs", warning.File);
+        Assert.Contains("JavaScript", warning.Message);
     }
 
     /// <summary>Copies a directory tree (a fixture) into the test's folder.</summary>

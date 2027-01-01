@@ -480,9 +480,17 @@ public class TaskDialogIcon : IDisposable
         IconHandle = icon.Handle;
     }
 
-    /// <summary>An HICON. NetForms has no native icons, so nothing is drawn for it.</summary>
+    /// <summary>Copies a Windows HICON for drawing. The caller retains ownership of the handle.</summary>
     public TaskDialogIcon(IntPtr iconHandle)
-        : this(Kind.Custom) => IconHandle = iconHandle;
+        : this(Kind.Custom)
+    {
+        IconHandle = iconHandle;
+        if (OperatingSystem.IsWindows() && iconHandle != IntPtr.Zero)
+        {
+            _image = Bitmap.FromHicon(iconHandle);
+            _ownsImage = true;
+        }
+    }
 
     public IntPtr IconHandle { get; }
 

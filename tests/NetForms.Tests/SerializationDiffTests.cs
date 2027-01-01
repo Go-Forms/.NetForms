@@ -45,20 +45,11 @@ public class SerializationDiffTests
             return "AutoScale of a 6x13 form (decision 8)";
         // An unshown, maximized form reads (-1,-1) in WinForms; ours stays at the origin.
         if (key == "Form1/(root).Location") return "location of an unshown maximized form";
-        // The raw TabPage descriptors say "serialize Enabled/Visible"; the VS designer shadows both
-        // properties (ControlDesigner), and so does our writer.
-        if (key.Contains("/tabPage", StringComparison.Ordinal)
-            && (key.EndsWith(".Enabled", StringComparison.Ordinal) || key.EndsWith(".Visible", StringComparison.Ordinal)))
-            return "designer-shadowed on TabPage";
         // The edit/buttons inside ComboBox and NumericUpDown are child controls here, native parts
         // there (decision 26). They are not components, so the writer never emits them.
         if ((key.Contains("/comboBox", StringComparison.Ordinal) || key.Contains("/numericUpDown", StringComparison.Ordinal))
             && key.EndsWith(".Controls", StringComparison.Ordinal))
             return "inner edit controls (decision 26)";
-        // WinForms' DataGridView keeps its scroll bars as child controls; they are not components,
-        // the VS designer never writes them, nor does ours (ours are drawn, not children).
-        if (key.Contains("/dataGridView", StringComparison.Ordinal) && key.EndsWith(".Controls", StringComparison.Ordinal))
-            return "DataGridView scroll bars";
         return null;
     }
 

@@ -14,6 +14,8 @@ public enum ProgressBarStyle
 [DefaultProperty("Value")]
 public class ProgressBar : Control
 {
+    protected override ImeMode DefaultImeMode => ImeMode.Disable;
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -151,6 +153,7 @@ public class ProgressBar : Control
         get => _style;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(ProgressBarStyle));
             if (_style == value) return;
             _style = value;
             UpdateMarquee();
@@ -166,14 +169,45 @@ public class ProgressBar : Control
         get => _marqueeSpeed;
         set
         {
-            _marqueeSpeed = Math.Max(0, value);
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _marqueeSpeed = value;
             UpdateMarquee();
         }
     }
 
+    private bool _rightToLeftLayout;
+
+    [Category("Appearance")]
+    [Description("Mirror the progress bar layout for right-to-left languages.")]
+    [DefaultValue(false)]
+    [Localizable(true)]
+    public virtual bool RightToLeftLayout
+    {
+        get => _rightToLeftLayout;
+        set
+        {
+            if (_rightToLeftLayout == value) return;
+            _rightToLeftLayout = value;
+            OnRightToLeftLayoutChanged(EventArgs.Empty);
+        }
+    }
+
+    [Category("Property Changed")]
+    [Description("Occurs when the RightToLeftLayout property changes.")]
+    public event EventHandler? RightToLeftLayoutChanged;
+
+    protected virtual void OnRightToLeftLayoutChanged(EventArgs e)
+    {
+        Invalidate();
+        RightToLeftLayoutChanged?.Invoke(this, e);
+    }
+
+    private bool Mirrored => RightToLeftLayout && RightToLeft == RightToLeft.Yes;
+
     public void Increment(int value)
     {
-        int v = Math.Clamp(_value + value, _minimum, _maximum);
+        if (_style == ProgressBarStyle.Marquee) throw new InvalidOperationException("Marquee progress bars cannot be incremented.");
+        int v = (int)Math.Clamp((long)_value + value, _minimum, _maximum);
         if (v != _value)
         {
             _value = v;
@@ -245,7 +279,7 @@ public class ProgressBar : Control
         if (_style == ProgressBarStyle.Marquee)
         {
             int chunk = Math.Max(10, inner.Width / 3);
-            int x = inner.X + _marqueePosition - chunk;
+            int x = Mirrored ? inner.Right - _marqueePosition : inner.X + _marqueePosition - chunk;
             var chunkRect = Rectangle.Intersect(inner, new Rectangle(x, inner.Y, chunk, inner.Height));
             if (chunkRect.Width > 0) g.FillRectangle(fill, chunkRect);
         }
@@ -253,7 +287,7 @@ public class ProgressBar : Control
         {
             int range = _maximum - _minimum;
             int width = range <= 0 ? inner.Width : (int)((long)inner.Width * (_value - _minimum) / range);
-            if (width > 0) g.FillRectangle(fill, new Rectangle(inner.X, inner.Y, width, inner.Height));
+            if (width > 0) g.FillRectangle(fill, new Rectangle(Mirrored ? inner.Right - width : inner.X, inner.Y, width, inner.Height));
         }
         base.OnPaint(e);
     }
@@ -275,7 +309,7 @@ public class ProgressBar : Control
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
-    public new bool AllowDrop { get => base.AllowDrop; set => base.AllowDrop = value; }
+    public override bool AllowDrop { get => base.AllowDrop; set => base.AllowDrop = value; }
 
     [Category("Focus")]
     [DefaultValue(true)]

@@ -6,6 +6,16 @@ namespace System.Windows.Forms;
 
 public static partial class ControlPaint
 {
+    /// <summary>The caller owns the returned HBITMAP and must release it with DeleteObject.</summary>
+    public static IntPtr CreateHBitmap16Bit(Bitmap bitmap, Color background) =>
+        WindowsBitmap.Create(bitmap, background, rgb555: true);
+
+    public static IntPtr CreateHBitmapTransparencyMask(Bitmap bitmap) =>
+        WindowsBitmap.TransparencyMask(bitmap);
+
+    public static IntPtr CreateHBitmapColorMask(Bitmap bitmap, IntPtr monochromeMask) =>
+        WindowsBitmap.Create(bitmap, Color.LightGray, mask: monochromeMask);
+
     /// <summary>The dotted focus rectangle WinForms draws around the focused control.</summary>
     public static void DrawFocusRectangle(Graphics graphics, Rectangle rectangle) =>
         DrawFocusRectangle(graphics, rectangle, SystemColors.ControlText, SystemColors.Control);

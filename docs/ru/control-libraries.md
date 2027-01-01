@@ -178,7 +178,7 @@ public class StarRating : Control
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="NetForms" Version="0.1.5" />
+    <PackageReference Include="NetForms" Version="0.2.0" />
     <Using Include="System.Drawing" />
     <Using Include="System.Windows.Forms" />
   </ItemGroup>

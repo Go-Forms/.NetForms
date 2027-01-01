@@ -74,8 +74,8 @@ public sealed class TemplateTests : IDisposable
     }
 
     /// <summary>
-    /// The way a user gets NetForms: packages from a feed, templates from their package. The five runtime
-    /// packages and the templates are packed from a copy of the sources (so the build does not share
+    /// The way a user gets NetForms: packages from a feed, templates from their package. The runtime,
+    /// optional designer and templates are packed from a copy of the sources (so the build does not share
     /// bin/obj with tests running in parallel) under a version of their own, the templates are installed
     /// from the .nupkg, and the new project restores NetForms from that feed - no reference to this checkout.
     /// </summary>
@@ -91,7 +91,7 @@ public sealed class TemplateTests : IDisposable
         File.WriteAllText(appProject, File.ReadAllText(appProject).Replace($"Version=\"{NetForms.Converter.ProjectConverter.PackageVersion}\"", $"Version=\"{version}\""));
 
         var feed = Path.Combine(_dir, "feed");
-        foreach (var project in new[] { "NetForms", "NetForms.Drawing", "NetForms.Drawing.Common", "NetForms.Platform", "NetForms.Platform.Avalonia" })
+        foreach (var project in new[] { "NetForms", "NetForms.Drawing", "NetForms.Drawing.Common", "NetForms.Platform", "NetForms.Platform.Avalonia", "NetForms.Platform.Avalonia.Desktop", "NetForms.WindowsForms.Design" })
             Run(sources, "pack", Path.Combine("src", project, project + ".csproj"), "-c", "Release", "-o", feed, "-p:Version=" + version, "-nologo", "-v", "quiet");
         Run(sources, "pack", Path.Combine("templates", "NetForms.Templates.csproj"), "-o", feed, "-p:Version=" + version, "-nologo", "-v", "quiet");
         File.WriteAllText(Path.Combine(_dir, "nuget.config"), $"""
@@ -137,6 +137,47 @@ public sealed class TemplateTests : IDisposable
             var output = Path.Combine(project, "bin", "Release", "net10.0");
             Assert.True(File.Exists(Path.Combine(output, "NetForms.dll")));
             Assert.True(File.Exists(Path.Combine(output, "System.Windows.Forms.dll")));
+            Assert.True(File.Exists(Path.Combine(output, "Accessibility.dll")));
+            Assert.True(File.Exists(Path.Combine(output, "AngleSharp.dll")));
+            Assert.False(File.Exists(Path.Combine(output, "System.Windows.Forms.Design.dll")));
+
+            // Reference only the design package. This also exercises transitive
+            // references, including the signed Accessibility interop assembly.
+            var design = Directory.CreateDirectory(Path.Combine(work, "DesignConsumer")).FullName;
+            File.WriteAllText(Path.Combine(design, "DesignConsumer.csproj"), $"""
+                <Project Sdk="Microsoft.NET.Sdk">
+                  <PropertyGroup>
+                    <TargetFramework>net10.0</TargetFramework>
+                    <OutputType>Exe</OutputType>
+                  </PropertyGroup>
+                  <ItemGroup>
+                    <PackageReference Include="NetForms.WindowsForms.Design" Version="{version}" />
+                  </ItemGroup>
+                </Project>
+                """);
+            File.WriteAllText(Path.Combine(design, "Program.cs"), """
+                using System;
+                using System.Windows.Forms;
+                using System.ComponentModel.Design;
+                using System.ComponentModel.Design.Serialization;
+                using Accessibility;
+
+                using var surface = new DesignSurface(typeof(Form));
+                var host = (IDesignerHost)surface.GetService(typeof(IDesignerHost));
+                var root = (Form)host.RootComponent;
+                var button = (Button)host.CreateComponent(typeof(Button), "submit");
+                button.Text = "OK";
+                root.Controls.Add(button);
+                var accessible = (IAccessible)button.AccessibilityObject;
+                if (accessible.get_accName(0) != "OK") throw new Exception("Accessibility");
+                using var browser = new WebBrowser { DocumentText = "<title>Page</title>" };
+                if (browser.DocumentTitle != "Page") throw new Exception("HTML");
+                var manager = new DesignerSerializationManager(surface);
+                using var session = manager.CreateSession();
+                var type = new TypeCodeDomSerializer().Serialize(manager, root, host.Container.Components);
+                if (manager.Errors.Count != 0 || type.Members.Count == 0) throw new Exception("Serialization");
+                """);
+            Run(design, "run", "-c", "Release", "-v", "quiet");
         }
         finally
         {

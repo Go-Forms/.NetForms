@@ -8,6 +8,7 @@ namespace System.Windows.Forms;
 public partial class Control
 {
     private bool _mousePressed;
+    private int _mousePressClicks;
 
     // --- mouse ---------------------------------------------------------------------
 
@@ -30,7 +31,7 @@ public partial class Control
 
     public static MouseButtons MouseButtons => Form.PressedButtons;
 
-    public static Point MousePosition => Form.LastMouseScreenPosition;
+    public static Point MousePosition => Cursor.Position;
 
     /// <summary>
     /// Deepest visible, enabled descendant under <paramref name="p"/>, or this control.
@@ -74,6 +75,7 @@ public partial class Control
         if (e.Button == MouseButtons.Left && GetStyle(ControlStyles.StandardClick))
         {
             _mousePressed = true;
+            _mousePressClicks = e.Clicks;
         }
         Capture = true;
         OnMouseDown(e);
@@ -81,8 +83,13 @@ public partial class Control
 
     internal void RaiseMouseUp(MouseEventArgs e)
     {
-        bool wasPressed = _mousePressed;
-        _mousePressed = false;
+        bool wasPressed = _mousePressed && e.Button == MouseButtons.Left;
+        if (wasPressed)
+        {
+            _mousePressed = false;
+            // Hosts supply the multi-click count with the press only.
+            if (_mousePressClicks > e.Clicks) e = new MouseEventArgs(e.Button, _mousePressClicks, e.X, e.Y, e.Delta);
+        }
         if (Capture) Capture = false;
 
         if (e.Button == MouseButtons.Left && wasPressed && GetStyle(ControlStyles.StandardClick) && ClientRectangle.Contains(e.Location))
@@ -120,7 +127,7 @@ public partial class Control
     [Description("Determines if this control has focus.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public bool Focused
+    public virtual bool Focused
     {
         get
         {
@@ -175,7 +182,7 @@ public partial class Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     protected internal virtual bool ShowFocusCues => TopLevelForm?.KeyboardFocusCuesShown ?? false;
 
-    protected bool ShowKeyboardCues => true;
+    protected virtual bool ShowKeyboardCues => true;
 
     /// <summary>Walk the tab order (TabIndex among siblings, depth-first) starting after <paramref name="ctl"/>.</summary>
     public Control? GetNextControl(Control? ctl, bool forward)
@@ -251,7 +258,8 @@ public partial class Control
     /// <summary>Handles navigation keys (Tab, arrows, Enter, Esc) before they reach <see cref="OnKeyDown"/>. Returns true if consumed.</summary>
     protected virtual bool ProcessDialogKey(Keys keyData) => _parent?.ProcessDialogKey(keyData) ?? false;
 
-    protected virtual bool ProcessCmdKey(ref Message msg, Keys keyData) => _parent?.ProcessCmdKey(ref msg, keyData) ?? false;
+    protected virtual bool ProcessCmdKey(ref Message msg, Keys keyData) =>
+        ContextMenu?.ProcessCmdKey(ref msg, keyData, this) == true || _parent?.ProcessCmdKey(ref msg, keyData) == true;
 
     protected virtual bool IsInputKey(Keys keyData) => false;
 

@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Text.Json.Nodes;
 using NetForms.Design;
 using Xunit;
@@ -101,6 +100,34 @@ public sealed class DesignerMenuTests
     }
 
     [Fact]
+    public void VisibilityCanBeEditedWhileTheParentMenuIsClosedOrTheItemIsHidden()
+    {
+        var (s, ids) = WithMenus();
+        using var _ = s;
+        var id = ids["Open"];
+        DesignerPropertyRow Visibility() => s.GetProperties(id).Single(r => r.Name == "Visible");
+        Assert.Equal("True", Visibility().Value);
+        Assert.False(Visibility().Modified);
+        s.Apply([new DesignerOp { Op = "setProp", Id = id, Prop = "Visible", Value = "False" }]);
+        Assert.Contains($"{id}.Visible = false;", s.Source);
+        Assert.Equal("False", Visibility().Value);
+        Assert.True(Visibility().Modified);
+        s.OpenMenu = ids["File"];
+        Assert.Contains(s.Render().Items, i => i.Id == id && i.Visible);
+        s.Apply([new DesignerOp { Op = "resetProp", Id = id, Prop = "Visible" }]);
+        Assert.DoesNotContain($"{id}.Visible", s.Source);
+        Assert.Equal("True", Visibility().Value);
+
+        s.Apply([new DesignerOp { Op = "setProp", Id = "", Prop = "Localizable", Value = "True" }]);
+        s.Apply([new DesignerOp { Op = "setProp", Id = id, Prop = "Visible", Value = "False" }]);
+        Assert.Contains($"{id}.Visible", s.ResxSource);
+        Assert.Equal("False", Visibility().Value);
+        s.Apply([new DesignerOp { Op = "setProp", Id = id, Prop = "Visible", Value = "True" }]);
+        Assert.Equal("True", Visibility().Value);
+        Assert.False(Visibility().Modified);
+    }
+
+    [Fact]
     public void ADeepItemGetsItsHandlerAndPropertiesAndTheMenuStaysOpen()
     {
         var (s, ids) = WithMenus();
@@ -109,12 +136,14 @@ public sealed class DesignerMenuTests
         s.Apply(new[]
         {
             new DesignerOp { Op = "setEvent", Id = ids["Two"], Event = "Click", Handler = "two_Click" },
-            new DesignerOp { Op = "setProp", Id = ids["Two"], Prop = "ShortcutKeys", Value = TypeDescriptor.GetConverter(typeof(Keys)).ConvertToInvariantString(Keys.Control | Keys.T) },
+            new DesignerOp { Op = "setProp", Id = ids["Two"], Prop = "ShortcutKeys", Value = "Ctrl+T" },
             new DesignerOp { Op = "setEvent", Id = ids["Paste"], Event = "Click", Handler = "paste_Click" },
         });
         var source = s.Source.Replace("this.", "");
         Assert.Contains($"{ids["Two"]}.Click += two_Click;", source);
         Assert.Contains($"{ids["Two"]}.ShortcutKeys = Keys.Control | Keys.T;", source);
+        var shortcut = s.GetProperties(ids["Two"]).Single(r => r.Name == "ShortcutKeys");
+        Assert.Equal(("shortcut", "Ctrl+T"), (shortcut.Editor, shortcut.Value));
         Assert.Contains($"{ids["Paste"]}.Click += paste_Click;", source);
         Assert.Contains("private void two_Click(object sender, EventArgs e)", s.CompanionSource);
         // After the edit (the form read again) the same menus are open.

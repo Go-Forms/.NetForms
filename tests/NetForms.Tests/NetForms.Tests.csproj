@@ -8,9 +8,11 @@
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
+    <PackageReference Include="Avalonia.Headless" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/NetForms/NetForms.csproj" />
+    <ProjectReference Include="../../samples/Portable/Shared/Portable.Shared.csproj" />
     <ProjectReference Include="../../samples/HelloForms/HelloForms.csproj" />
     <ProjectReference Include="../../samples/Gallery/Gallery.csproj" />
     <ProjectReference Include="../../samples/Strips/Strips.csproj" />

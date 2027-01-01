@@ -152,7 +152,7 @@ public sealed partial class DesignSurface
         if (parent is ToolStripPanel) throw new DesignerEditException("The strip is in a ToolStripContainer already.");
         var container = new ToolStripContainer();
         var component = Model.AddComponent(container);
-        container.Text = component.Name;
+        container.Text = component.Name!;
         var others = parent.Controls.Cast<Control>().ToList();
         parent.Controls.Add(container);
         container.Dock = DockStyle.Fill;
@@ -199,8 +199,7 @@ public sealed partial class DesignSurface
                 if (itemText == "-")
                 {
                     item = new ToolStripSeparator();
-                    var separator = Model.AddComponent(item, UniqueName("toolStripSeparator"));
-                    item.Name = separator.Name;
+                    Model.AddComponent(item, UniqueName("toolStripSeparator"));
                 }
                 else
                 {
@@ -219,8 +218,7 @@ public sealed partial class DesignSurface
         var words = text.Replace("&", "").Replace(".", "").Split(' ', StringSplitOptions.RemoveEmptyEntries);
         var baseName = string.Concat(words.Select((w, i) => i == 0 ? w.ToLowerInvariant() : char.ToUpperInvariant(w[0]) + w.Substring(1).ToLowerInvariant())) + "ToolStripMenuItem";
         var item = new ToolStripMenuItem { Text = text };
-        var component = Model.AddComponent(item, UniqueName(baseName));
-        item.Name = component.Name;
+        Model.AddComponent(item, UniqueName(baseName));
         return item;
     }
 

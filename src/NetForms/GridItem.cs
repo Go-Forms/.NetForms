@@ -6,6 +6,7 @@ using System.Drawing;
 
 namespace System.Windows.Forms;
 
+[Flags]
 public enum PropertySort
 {
     NoSort = 0,
@@ -46,9 +47,9 @@ public abstract class GridItem
     public abstract bool Select();
 }
 
-public class GridItemCollection : IEnumerable<GridItem>
+public class GridItemCollection : ICollection, IEnumerable<GridItem>
 {
-    public static readonly GridItemCollection Empty = new(Array.Empty<GridItem>());
+    public static GridItemCollection Empty = new(Array.Empty<GridItem>());
 
     private readonly List<GridItem> _items;
 
@@ -72,9 +73,12 @@ public class GridItemCollection : IEnumerable<GridItem>
 
     internal void Add(GridItem item) => _items.Add(item);
 
-    public IEnumerator<GridItem> GetEnumerator() => _items.GetEnumerator();
+    bool ICollection.IsSynchronized => false;
+    object ICollection.SyncRoot => this;
+    void ICollection.CopyTo(Array array, int index) => ((ICollection)_items).CopyTo(array, index);
+    IEnumerator<GridItem> IEnumerable<GridItem>.GetEnumerator() => _items.GetEnumerator();
 
-    IEnumerator IEnumerable.GetEnumerator() => _items.GetEnumerator();
+    public IEnumerator GetEnumerator() => _items.GetEnumerator();
 }
 
 // --- event args --------------------------------------------------------------------------
@@ -96,10 +100,10 @@ public class PropertyValueChangedEventArgs : EventArgs
 
 public class SelectedGridItemChangedEventArgs : EventArgs
 {
-    public SelectedGridItemChangedEventArgs(GridItem? oldSelection, GridItem? newSelection)
+    public SelectedGridItemChangedEventArgs(GridItem? oldSel, GridItem? newSel)
     {
-        OldSelection = oldSelection;
-        NewSelection = newSelection;
+        OldSelection = oldSel;
+        NewSelection = newSel;
     }
 
     public GridItem? OldSelection { get; }

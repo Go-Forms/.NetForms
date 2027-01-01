@@ -35,6 +35,46 @@ public partial class Form
     private int _captionButtonHot = -1;
     private int _captionButtonPressed = -1;
 
+    protected override void OnLayout(LayoutEventArgs levent) => base.OnLayout(levent);
+
+    protected override Control.ControlCollection CreateControlsInstance() => new ControlCollection(this);
+
+    public new class ControlCollection : Control.ControlCollection
+    {
+        public ControlCollection(Form owner) : base(owner) { }
+
+        public override void Add(Control? value)
+        {
+            var form = (Form)Owner;
+            if (value is MdiClient client)
+            {
+                if (!form.TopLevel) throw new ArgumentException("An MDI parent must be a top-level form.", nameof(value));
+                if (client.Contains(form)) throw new ArgumentException("An MDI client cannot contain its parent.", nameof(value));
+                form._mdiClient ??= client;
+            }
+            else if (value is Form { IsMdiChild: true })
+                throw new ArgumentException("An MDI child must be added to its MDI client.", nameof(value));
+            base.Add(value);
+        }
+
+        public override void Remove(Control? value)
+        {
+            var form = (Form)Owner;
+            if (value is MdiClient client && form._mdiClient == client && client.Parent == form)
+            {
+                foreach (var child in client.MdiChildren) child.MdiParent = null;
+                form._mdiClient = null;
+                form.ActivateMdiChild(null);
+            }
+            base.Remove(value);
+        }
+    }
+
+    [Category("Window Style")]
+    [Description("Keeps minimized MDI children anchored to the bottom of their parent as it resizes.")]
+    [DefaultValue(true)]
+    public bool MdiChildrenMinimizedAnchorBottom { get; set; } = true;
+
     [Category("Layout")]
     [Description("Occurs when an MDI Child window is activated.")]
     public event EventHandler? MdiChildActivate;
@@ -53,6 +93,7 @@ public partial class Form
             if (value == (_mdiClient != null)) return;
             if (value)
             {
+                if (!TopLevel) throw new ArgumentException("An MDI parent must be a top-level form.", nameof(value));
                 _mdiClient = new MdiClient();
                 Controls.Add(_mdiClient);
                 // The filling child has to be laid out last, and our layout engine docks from the
@@ -70,6 +111,7 @@ public partial class Form
                     client.Dispose();
                 }
             }
+            if (!TransparencyKey.IsEmpty) ApplyWindowAppearance();
         }
     }
 
@@ -86,15 +128,20 @@ public partial class Form
         set
         {
             if (ReferenceEquals(_mdiParent, value)) return;
+            if (value != null && IsMdiContainer)
+                throw new ArgumentException("An MDI container cannot be an MDI child.", nameof(value));
             if (value != null && value._mdiClient == null)
                 throw new ArgumentException("The form is not an MDI container; set IsMdiContainer first.", nameof(value));
             if (value == this) throw new ArgumentException("A form cannot be its own MDI parent.", nameof(value));
 
             var old = _mdiParent;
+            if (old != null) Application.UnregisterForm(this);
             old?._mdiClient?.Controls.Remove(this);
             if (old != null && ReferenceEquals(old._activeMdiChild, this)) old.ActivateMdiChild(null);
 
             _mdiParent = value;
+            _topLevel = value == null;
+            if (_menu != null) UpdateMenuBar();
             if (value != null)
             {
                 // A child never owns a window; its bounds live in the parent's client area.
@@ -108,7 +155,9 @@ public partial class Form
                 }
                 if (_mdiRestoreBounds.IsEmpty) _mdiRestoreBounds = new Rectangle(Location, Size);
                 value._mdiClient!.Controls.Add(this);
-                Application.RegisterForm(this);
+                if (_windowState == FormWindowState.Maximized) MaximizeMdiChild();
+                if (_windowState == FormWindowState.Minimized) MinimizeMdiChild();
+                if (Visible) UpdateEmbeddedVisibility(EventArgs.Empty);
             }
         }
     }
@@ -123,15 +172,7 @@ public partial class Form
     [Description("Retrieves the MDI children of this form.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public Form[] MdiChildren
-    {
-        get
-        {
-            if (_mdiClient == null) return Array.Empty<Form>();
-            var children = _mdiClient.Children;
-            return children.ToArray();
-        }
-    }
+    public Form[] MdiChildren => _mdiClient?.MdiChildren ?? Array.Empty<Form>();
 
     [Description("The currently active MDI child form.")]
     [Browsable(false)]
@@ -144,25 +185,26 @@ public partial class Form
         _mdiClient?.LayoutMdi(value);
     }
 
-    /// <summary>Brings <paramref name="child"/> to the front and makes it the active one.</summary>
-    internal void ActivateMdiChild(Form? child)
+    /// <summary>Brings <paramref name="form"/> to the front and makes it the active one.</summary>
+    protected void ActivateMdiChild(Form? form)
     {
-        if (ReferenceEquals(_activeMdiChild, child)) return;
+        if (ReferenceEquals(_activeMdiChild, form)) return;
         var previous = _activeMdiChild;
-        _activeMdiChild = child;
+        _activeMdiChild = form;
 
-        if (child != null && _mdiClient != null && _mdiClient.Controls.Contains(child))
+        if (form != null && _mdiClient != null && _mdiClient.Controls.Contains(form))
         {
-            _mdiClient.Controls.SetChildIndex(child, 0);
+            _mdiClient.Controls.SetChildIndex(form, 0);
         }
         previous?.Invalidate();
-        child?.Invalidate();
+        form?.Invalidate();
         _mdiClient?.Invalidate();
 
         UpdateMdiTitle();
+        UpdateMenuBar();
         OnMdiChildActivate(EventArgs.Empty);
         if (previous != null) previous.OnDeactivate(EventArgs.Empty);
-        if (child != null) child.OnActivated(EventArgs.Empty);
+        if (form != null) form.OnActivated(EventArgs.Empty);
     }
 
     /// <summary>Walks up from <paramref name="control"/> to the MDI child that contains it, if any.</summary>
@@ -228,7 +270,8 @@ public partial class Form
         bool active = _mdiParent?.ActiveMdiChild == this;
         var bounds = new Rectangle(0, 0, Width, Height);
 
-        using (var frame = new SolidBrush(active ? Theme.WindowBorderFocused : Theme.ButtonBorder))
+        var frameColor = FormBorderColor.IsEmpty ? (active ? Theme.WindowBorderFocused : Theme.ButtonBorder) : FormBorderColor;
+        using (var frame = new SolidBrush(frameColor))
         {
             // The border is drawn as four bands so the client area is never painted over.
             int b = MdiBorder;
@@ -240,6 +283,11 @@ public partial class Form
 
         var caption = MdiCaptionBounds;
         if (caption.Height <= 0) return;
+        if (!FormCaptionBackColor.IsEmpty)
+        {
+            using var back = new SolidBrush(FormCaptionBackColor);
+            g.FillRectangle(back, caption);
+        }
 
         int textLeft = caption.X + 4;
         if (ShowIcon && _icon != null)
@@ -252,7 +300,8 @@ public partial class Form
 
         int buttonsLeft = ControlBox ? CaptionButtonBounds(2).Left - 4 : caption.Right - 4;
         var textRect = new Rectangle(textLeft, caption.Y, Math.Max(0, buttonsLeft - textLeft), caption.Height);
-        TextRenderer.DrawText(g, Text, Font, textRect, active ? Theme.HighlightText : SystemColors.ControlText,
+        var captionColor = FormCaptionTextColor.IsEmpty ? (active ? Theme.HighlightText : SystemColors.ControlText) : FormCaptionTextColor;
+        TextRenderer.DrawText(g, Text, Font, textRect, captionColor,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
 
         if (!ControlBox) return;
@@ -459,6 +508,7 @@ public partial class Form
         _windowState = FormWindowState.Minimized;
         // A minimised child shrinks to its caption, as it does in Windows.
         Bounds = new Rectangle(Bounds.X, Bounds.Y, 160, MdiChildCaptionHeight + 2 * MdiBorder);
+        _mdiParent?._mdiClient?.LayoutMdi(MdiLayout.ArrangeIcons);
         _mdiParent?.UpdateMdiTitle();
         Invalidate();
     }
@@ -510,12 +560,23 @@ public partial class Form
     }
 
     /// <summary>An MDI child follows its parent's client area when it is maximised.</summary>
-    internal void OnMdiClientResized()
+    internal void OnMdiClientResized(int heightChange)
     {
         if (_windowState == FormWindowState.Maximized && _mdiParent?._mdiClient != null)
         {
             Bounds = _mdiParent._mdiClient.ClientRectangle;
         }
+        else if (_windowState == FormWindowState.Minimized && _mdiParent?.MdiChildrenMinimizedAnchorBottom == true)
+            Top += heightChange;
+    }
+
+    internal void DetachedFromMdiClient(MdiClient client)
+    {
+        if (_mdiParent?._mdiClient != client) return;
+        var parent = _mdiParent;
+        _mdiParent = null;
+        Application.UnregisterForm(this);
+        if (parent._activeMdiChild == this) parent.ActivateMdiChild(client.Children.Find(child => child.VisibleOwn));
     }
 
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them

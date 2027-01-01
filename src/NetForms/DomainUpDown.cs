@@ -18,7 +18,7 @@ namespace System.Windows.Forms;
 [DefaultEvent(nameof(SelectedItemChanged))]
 [DefaultBindingProperty(nameof(SelectedItem))]
 [Description("Represents a Windows spin box (also known as an up-down control) that displays string values.")]
-public class DomainUpDown : UpDownBase
+public partial class DomainUpDown : UpDownBase
 {
     private DomainUpDownItemCollection? _domainItems;
     private string _stringValue = string.Empty;
@@ -275,8 +275,7 @@ public class DomainUpDown : UpDownBase
                 width = Math.Max(width, TextRenderer.MeasureText(item?.ToString() ?? string.Empty, Font).Width);
             }
         }
-        // The text box plus the buttons and the border.
-        return new Size(width + ButtonsWidth + 8, PreferredHeight) + Padding.Size;
+        return new Size(ConstrainPreferredSize(new Size(width + ButtonsWidth + Padding.Horizontal, 0)).Width, PreferredHeight);
     }
 
     /// <summary>The items: an <see cref="ArrayList"/> that keeps the owner's selection and sort order up to date.</summary>

@@ -11,7 +11,7 @@ public partial class Control
     /// one is at the back. <see cref="Add"/> appends, i.e. puts the new control at the back
     /// - exactly as WinForms, which is why designer code adds the top-most control first.
     /// </summary>
-    public class ControlCollection : IList, IList<Control>, IReadOnlyList<Control>
+    public class ControlCollection : Layout.ArrangedElementCollection, ICloneable, IList, IList<Control>, IReadOnlyList<Control>
     {
         private readonly List<Control> _items = new();
 
@@ -22,9 +22,15 @@ public partial class Control
 
         public Control Owner { get; }
 
-        public int Count => _items.Count;
+        private protected override IList Elements => _items;
+        public override bool IsReadOnly => false;
 
-        public bool IsReadOnly => false;
+        object ICloneable.Clone()
+        {
+            var copy = new ControlCollection(Owner);
+            copy._items.AddRange(_items);
+            return copy;
+        }
 
         public virtual Control this[int index]
         {
@@ -78,12 +84,13 @@ public partial class Control
             value.AssignParent(Owner);
             value.RaiseInitLayout();
             Owner.LayoutEngine.InitLayout(value, BoundsSpecified.All);
+            if (Owner.Created) value.CreateControl();
             Owner.OnControlAdded(new ControlEventArgs(value));
             Owner.PerformLayout(value, "Parent");
             Owner.Invalidate();
         }
 
-        public virtual void AddRange(Control[] controls)
+        public virtual void AddRange(params Control[] controls)
         {
             ArgumentNullException.ThrowIfNull(controls);
             Owner.SuspendLayout();
@@ -183,15 +190,15 @@ public partial class Control
             Owner.Invalidate();
         }
 
-        public void CopyTo(Array dest, int index) => ((ICollection)_items).CopyTo(dest, index);
+        public new void CopyTo(Array dest, int index) => ((ICollection)_items).CopyTo(dest, index);
 
-        public void CopyTo(Control[] array, int arrayIndex) => _items.CopyTo(array, arrayIndex);
+        public void CopyTo(Control[] array, int index) => _items.CopyTo(array, index);
 
         public Control[] ToArray() => _items.ToArray();
 
-        public IEnumerator<Control> GetEnumerator() => _items.GetEnumerator();
+        IEnumerator<Control> IEnumerable<Control>.GetEnumerator() => _items.GetEnumerator();
 
-        IEnumerator IEnumerable.GetEnumerator() => _items.GetEnumerator();
+        public override IEnumerator GetEnumerator() => _items.GetEnumerator();
 
         // --- IList plumbing ---------------------------------------------------------
 

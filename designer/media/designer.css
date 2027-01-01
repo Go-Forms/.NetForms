@@ -30,12 +30,22 @@ button, input, select { font: inherit; color: inherit; }
 #toolbar button.on { border-color: var(--vscode-focusBorder); }
 #toolbar .sep { width: 1px; height: 18px; background: var(--vscode-panel-border, #8886); margin: 0 4px; }
 #toolbar .zoom { min-width: 44px; text-align: center; opacity: .8; }
+#toolbar .language {
+	width: 170px; min-width: 100px; padding: 2px 4px; font: inherit;
+	color: var(--vscode-dropdown-foreground); background: var(--vscode-dropdown-background);
+	border: 1px solid var(--vscode-dropdown-border, #8886); border-radius: 3px;
+}
 
 #main { flex: 1; display: flex; min-height: 0; }
+.pane-handle { width: 7px; margin: 0 -3.5px; flex: none; position: relative; z-index: 3;
+	cursor: col-resize; touch-action: none; outline: none; }
+.pane-handle:hover::after, .pane-handle:focus-visible::after, .pane-handle.dragging::after {
+	content: ""; position: absolute; inset: 0 2px; background: var(--vscode-sash-hoverBorder, #0078d4); }
+#toolbox[hidden], #inspector[hidden] { display: none; }
 
 /* --- toolbox ----------------------------------------------------------------------------------- */
 #toolbox {
-	width: 190px; overflow-y: auto; border-right: 1px solid var(--vscode-panel-border, #8884);
+	width: 190px; min-width: 0; flex: none; overflow-y: auto; border-right: 1px solid var(--vscode-panel-border, #8884);
 	background: var(--vscode-sideBar-background);
 }
 #toolbox input.search {
@@ -46,7 +56,15 @@ button, input, select { font: inherit; color: inherit; }
 .tb-group > .tb-head::before { content: '▾ '; }
 .tb-group.collapsed > .tb-head::before { content: '▸ '; }
 .tb-group.collapsed > .tb-items { display: none; }
-.tb-item { padding: 3px 8px 3px 22px; cursor: grab; white-space: nowrap; }
+.tb-item {
+	display: block; width: 100%; padding: 3px 8px 3px 22px; text-align: left; background: transparent;
+	border: 0; cursor: grab; touch-action: pan-y; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.tb-item:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.tb-drag {
+	position: fixed; z-index: 1000; pointer-events: none; padding: 3px 8px;
+	background: var(--vscode-editor-background); border: 1px solid var(--vscode-focusBorder);
+}
 .tb-item:hover { background: var(--vscode-list-hoverBackground); }
 .tb-item .tray-mark { opacity: .6; font-size: 90%; }
 .tb-item .tb-icon { width: 16px; height: 16px; margin: 0 6px 0 -18px; vertical-align: -3px; display: inline-block; text-align: center; font-size: 12px; line-height: 16px; }
@@ -138,14 +156,15 @@ button, input, select { font: inherit; color: inherit; }
 	display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
 	background: var(--vscode-sideBar-background);
 }
-#tray:empty::before { content: 'Components without a place on the form (Timer, ToolTip, menus) appear here.'; opacity: .5; }
+.tray-hint { opacity: .7; }
 .tray-item { padding: 3px 8px; border: 1px solid transparent; border-radius: 3px; cursor: default; }
 .tray-item:hover { background: var(--vscode-list-hoverBackground); }
 .tray-item.selected { border-color: var(--vscode-focusBorder); }
 
 /* --- inspector --------------------------------------------------------------------------------- */
 #inspector {
-	width: 300px; display: flex; flex-direction: column; min-height: 0;
+	width: 300px; flex: none; min-width: 0; display: flex; flex-direction: column; min-height: 0;
+	container-type: inline-size;
 	border-left: 1px solid var(--vscode-panel-border, #8884); background: var(--vscode-sideBar-background);
 }
 .insp-head { padding: 6px 8px; border-bottom: 1px solid var(--vscode-panel-border, #8884); }
@@ -155,9 +174,9 @@ button, input, select { font: inherit; color: inherit; }
 .insp-tabs button { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 3px 8px; cursor: pointer; }
 .insp-tabs button.on { border-bottom-color: var(--vscode-focusBorder); }
 .insp-tools { display: flex; gap: 4px; padding: 4px 6px; }
-.insp-tools input { flex: 1; padding: 2px 5px; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, #8884); }
+.insp-tools input { flex: 1; min-width: 0; padding: 2px 5px; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, #8884); }
 .insp-body { flex: 1; overflow-y: auto; }
-.insp-help { height: 64px; border-top: 1px solid var(--vscode-panel-border, #8884); padding: 4px 8px; overflow: hidden; }
+.insp-help { height: 64px; border-top: 1px solid var(--vscode-panel-border, #8884); padding: 4px 8px; overflow: auto; }
 .insp-help b { display: block; }
 .cat > .cat-head { padding: 3px 6px; font-weight: 600; background: var(--vscode-sideBarSectionHeader-background, #8881); cursor: pointer; }
 .cat > .cat-head::before { content: '▾ '; }
@@ -269,6 +288,15 @@ button, input, select { font: inherit; color: inherit; }
 .color-list { max-height: 180px; overflow-y: auto; }
 .color-item { display: flex; align-items: center; gap: 6px; width: 100%; border: none; background: transparent; color: inherit; text-align: left; padding: 1px 4px; cursor: pointer; }
 .color-item:hover, .color-item.on { background: #8883; }
+.image-choices { max-height: 200px; overflow-y: auto; }
+.image-option { display: flex; align-items: center; gap: 7px; width: 100%; padding: 3px 5px;
+	border: none; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.image-option:hover { background: var(--vscode-list-hoverBackground, #8883); }
+.image-option.on { background: var(--vscode-list-activeSelectionBackground, #0078d4); color: var(--vscode-list-activeSelectionForeground, #fff); }
+.image-option:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+.image-option-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.image-option-icon, .tree-image-icon { flex: 0 0 20px; height: 20px; display: grid; place-items: center; }
+.image-option-icon img, .tree-image-icon img { max-width: 20px; max-height: 20px; }
 .font-line { display: flex; gap: 4px; }
 .font-line .font-family { flex: 1; min-width: 0; }
 .font-line .font-size { width: 56px; }
@@ -277,14 +305,21 @@ button, input, select { font: inherit; color: inherit; }
 
 /* The TreeNode Editor (decision 184). */
 .tree-body { display: flex; gap: 6px; }
-.tree-list { flex: 1; min-width: 0; max-height: 220px; overflow-y: auto; border: 1px solid #8886; }
+.tree-list { flex: 1; min-width: 0; max-height: 220px; overflow: auto; border: 1px solid #8886; }
 .tree-node { display: flex; align-items: center; gap: 4px; padding: 1px 4px; cursor: pointer; white-space: nowrap; }
 .tree-node.on { background: var(--vscode-list-activeSelectionBackground, #0078d4); color: var(--vscode-list-activeSelectionForeground, #fff); }
-.tree-props { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.tree-props { flex: 1.5; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .tree-field { display: flex; align-items: center; gap: 4px; }
-.tree-field > span { width: 46%; overflow: hidden; text-overflow: ellipsis; }
+.tree-field > span { width: 44%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .tree-field > input[type=text], .tree-field > select { flex: 1; min-width: 0; }
+.tree-field > .tree-image-select { display: flex; align-items: center; flex: 1; min-width: 0; gap: 4px; }
+.tree-image-select select { flex: 1; min-width: 0; }
 .tree-tools { flex-wrap: wrap; }
+@container (max-width: 485px) {
+	.tree-body { flex-direction: column; }
+	.tree-list { flex: auto; min-height: 44px; max-height: 125px; }
+	.tree-field > span:first-child { width: 42%; overflow-wrap: anywhere; }
+}
 
 /* The left pane's tabs, and the Document Outline (decision 185). */
 .left-tabs { display: flex; border-bottom: 1px solid var(--vscode-panel-border, #8884); }

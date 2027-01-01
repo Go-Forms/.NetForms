@@ -50,6 +50,32 @@ public sealed class DesignerHostTests : IDisposable
     // --- the gate --------------------------------------------------------------------------------
 
     [Fact]
+    public void InlineChildrenAreSelectableBeforeFirstSaveAndKeepTheirIdsOnUndo()
+    {
+        var path = CopySample("Gallery/GalleryForm.Designer.cs");
+        string source = File.ReadAllText(path);
+        using var surface = DesignSurface.Open(path);
+        var initial = surface.Render();
+        var first = initial.Items.Single(i => i.Id == "button2");
+        Assert.Equal("flowLayoutPanel1", first.Parent);
+        Assert.Contains(initial.Items, i => i.Parent == "tableLayoutPanel1" && i.Type.EndsWith(".TextBox"));
+        Assert.Equal(source, File.ReadAllText(path));
+        Assert.False(surface.IsDirty);
+        var ids = initial.Items.Select(i => i.Id).Order().ToArray();
+        surface.Apply([new DesignerOp { Op = "setProp", Id = first.Id, Prop = "Text", Value = "Edited" }]);
+        Assert.Equal(ids, surface.Render().Items.Select(i => i.Id).Order());
+        Assert.Contains("button2.Text = \"Edited\";", surface.Source);
+        surface.Undo();
+        Assert.Equal(source, surface.Source);
+        Assert.Equal(ids, surface.Render().Items.Select(i => i.Id).Order());
+        surface.Redo();
+        surface.Save();
+        using var reopened = DesignSurface.Open(path);
+        Assert.Equal(ids, reopened.Render().Items.Select(i => i.Id).Order());
+        Assert.Equal("Edited", reopened.GetProperties(first.Id).Single(p => p.Name == "Text" && p.Editor != "binding").Value);
+    }
+
+    [Fact]
     public void MovingAControlInGallerySavesAndReadsBackTheSameModel()
     {
         var path = CopySample("Gallery/GalleryForm.Designer.cs");
@@ -144,6 +170,9 @@ public sealed class DesignerHostTests : IDisposable
         surface.Apply(new[] { new DesignerOp { Op = "add", Type = "System.Windows.Forms.PrintPreviewDialog" } });
         var dialog = (PrintPreviewDialog)surface.Model.Find("printPreviewDialog1")!.Instance;
         Assert.Null(dialog.Parent);
+        Assert.False(dialog.Visible);
+        Assert.False(dialog.IsHandleCreated);
+        Assert.DoesNotContain(dialog, Application.OpenForms.Cast<Form>());
         Assert.Contains(surface.Render().Tray, t => t.Id == "printPreviewDialog1");
         Assert.Contains("printPreviewDialog1 = new PrintPreviewDialog();", surface.Source);
         Assert.Contains("printPreviewDialog1.Name = \"printPreviewDialog1\";", surface.Source);
@@ -151,8 +180,13 @@ public sealed class DesignerHostTests : IDisposable
 
         // Duplicated (and so pasted), the copy goes to the tray too.
         surface.Apply(new[] { new DesignerOp { Op = "duplicate", Ids = new[] { "printPreviewDialog1" } } });
-        Assert.Null(((Control)surface.Model.Find("printPreviewDialog2")!.Instance).Parent);
+        Assert.True(dialog.IsDisposed);
+        var duplicate = (PrintPreviewDialog)surface.Model.Find("printPreviewDialog2")!.Instance;
+        Assert.Null(duplicate.Parent);
+        Assert.False(duplicate.Visible);
         Assert.Contains(surface.Render().Tray, t => t.Id == "printPreviewDialog2");
+        surface.Dispose();
+        Assert.True(duplicate.IsDisposed);
     }
 
     [Fact]
@@ -487,6 +521,9 @@ public sealed class DesignerHostTests : IDisposable
     {
         var path = CopySample("Gallery/GalleryForm.Designer.cs");
         using var surface = DesignSurface.Open(path);
+        // The inline buttons in the flow, table and scroll panel already occupy names.
+        string copyName = surface.Model.CreateUniqueName(typeof(Button));
+        Assert.NotEqual("button2", copyName);
         var text = surface.Copy(new[] { "groupBox1", "button1", "checkBox1" });
         Assert.True(DesignSurface.IsClipboardText(text));
 
@@ -507,15 +544,18 @@ public sealed class DesignerHostTests : IDisposable
         Assert.DoesNotContain(group.Parent.Controls.Cast<Control>(), c => c != group && c.Location == group.Location);
         Assert.Equal(original.Controls.Cast<Control>().Select(c => c.Text), group.Controls.Cast<Control>().Select(c => c.Text));
         Assert.Equal(original.Controls.Cast<Control>().Select(c => c.GetType()), group.Controls.Cast<Control>().Select(c => c.GetType()));
-        var button = (Button)model.Find("button2")!.Instance;
+        Assert.Equal("One", ((Button)model.Find("button2")!.Instance).Text);
+        var button = (Button)model.Find(copyName)!.Instance;
         Assert.Equal(((Button)model.Find("button1")!.Instance).Text, button.Text);
-        Assert.Contains("button2.Click += button1_Click;", surface.Source);
+        Assert.Same(group.Parent, button.Parent);
+        Assert.Contains($"{copyName}.Click += button1_Click;", surface.Source);
         // checkBox1 went along with its group box, not twice.
         Assert.Equal(4, group.Controls.Count);
-        Assert.Equal(new[] { "groupBox2", "button2" }, surface.Render().Select);
+        Assert.Equal(new[] { "groupBox2", copyName }, surface.Render().Select);
 
         var reread = new DesignerCodeReader().Read(surface.Source, new[] { surface.CompanionSource! }, path);
         Assert.Equal(4, ((GroupBox)reread.Find("groupBox2")!.Instance).Controls.Count);
+        Assert.Equal(button.Text, ((Button)reread.Find(copyName)!.Instance).Text);
     }
 
     [Fact]

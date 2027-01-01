@@ -38,6 +38,13 @@ public sealed partial class DesignSurface
                     headers.Add((column, new Rectangle(r.X, r.Y, r.Width, Math.Min(r.Height, grid.ColumnHeadersHeight))));
                 }
                 break;
+            case ToolBar tools:
+                foreach (ToolBarButton button in tools.Buttons)
+                    if (button.Visible) headers.Add((button, button.Rectangle));
+                break;
+            case StatusBar status when status.ShowPanels:
+                foreach (StatusBarPanel panel in status.Panels) headers.Add((panel, panel.Bounds));
+                break;
             case ListView list:
                 for (int i = 0; i < list.Columns.Count; i++) headers.Add((list.Columns[i], list.GetColumnHeaderBounds(i)));
                 break;

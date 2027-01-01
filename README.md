@@ -14,19 +14,18 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"></a>
 </p>
 
-The same `System.Windows.Forms` API, the same `Program.cs` / `MainForm.cs` / `MainForm.Designer.cs`, the same
-designer workflow — on .NET 10, painted identically on both systems by SkiaSharp, with Avalonia as the
-platform layer.
+NetForms implements the Windows Forms API on .NET 10. Keep your `Program.cs`, `MainForm.cs` and
+`MainForm.Designer.cs`. Avalonia hosts the windows and SkiaSharp draws the controls.
 
 ```diff
 -    <TargetFramework>net8.0-windows</TargetFramework>
 -    <UseWindowsForms>true</UseWindowsForms>
 +    <TargetFramework>net10.0</TargetFramework>
-+    <PackageReference Include="NetForms" Version="0.1.5" />
++    <PackageReference Include="NetForms" Version="0.2.0" />
 ```
 
-That is the whole migration for most projects — the code does not change. `netforms-convert` does it for
-you, .NET Framework projects included.
+The converter updates the project file and flags Windows-specific dependencies for review.
+Run `netforms-convert MyApp.csproj` to preview changes before using `--apply`.
 
 | The control gallery — the same pixels on Windows and Linux | A Visual Studio WinForms project after `netforms-convert`, running on Linux |
 |---|---|
@@ -38,7 +37,7 @@ Everything comes from NuGet.
 
 ```sh
 # a new app
-dotnet new install NetForms.Templates::0.1.5
+dotnet new install NetForms.Templates::0.2.0
 dotnet new netforms -n MyApp && cd MyApp && dotnet run
 
 # an existing WinForms app
@@ -55,36 +54,20 @@ Visual designer: **NetForms Designer** for VS Code (Marketplace and Open VSX) �
 
 ## Documentation
 
-On the website: **<https://go-forms.github.io/.NetForms/docs/>** (English and Russian). The API reference is
-Microsoft's — <https://learn.microsoft.com/dotnet/desktop/winforms/> — since NetForms is a copy of it. NetForms'
-own pages (the same Markdown is in [docs/](docs/README.md)):
+[Commands and API coverage](https://go-forms.github.io/.NetForms/docs/) · [Migration](docs/migrating.md) ·
+[Designer](docs/designer.md) · [Control libraries](docs/control-libraries.md) · [Portable sample](samples/Portable/README.md)
 
-- [Install and set up](https://go-forms.github.io/.NetForms/docs/install.html)
-- [Getting started](https://go-forms.github.io/.NetForms/docs/getting-started.html)
-- [Moving a WinForms project](https://go-forms.github.io/.NetForms/docs/migrating.html)
-- [Compatibility guide](https://go-forms.github.io/.NetForms/docs/compatibility.html) — .NET versions, OSes, the state of every control, what is missing
-- [API coverage](https://go-forms.github.io/.NetForms/docs/api/) — generated, type by type
-- [The visual designer](https://go-forms.github.io/.NetForms/docs/designer.html)
-- [Control libraries in the designer](https://go-forms.github.io/.NetForms/docs/control-libraries.html) — your own controls, NuGet packages, `.dll`s in the toolbox
+## Compatibility in this source tree
 
-## Status
+The [API comparison](docs/api/README.md) with .NET 10 matches **1,429 of 1,429 types** and
+**16,434 of 16,434 declarations** across five assemblies. This includes protected nested types,
+the optional `NetForms.WindowsForms.Design` package and the Microsoft accessibility contracts.
+Use [Microsoft Learn](https://learn.microsoft.com/en-us/dotnet/api/system.windows.forms?view=windowsdesktop-10.0)
+for the API reference.
 
-Preview. Measured, not guessed:
-
-- **API:** 761 of the 1254 public types of `System.Windows.Forms` + `System.Drawing.Common` complete,
-  141 partial, 352 missing ([coverage](docs/api/README.md)).
-- **Behaviour:** 641/641 tests; layout, event order, text metrics and designer output diffed against the real
-  WinForms on Windows and rendered offscreen on both OSes.
-- **Real projects:** 7/7 customer .NET Framework projects and 31/45 open-source WinForms projects convert
-  and build without manual edits.
-- **Designer:** your project's own controls and control libraries built for NetForms (NuGet, `.dll`, other
-  projects) in the toolbox and live on the canvas ([control libraries](docs/control-libraries.md)).
-- **Printing:** `PrintDocument`, the print, page setup and preview dialogs, printers from CUPS on Linux and winspool on
-  Windows; print to PDF. Sample: `samples/Printing`.
-- **Extra controls:** the `NetForms.ExtraControls` package — toggle switch, rating stars, round progress, gradient panel,
-  colour picker, countdown timer — ready for the designer's toolbox.
-- Not yet: screen readers (the accessibility model is there), `WebBrowser`, dark theme, third-party control
-  packages built for the real WinForms.
+Check [runtime differences](docs/compatibility.md) before porting applications that depend on native windows,
+ActiveX, printing or an embedded browser. [Source compatibility results](docs/api/usage.md) cover 63 C# source sets.
+Published packages may lag behind this branch.
 
 ## Repository
 
@@ -93,6 +76,7 @@ src/NetForms                  System.Windows.Forms: Control, Form, Application, 
 src/NetForms.Drawing          System.Drawing on SkiaSharp
 src/NetForms.Platform*        platform layer (Avalonia 12)
 src/NetForms.Design*          designer host: reads/writes InitializeComponent with Roslyn
+src/NetForms.WindowsForms.Design   optional design-time API and serializers
 src/NetForms.ExtraControls    extra controls (NuGet package NetForms.ExtraControls)
 designer/                     VS Code extension
 templates/                    dotnet new templates (NuGet package NetForms.Templates)

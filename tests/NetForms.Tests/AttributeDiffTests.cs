@@ -21,25 +21,6 @@ public class AttributeDiffTests
 
     public AttributeDiffTests(ITestOutputHelper output) => _output = output;
 
-    /// <summary>
-    /// Fresh instances whose ShouldSerializeValue legitimately differs (Ф5.2). Everything else must agree:
-    /// a difference is a line the designer code writer would add or drop.
-    /// </summary>
-    private static readonly HashSet<string> KnownFreshSerializationDifferences = new(StringComparer.Ordinal)
-    {
-        // IntegralHeight trims a new WinForms list box to 94px, off its DefaultSize; ours keeps 96.
-        // The writer always writes a control's Size anyway (the VS designer does).
-        "System.Windows.Forms.ListBox.Size",
-        "System.Windows.Forms.CheckedListBox.Size",
-        // Designer-shadowed in VS (ControlDesigner) and in our writer; the raw TabPage answer is moot.
-        "System.Windows.Forms.TabPage.Enabled",
-        "System.Windows.Forms.TabPage.Visible",
-        // A hosted item not yet on a strip: WinForms reports a zero margin that differs from its
-        // DefaultMargin. Ours reports the default. On a strip (samples/Strips) both agree.
-        "System.Windows.Forms.ToolStripProgressBar.Margin",
-        "System.Windows.Forms.ToolStripTextBox.Margin",
-    };
-
     [Fact]
     public void DesignTimeMetadataMatchesRealWinForms()
     {
@@ -73,7 +54,7 @@ public class AttributeDiffTests
 
         foreach (var (typeName, theirType) in theirs)
         {
-            if (!ours.TryGetValue(typeName, out var ourType)) { missingTypes++; continue; }
+            if (!ours.TryGetValue(typeName, out var ourType)) { missingTypes++; failures.Add($"Missing type {typeName}"); continue; }
             comparedTypes++;
             if (theirType.DefaultEvent != ourType.DefaultEvent)
                 failures.Add($"{typeName}: [DefaultEvent] WinForms={theirType.DefaultEvent ?? "(none)"} NetForms={ourType.DefaultEvent ?? "(none)"}");
@@ -82,7 +63,7 @@ public class AttributeDiffTests
 
             foreach (var (memberName, theirs2) in theirType.Members)
             {
-                if (!ourType.Members.TryGetValue(memberName, out var ours2)) { missingMembers++; continue; }
+                if (!ourType.Members.TryGetValue(memberName, out var ours2)) { missingMembers++; failures.Add($"Missing {typeName}.{memberName}"); continue; }
                 comparedMembers++;
 
                 var where = $"{typeName}.{memberName}";
@@ -96,8 +77,7 @@ public class AttributeDiffTests
                     failures.Add($"{where}: Localizable WinForms={theirs2.Localizable} NetForms={ours2.Localizable}");
                 if (theirs2.HasDefaultValue != ours2.HasDefaultValue || theirs2.DefaultValue != ours2.DefaultValue)
                     failures.Add($"{where}: DefaultValue WinForms={Show(theirs2)} NetForms={Show(ours2)}");
-                if (theirs2.ShouldSerialize != null && ours2.ShouldSerialize != null && theirs2.ShouldSerialize != ours2.ShouldSerialize
-                    && !KnownFreshSerializationDifferences.Contains(where))
+                if (theirs2.ShouldSerialize != null && ours2.ShouldSerialize != null && theirs2.ShouldSerialize != ours2.ShouldSerialize)
                     serializeDiffs.Add($"{where}: fresh instance ShouldSerializeValue WinForms={theirs2.ShouldSerialize} NetForms={ours2.ShouldSerialize}");
                 if (theirs2.HasActual && ours2.HasActual && theirs2.Actual != ours2.Actual)
                     actualDiffs.Add($"{where}: fresh instance WinForms={theirs2.Actual ?? "null"} NetForms={ours2.Actual ?? "null"}");
@@ -105,8 +85,7 @@ public class AttributeDiffTests
         }
 
         var summary = $"compared {comparedMembers} members over {comparedTypes} types; " +
-                      $"{missingTypes} types and {missingMembers} members exist in WinForms but not here " +
-                      "(API coverage, not a 5.0 gate)";
+                      $"{missingTypes} missing types and {missingMembers} missing members";
         _output.WriteLine(summary);
 
         // The full list goes to a file: 6000 console lines are unreadable, and the file is the

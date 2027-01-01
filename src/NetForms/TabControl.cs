@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using TabItemState = System.Windows.Forms.VisualStyles.TabItemState;
 
 namespace System.Windows.Forms;
 
@@ -71,7 +72,25 @@ public class TabControlCancelEventArgs : CancelEventArgs
 [DefaultProperty("Text")]
 public class TabPage : Panel
 {
+    protected override Control.ControlCollection CreateControlsInstance() => new TabPageControlCollection(this);
+
+    public class TabPageControlCollection : Control.ControlCollection
+    {
+        public TabPageControlCollection(TabPage owner) : base(owner) { }
+
+        public override void Add(Control? value)
+        {
+            if (value is TabPage) throw new ArgumentException("A TabPage must belong to a TabControl.");
+            base.Add(value);
+        }
+    }
+
     internal override bool ShouldSerializeLocation() => Location != Point.Empty;
+
+    // TabPage redeclares these properties. Its raw descriptors always return true.
+    // The form designer supplies its own defaults for the design-time shadows.
+    private new bool ShouldSerializeEnabled() => true;
+    private new bool ShouldSerializeVisible() => true;
 
     private string? _toolTipText;
 
@@ -94,7 +113,7 @@ public class TabPage : Panel
     public override AnchorStyles Anchor
     {
         get => base.Anchor;
-        set { }
+        set => base.Anchor = value;
     }
 
     [Category("Layout")]
@@ -107,7 +126,7 @@ public class TabPage : Panel
     public override DockStyle Dock
     {
         get => base.Dock;
-        set { }
+        set => base.Dock = value;
     }
 
     [Description("The text that is shown when the mouse hovers over this tab.")]
@@ -122,12 +141,37 @@ public class TabPage : Panel
     [Description("Identifies the image displayed on the tab.")]
     [DefaultValue(-1)]
     [Localizable(true)]
-    public int ImageIndex { get; set; } = -1;
+    [TypeConverter(typeof(ImageIndexConverter))]
+    public int ImageIndex
+    {
+        get => _imageIndex;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, -1);
+            _imageIndex = value;
+            _imageKey = string.Empty;
+            Parent?.Invalidate();
+        }
+    }
+
+    private int _imageIndex = -1;
+    private string _imageKey = string.Empty;
 
     [Description("Identifies the image displayed on the tab.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string ImageKey { get; set; } = string.Empty;
+    [System.Diagnostics.CodeAnalysis.AllowNull]
+    [TypeConverter(typeof(ImageKeyConverter))]
+    public string ImageKey
+    {
+        get => _imageKey;
+        set
+        {
+            _imageKey = value ?? string.Empty;
+            _imageIndex = -1;
+            Parent?.Invalidate();
+        }
+    }
 
     private bool _useVisualStyleBackColor;
 
@@ -386,6 +430,8 @@ public class TabControl : Control
 
     private readonly TabPageCollection _pages;
     private int _selectedIndex = -1;
+    private ImageList? _imageList;
+    private bool _rightToLeftLayout;
     private TabAlignment _alignment = TabAlignment.Top;
     private TabAppearance _appearance = TabAppearance.Normal;
     private TabSizeMode _sizeMode = TabSizeMode.Normal;
@@ -439,6 +485,78 @@ public class TabControl : Control
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public int TabCount => _pages.Count;
 
+    [Category("Appearance")]
+    [Description("The list of images used in the tab headers.")]
+    [DefaultValue(null)]
+    public ImageList? ImageList
+    {
+        get => _imageList;
+        set
+        {
+            if (value == _imageList) return;
+            DetachImageList();
+            _imageList = value;
+            if (value != null)
+            {
+                value.Disposed += ImageListDisposed;
+                value.RecreateHandle += ImagesChanged;
+            }
+            ImagesChanged(this, EventArgs.Empty);
+        }
+    }
+
+    private void DetachImageList()
+    {
+        if (_imageList == null) return;
+        _imageList.Disposed -= ImageListDisposed;
+        _imageList.RecreateHandle -= ImagesChanged;
+        _imageList = null;
+    }
+
+    private void ImageListDisposed(object? sender, EventArgs e) => ImageList = null;
+
+    private void ImagesChanged(object? sender, EventArgs e)
+    {
+        PerformLayout();
+        Invalidate();
+    }
+
+    private Image? TabImage(TabPage page) => page.ImageKey.Length != 0
+        ? _imageList?.Images[page.ImageKey] : _imageList?.Images.GetImage(page.ImageIndex);
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) DetachImageList();
+        base.Dispose(disposing);
+    }
+
+    [Category("Appearance")]
+    [Description("Mirror the tab strip when RightToLeft is enabled.")]
+    [DefaultValue(false)]
+    [Localizable(true)]
+    public virtual bool RightToLeftLayout
+    {
+        get => _rightToLeftLayout;
+        set
+        {
+            if (_rightToLeftLayout == value) return;
+            _rightToLeftLayout = value;
+            OnRightToLeftLayoutChanged(EventArgs.Empty);
+        }
+    }
+
+    [Category("Property Changed")]
+    [Description("Occurs when the RightToLeftLayout property changes.")]
+    public event EventHandler? RightToLeftLayoutChanged;
+
+    protected virtual void OnRightToLeftLayoutChanged(EventArgs e)
+    {
+        Invalidate();
+        RightToLeftLayoutChanged?.Invoke(this, e);
+    }
+
+    private bool MirroredTabs => _rightToLeftLayout && RightToLeft == RightToLeft.Yes;
+
     [Category("Behavior")]
     [Description("The index of the currently selected item.")]
     [DefaultValue(-1)]
@@ -449,8 +567,14 @@ public class TabControl : Control
         set
         {
             if (value < -1) throw new ArgumentOutOfRangeException(nameof(value));
-            if (value >= _pages.Count) value = _pages.Count - 1;
             if (_selectedIndex == value) return;
+            if (!Created && !DesignMode)
+            {
+                _selectedIndex = value;
+                LayoutPages();
+                return;
+            }
+            if (value >= _pages.Count) return;
             SelectCore(value, fromUser: false);
         }
     }
@@ -559,7 +683,7 @@ public class TabControl : Control
     /// the edge, and the page area begins 2px after it - (4, 24) for the default font, which is what the
     /// VS designer writes into <c>tabPage1.Location</c>.
     /// </summary>
-    private int TabHeight => _itemSize.Height > 0 ? _itemSize.Height : Font.Height + 4;
+    private int TabHeight => _itemSize.Height > 0 ? _itemSize.Height : Math.Max(Font.Height, _imageList?.ImageSize.Height ?? 0) + 4;
 
     private int StripHeight => TabHeight + 2;
 
@@ -594,7 +718,7 @@ public class TabControl : Control
         for (int i = 0; i < _pages.Count; i++)
         {
             int w = TabWidth(i);
-            if (i == index) return new Rectangle(x, y, w, h);
+            if (i == index) return new Rectangle(MirroredTabs ? Width - x - w : x, y, w, h);
             x += w;
         }
         return Rectangle.Empty;
@@ -607,7 +731,8 @@ public class TabControl : Control
         // The text's own extent (no GDI padding) plus Padding.X on each side: 45 + 12 = 57 for "Controls".
         var size = TextRenderer.MeasureText(_pages[index].Text, Font, new Size(int.MaxValue, int.MaxValue),
             TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-        return Math.Max(_itemSize.Width, size.Width + 2 * _padding.X);
+        int extra = TabImage(_pages[index]) != null ? _imageList!.ImageSize.Width + _padding.X : 0;
+        return Math.Max(_itemSize.Width, size.Width + 2 * _padding.X + extra);
     }
 
     private int TabAt(Point p)
@@ -619,13 +744,20 @@ public class TabControl : Control
         return -1;
     }
 
-    protected override ControlCollection CreateControlsInstance() => new ControlCollection(this);
+    protected override Control.ControlCollection CreateControlsInstance() => new ControlCollection(this);
+
+    protected override void OnCreateControl()
+    {
+        if (_pages.Count > 0 && (_selectedIndex < 0 || _selectedIndex >= _pages.Count)) _selectedIndex = 0;
+        LayoutPages();
+        base.OnCreateControl();
+    }
 
     internal void PageAdded(TabPage page)
     {
         page.Visible = false;
         LayoutPages();
-        if (_selectedIndex < 0 && _pages.Count > 0) SelectCore(0, fromUser: false);
+        if (_selectedIndex < 0 && _pages.Count > 0 && (Created || DesignMode)) SelectCore(0, fromUser: false);
         Invalidate();
     }
 
@@ -696,20 +828,57 @@ public class TabControl : Control
         OnSelectedIndexChanged(EventArgs.Empty);
     }
 
-    public void SelectTab(int index) => SelectedIndex = index;
+    public Control GetControl(int index) => _pages[index];
 
-    public void SelectTab(TabPage tabPage) => SelectedTab = tabPage;
+    protected virtual object[] GetItems() => GetItems(typeof(TabPage));
+
+    protected virtual object[] GetItems(Type baseType)
+    {
+        var result = (object[])Array.CreateInstance(baseType, _pages.Count);
+        for (int i = 0; i < _pages.Count; i++) result[i] = _pages[i];
+        return result;
+    }
+
+    protected string GetToolTipText(object item) => item is TabPage page ? page.ToolTipText : string.Empty;
+
+    protected void RemoveAll() => _pages.Clear();
+
+    protected void UpdateTabSelection(bool updateFocus)
+    {
+        LayoutPages();
+        if (updateFocus) SelectedTab?.SelectNextControl(null, true, true, true, false);
+    }
+
+    public void SelectTab(int index)
+    {
+        if ((uint)index >= (uint)_pages.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        SelectedIndex = index;
+    }
+
+    public void SelectTab(TabPage tabPage)
+    {
+        ArgumentNullException.ThrowIfNull(tabPage);
+        SelectTab(_pages.IndexOf(tabPage));
+    }
 
     public void SelectTab(string tabPageName)
     {
-        var page = _pages[tabPageName];
-        if (page != null) SelectedTab = page;
+        SelectTab(_pages[tabPageName]!);
     }
 
     public void DeselectTab(int index)
     {
-        if (index == _selectedIndex) SelectedIndex = (index + 1) % Math.Max(1, _pages.Count);
+        if ((uint)index >= (uint)_pages.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        if (index == _selectedIndex) SelectedIndex = (index + 1) % _pages.Count;
     }
+
+    public void DeselectTab(TabPage tabPage)
+    {
+        ArgumentNullException.ThrowIfNull(tabPage);
+        DeselectTab(_pages.IndexOf(tabPage));
+    }
+
+    public void DeselectTab(string tabPageName) => DeselectTab(_pages[tabPageName]!);
 
     protected virtual void OnSelecting(TabControlCancelEventArgs e) => Selecting?.Invoke(this, e);
     protected virtual void OnSelected(TabControlEventArgs e) => Selected?.Invoke(this, e);
@@ -755,19 +924,19 @@ public class TabControl : Control
     protected override bool IsInputKey(Keys keyData) =>
         (keyData & Keys.KeyCode) is Keys.Left or Keys.Right or Keys.Home or Keys.End || base.IsInputKey(keyData);
 
-    protected override void OnKeyDown(KeyEventArgs e)
+    protected override void OnKeyDown(KeyEventArgs ke)
     {
         if (_pages.Count > 0)
         {
-            switch (e.KeyCode)
+            switch (ke.KeyCode)
             {
-                case Keys.Left: SelectCore(Math.Max(0, _selectedIndex - 1), true); e.Handled = true; break;
-                case Keys.Right: SelectCore(Math.Min(_pages.Count - 1, _selectedIndex + 1), true); e.Handled = true; break;
-                case Keys.Home: SelectCore(0, true); e.Handled = true; break;
-                case Keys.End: SelectCore(_pages.Count - 1, true); e.Handled = true; break;
+                case Keys.Left: SelectCore(Math.Max(0, _selectedIndex - 1), true); ke.Handled = true; break;
+                case Keys.Right: SelectCore(Math.Min(_pages.Count - 1, _selectedIndex + 1), true); ke.Handled = true; break;
+                case Keys.Home: SelectCore(0, true); ke.Handled = true; break;
+                case Keys.End: SelectCore(_pages.Count - 1, true); ke.Handled = true; break;
             }
         }
-        base.OnKeyDown(e);
+        base.OnKeyDown(ke);
     }
 
     protected override bool ProcessDialogKey(Keys keyData)
@@ -807,9 +976,7 @@ public class TabControl : Control
             ? new Rectangle(0, 0, Width, Math.Max(0, Height - strip))
             : new Rectangle(0, strip, Width, Math.Max(0, Height - strip));
 
-        using (var pageBrush = new SolidBrush(PageColor)) g.FillRectangle(pageBrush, pageArea);
-        using var border = new Pen(Theme.ScrollThumb);
-        g.DrawRectangle(border, pageArea.X, pageArea.Y, pageArea.Width - 1, pageArea.Height - 1);
+        TabRenderer.DrawPage(g, pageArea, PageColor);
 
         for (int i = 0; i < _pages.Count; i++)
         {
@@ -838,35 +1005,28 @@ public class TabControl : Control
         {
             // The selected tab merges with the page: grows 2px and covers the page border.
             var r = bottom ? new Rectangle(rect.X - 2, rect.Y - 1, rect.Width + 4, rect.Height + 1) : new Rectangle(rect.X - 2, rect.Y - 2, rect.Width + 4, rect.Height + 3);
-            using var fill = new SolidBrush(PageColor);
-            g.FillRectangle(fill, r);
-            using var pen = new Pen(Theme.ScrollThumb);
-            if (bottom)
-            {
-                g.DrawLine(pen, r.X, r.Y, r.X, r.Bottom - 1);
-                g.DrawLine(pen, r.Right - 1, r.Y, r.Right - 1, r.Bottom - 1);
-                g.DrawLine(pen, r.X, r.Bottom - 1, r.Right - 1, r.Bottom - 1);
-            }
-            else
-            {
-                g.DrawLine(pen, r.X, r.Y, r.X, r.Bottom - 1);
-                g.DrawLine(pen, r.Right - 1, r.Y, r.Right - 1, r.Bottom - 1);
-                g.DrawLine(pen, r.X, r.Y, r.Right - 1, r.Y);
-            }
+            TabRenderer.DrawHeader(g, r, TabItemState.Selected, PageColor, bottom);
             rect = r;
         }
         else
         {
             var inset = bottom ? new Rectangle(rect.X, rect.Y, rect.Width, rect.Height - 2) : new Rectangle(rect.X, rect.Y + 2, rect.Width, rect.Height - 2);
-            var face = index == _hotTab ? Theme.ButtonFaceHot : Theme.ButtonFace;
-            using var fill = new SolidBrush(face);
-            g.FillRectangle(fill, inset);
-            using var pen = new Pen(Theme.ButtonBorder);
-            g.DrawRectangle(pen, inset.X, inset.Y, inset.Width - 1, inset.Height - 1);
+            var state = !Enabled ? TabItemState.Disabled : index == _hotTab ? TabItemState.Hot : TabItemState.Normal;
+            TabRenderer.DrawHeader(g, inset, state, PageColor, bottom);
         }
 
         var color = Enabled ? ForeColor : Theme.DisabledText;
-        TextRenderer.DrawText(g, page.Text, Font, rect, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        var textBounds = rect;
+        if (TabImage(page) is { } image)
+        {
+            var size = _imageList!.ImageSize;
+            int x = MirroredTabs ? rect.Right - _padding.X - size.Width : rect.X + _padding.X;
+            g.DrawImage(image, new Rectangle(x, rect.Y + (rect.Height - size.Height) / 2, size.Width, size.Height));
+            int reserved = size.Width + _padding.X;
+            if (!MirroredTabs) textBounds.X += reserved;
+            textBounds.Width = Math.Max(0, textBounds.Width - reserved);
+        }
+        TextRenderer.DrawText(g, page.Text, Font, textBounds, color, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
 
         if (selected && _stripFocused && ShowFocusCues)
         {
@@ -937,7 +1097,7 @@ public class TabControl : Control
 
         public void Add(string? key, string? text, string imageKey) => Add(new TabPage(text) { Name = key ?? string.Empty, ImageKey = imageKey });
 
-        public void AddRange(TabPage[] pages)
+        public void AddRange(params TabPage[] pages)
         {
             ArgumentNullException.ThrowIfNull(pages);
             foreach (var p in pages) Add(p);
@@ -972,19 +1132,19 @@ public class TabControl : Control
 
         public void RemoveAt(int index) => Controls.RemoveAt(index);
         public virtual void RemoveByKey(string? key) => Controls.RemoveByKey(key);
-        public void Clear() => Controls.Clear();
+        public virtual void Clear() => Controls.Clear();
 
         public void CopyTo(TabPage[] array, int index)
         {
             for (int i = 0; i < Count; i++) array[index + i] = this[i];
         }
 
-        public IEnumerator<TabPage> GetEnumerator()
+        public IEnumerator GetEnumerator() => ((IEnumerable<TabPage>)this).GetEnumerator();
+        IEnumerator<TabPage> IEnumerable<TabPage>.GetEnumerator()
         {
             for (int i = 0; i < Count; i++) yield return this[i];
         }
 
-        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
 
         TabPage IList<TabPage>.this[int index] { get => this[index]; set => this[index] = value; }
         void ICollection<TabPage>.Add(TabPage item) => Add(item);

@@ -1,6 +1,6 @@
 namespace System.Drawing.Drawing2D;
 
-public sealed class GraphicsContainer
+public sealed class GraphicsContainer : MarshalByRefObject
 {
     internal GraphicsContainer(GraphicsState state) => State = state;
 

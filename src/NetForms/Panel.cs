@@ -6,6 +6,7 @@ namespace System.Windows.Forms;
 
 [DefaultEvent("Paint")]
 [DefaultProperty("BorderStyle")]
+[Docking(DockingBehavior.Ask)]
 public class Panel : ScrollableControl
 {
     private BorderStyle _borderStyle = BorderStyle.None;
@@ -34,7 +35,6 @@ public class Panel : ScrollableControl
         }
     }
 
-    private AutoSizeMode _autoSizeMode = AutoSizeMode.GrowOnly;
 
     [Category("Layout")]
     [Description("Specifies the mode by which the user interface element automatically resizes itself.")]
@@ -42,16 +42,22 @@ public class Panel : ScrollableControl
     [Localizable(true)]
     public virtual AutoSizeMode AutoSizeMode
     {
-        get => _autoSizeMode;
+        get => GetAutoSizeMode();
         set
         {
-            if (_autoSizeMode == value) return;
-            _autoSizeMode = value;
+            if (GetAutoSizeMode() == value) return;
+            SetAutoSizeMode(value);
             if (AutoSize) AdjustSizeToPreferred();
         }
     }
 
-    internal override AutoSizeMode AutoSizeModeCore => _autoSizeMode;
+    internal override AutoSizeMode AutoSizeModeCore => GetAutoSizeMode();
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size extra = Padding.Size + new Size(2 * BorderSize, 2 * BorderSize);
+        return ConstrainPreferredSize(System.Windows.Forms.Layout.DefaultLayout.GetPreferredContentSize(this) + extra);
+    }
 
     private int BorderSize => _borderStyle == BorderStyle.None ? 0 : _borderStyle == BorderStyle.FixedSingle ? 1 : 2;
 
@@ -187,4 +193,7 @@ public class Panel : ScrollableControl
         add => base.TextChanged += value;
         remove => base.TextChanged -= value;
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void OnResize(EventArgs eventargs) => base.OnResize(eventargs);
 }

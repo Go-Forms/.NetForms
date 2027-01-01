@@ -14,19 +14,18 @@
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"></a>
 </p>
 
-Тот же API `System.Windows.Forms`, те же `Program.cs` / `MainForm.cs` / `MainForm.Designer.cs`, тот же
-порядок работы с дизайнером — на .NET 10, с одинаковой отрисовкой на обеих системах через SkiaSharp и
-Avalonia в роли платформенного слоя.
+NetForms реализует API Windows Forms на .NET 10. Можно сохранить `Program.cs`, `MainForm.cs` и
+`MainForm.Designer.cs`. За окна отвечает Avalonia, за отрисовку элементов управления — SkiaSharp.
 
 ```diff
 -    <TargetFramework>net8.0-windows</TargetFramework>
 -    <UseWindowsForms>true</UseWindowsForms>
 +    <TargetFramework>net10.0</TargetFramework>
-+    <PackageReference Include="NetForms" Version="0.1.5" />
++    <PackageReference Include="NetForms" Version="0.2.0" />
 ```
 
-Для большинства проектов это и есть весь перенос — код не меняется. `netforms-convert` сделает это за вас,
-включая проекты .NET Framework.
+Конвертер меняет файл проекта и показывает зависимости от Windows. Запустите
+`netforms-convert MyApp.csproj`, чтобы проверить изменения до применения `--apply`.
 
 | Витрина контролов — одни и те же пиксели на Windows и Linux | Проект WinForms из Visual Studio после `netforms-convert`, запущенный на Linux |
 |---|---|
@@ -38,7 +37,7 @@ Avalonia в роли платформенного слоя.
 
 ```sh
 # новое приложение
-dotnet new install NetForms.Templates::0.1.5
+dotnet new install NetForms.Templates::0.2.0
 dotnet new netforms -n MyApp && cd MyApp && dotnet run
 
 # готовое WinForms-приложение
@@ -55,36 +54,20 @@ Astra Linux, РЕД ОС и ALT: **[Установка и настройка](ht
 
 ## Документация
 
-На сайте: **<https://go-forms.github.io/.NetForms/ru/docs/>**. Справочник по API — от Microsoft,
-<https://learn.microsoft.com/ru-ru/dotnet/desktop/winforms/>: NetForms — его копия. Собственные страницы
-NetForms (тот же Markdown лежит в [docs/ru/](docs/ru/README.md)):
+[Команды и покрытие API](https://go-forms.github.io/.NetForms/ru/docs/) · [Перенос проекта](docs/ru/migrating.md) ·
+[Редактор форм](docs/ru/designer.md) · [Библиотеки элементов управления](docs/ru/control-libraries.md) ·
+[Пример для трёх платформ](samples/Portable/README.md)
 
-- [Установка и настройка](https://go-forms.github.io/.NetForms/ru/docs/install.html)
-- [Первое приложение](https://go-forms.github.io/.NetForms/ru/docs/getting-started.html)
-- [Перевод WinForms-проекта](https://go-forms.github.io/.NetForms/ru/docs/migrating.html)
-- [Совместимость](https://go-forms.github.io/.NetForms/ru/docs/compatibility.html) — версии .NET, ОС, состояние каждого контрола, чего нет
-- [Покрытие API](https://go-forms.github.io/.NetForms/docs/api/) — генерируется автоматически, по типам (англ.)
-- [Визуальный дизайнер](https://go-forms.github.io/.NetForms/ru/docs/designer.html)
-- [Библиотеки элементов управления](https://go-forms.github.io/.NetForms/ru/docs/control-libraries.html) — свои контролы, пакеты NuGet, `.dll` на панели элементов
+## Совместимость текущих исходников
 
-## Состояние
+При [сверке API](docs/api/README.md) с .NET 10 совпали **1 429 из 1 429 типов** и
+**16 434 из 16 434 объявлений** пяти сборок. В подсчёт входят защищённые вложенные типы,
+дополнительный пакет `NetForms.WindowsForms.Design` и интерфейсы доступности Microsoft.
+Справочник по API доступен на [Microsoft Learn](https://learn.microsoft.com/ru-ru/dotnet/api/system.windows.forms?view=windowsdesktop-10.0).
 
-Предварительная версия. Измерено, а не на глаз:
-
-- **API:** из 1254 публичных типов `System.Windows.Forms` + `System.Drawing.Common` 761 — полные,
-  141 — частично, 352 — нет ([покрытие](docs/api/README.md)).
-- **Поведение:** 641/641 тестов; раскладка, порядок событий, метрики текста и то, что пишет дизайнер,
-  сверяются с настоящим WinForms на Windows, отрисовка проверяется без окна на обеих ОС.
-- **Реальные проекты:** 7 из 7 проектов заказчика на .NET Framework и 31 из 45 открытых WinForms-проектов
-  переводятся и собираются без ручных правок.
-- **Дизайнер:** собственные контролы проекта и библиотеки контролов, собранные под NetForms (NuGet, `.dll`,
-  другие проекты), — на панели элементов и живые на холсте ([библиотеки элементов управления](docs/ru/control-libraries.md)).
-- **Печать:** `PrintDocument`, диалоги печати, параметров страницы и предпросмотра, принтеры из CUPS в Linux и winspool
-  в Windows; печать в PDF. Пример: `samples/Printing`.
-- **Дополнительные контролы:** пакет `NetForms.ExtraControls` — переключатель, звёзды рейтинга, круглый прогресс,
-  градиентная панель, выбор цвета, таймер обратного отсчёта — готовы для панели элементов дизайнера.
-- Пока нет: экранных дикторов (модель доступности есть), `WebBrowser`, тёмной темы, сторонних пакетов
-  контролов, собранных под настоящий WinForms.
+Перед переносом проверьте [ограничения платформ](docs/ru/compatibility.md), особенно для Win32, ActiveX,
+печати и встроенного браузера. [Проверка исходного кода](docs/api/usage.md) охватывает 63 набора файлов C#.
+В опубликованных пакетах часть изменений может ещё отсутствовать.
 
 ## Репозиторий
 
@@ -93,6 +76,7 @@ src/NetForms                  System.Windows.Forms: Control, Form, Application, 
 src/NetForms.Drawing          System.Drawing на SkiaSharp
 src/NetForms.Platform*        платформенный слой (Avalonia 12)
 src/NetForms.Design*          хост дизайнера: чтение и запись InitializeComponent через Roslyn
+src/NetForms.WindowsForms.Design   дополнительный API для редакторов и сериализации
 src/NetForms.ExtraControls    дополнительные контролы (NuGet-пакет NetForms.ExtraControls)
 designer/                     расширение VS Code
 templates/                    шаблоны dotnet new (пакет NuGet NetForms.Templates)

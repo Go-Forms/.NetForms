@@ -8,7 +8,7 @@ namespace System.Drawing;
 /// to device-independent pixels at 96 DPI, so 9pt is 12px on every platform.
 /// </summary>
 [System.ComponentModel.TypeConverter(typeof(FontConverter))]
-public sealed class Font : ICloneable, IDisposable
+public sealed partial class Font : MarshalByRefObject, ICloneable, IDisposable, System.Runtime.Serialization.ISerializable
 {
     private SKFont? _skFont;
 
@@ -29,6 +29,12 @@ public sealed class Font : ICloneable, IDisposable
         ArgumentNullException.ThrowIfNull(familyName);
         if (emSize <= 0 || float.IsNaN(emSize) || float.IsInfinity(emSize))
             throw new ArgumentException("Font size must be greater than zero.", nameof(emSize));
+        OriginalFontName = familyName;
+        if (familyName.StartsWith('@') && familyName.Length > 1)
+        {
+            gdiVerticalFont = true;
+            familyName = familyName[1..];
+        }
         Name = familyName;
         Size = emSize;
         Style = style;
@@ -63,7 +69,7 @@ public sealed class Font : ICloneable, IDisposable
     public GraphicsUnit Unit { get; }
     public byte GdiCharSet { get; }
     public bool GdiVerticalFont { get; }
-    public string OriginalFontName => Name;
+    public string OriginalFontName { get; }
     public string SystemFontName => string.Empty;
     public bool IsSystemFont => false;
 
@@ -75,7 +81,7 @@ public sealed class Font : ICloneable, IDisposable
     public float SizeInPoints => Unit switch
     {
         GraphicsUnit.Point => Size,
-        GraphicsUnit.Pixel => Size * 72f / 96f,
+        GraphicsUnit.World or GraphicsUnit.Pixel => Size * 72f / 96f,
         GraphicsUnit.Inch => Size * 72f,
         GraphicsUnit.Millimeter => Size * 72f / 25.4f,
         GraphicsUnit.Document => Size * 72f / 300f,
@@ -94,9 +100,13 @@ public sealed class Font : ICloneable, IDisposable
         return m.Descent - m.Ascent + m.Leading;
     }
 
-    public float GetHeight(Graphics graphics) => GetHeight();
+    public float GetHeight(Graphics graphics)
+    {
+        ArgumentNullException.ThrowIfNull(graphics);
+        return GetHeight() * graphics.ScaleForFont(this);
+    }
 
-    public float GetHeight(float dpi) => GetHeight() * dpi / 96f;
+    public float GetHeight(float dpi) => Unit is GraphicsUnit.World or GraphicsUnit.Pixel ? GetHeight() : GetHeight() * dpi / 96f;
 
     internal SKTypeface Typeface => SKFont.Typeface;
 

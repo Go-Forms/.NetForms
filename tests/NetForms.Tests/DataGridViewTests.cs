@@ -118,7 +118,7 @@ public class DataGridViewTests
         {
             Fonts.Add(cellStyle.Font);
             using var brush = new SolidBrush(cellStyle.ForeColor);
-            graphics.DrawString(formattedValue as string ?? "", cellStyle.Font, brush, cellBounds.Location);
+            graphics.DrawString(formattedValue as string ?? "", cellStyle.Font ?? Control.DefaultFont, brush, cellBounds.Location);
         }
     }
 
@@ -196,10 +196,9 @@ public class DataGridViewTests
             grid.PerformLayout();
             using var _bmp = grid.FindForm()!.Controls.Count > 0 ? RenderOnce(grid) : null;
 
-            // 500 wide, no row headers: a quarter and three quarters.
-            Assert.Equal(500, grid.Columns[0].Width + grid.Columns[1].Width);
-            Assert.InRange(grid.Columns[0].Width, 120, 130);
-            Assert.InRange(grid.Columns[1].Width, 370, 380);
+            // WinForms retains the divider pixel with row headers hidden.
+            Assert.Equal(125, grid.Columns[0].Width);
+            Assert.Equal(374, grid.Columns[1].Width);
         }
     }
 
@@ -292,7 +291,7 @@ public class DataGridViewTests
             window.Click(Center(grid.GetCellDisplayRectangle(1, 1, false)));
             Assert.Same(grid.Rows[1].Cells[1], grid.CurrentCell);
             Assert.Equal(new Point(1, 1), grid.CurrentCellAddress);
-            Assert.Equal(1, grid.SelectedCells.Count);
+            Assert.Single(grid.SelectedCells);
             Assert.True(selectionChanges > 0);
 
             // Ctrl extends, Shift covers the block.
@@ -318,7 +317,7 @@ public class DataGridViewTests
             grid.Rows.Add("4", "5", "6");
 
             window.Click(Center(grid.GetCellDisplayRectangle(1, 1, false)));
-            Assert.Equal(1, grid.SelectedRows.Count);
+            Assert.Single(grid.SelectedRows);
             Assert.Same(grid.Rows[1], grid.SelectedRows[0]);
             Assert.Equal(3, grid.SelectedCells.Count);
             Assert.True(grid.Rows[1].Selected);
@@ -409,7 +408,11 @@ public class DataGridViewTests
             grid.CellContentClick += (_, e) => clicks.Add(e.ColumnIndex);
 
             window.Click(Center(grid.GetCellDisplayRectangle(0, 0, false)));
-            window.Click(Center(grid.GetCellDisplayRectangle(1, 0, false)));
+            var link = grid.GetCellDisplayRectangle(1, 0, false);
+            window.Click(Center(link));
+            Assert.Equal(new[] { 0 }, clicks); // Empty space to the right of the link.
+            Assert.False(((DataGridViewLinkCell)grid[1, 0]).LinkVisited);
+            window.Click(new Point(link.Left + 10, link.Top + 10));
 
             Assert.Equal(new[] { 0, 1 }, clicks);
             Assert.Equal("Go", grid.Rows[0].Cells[0].FormattedValue);
@@ -534,7 +537,8 @@ public class DataGridViewTests
             Assert.Equal(3, grid.Columns.Count);
             Assert.Equal("Name", grid.Columns[0].HeaderText);
             Assert.IsType<DataGridViewCheckBoxColumn>(grid.Columns[2]);
-            Assert.Equal(2, grid.Rows.Count);
+            Assert.Equal(3, grid.Rows.Count);
+            Assert.Equal(2, grid.NewRowIndex);
             Assert.Equal("Ada", grid.Rows[0].Cells[0].Value);
             Assert.Equal(41, grid.Rows[1].Cells[1].Value);
 
@@ -546,9 +550,10 @@ public class DataGridViewTests
             grid.Rows[1].Cells[1].Value = 42;
             Assert.Equal(42, people[1].Age);
 
-            // The list's own notifications rebuild the rows.
+            // New records go above the row for additions.
             people.Add(new Person { Name = "Edsger", Age = 32 });
-            Assert.Equal(3, grid.Rows.Count);
+            Assert.Equal(4, grid.Rows.Count);
+            Assert.Equal(3, grid.NewRowIndex);
             Assert.Equal("Edsger", grid.Rows[2].Cells[0].Value);
         }
     }
@@ -605,10 +610,10 @@ public class DataGridViewTests
 
         // A BindingSource over a bare type gives an empty typed list you can add to.
         using var typed = new BindingSource { DataSource = typeof(Person) };
-        Assert.Equal(0, typed.Count);
-        var added = (Person)typed.AddNew();
+        Assert.Empty(typed);
+        var added = Assert.IsType<Person>(typed.AddNew());
         added.Name = "New";
-        Assert.Equal(1, typed.Count);
+        Assert.Single(typed);
     }
 
     [Fact]
@@ -621,11 +626,13 @@ public class DataGridViewTests
             using var source = new BindingSource { DataSource = people };
             grid.DataSource = source;
 
-            Assert.Equal(1, grid.Rows.Count);
+            Assert.Equal(2, grid.Rows.Count);
+            Assert.Equal(1, grid.NewRowIndex);
             Assert.Equal("Ada", grid.Rows[0].Cells["Name"].Value);
 
             people.Add(new Person { Name = "Alan" });
-            Assert.Equal(2, grid.Rows.Count);
+            Assert.Equal(3, grid.Rows.Count);
+            Assert.Equal(2, grid.NewRowIndex);
 
             // Rows cannot be added by hand while the grid is bound.
             Assert.Throws<InvalidOperationException>(() => grid.Rows.Add(new DataGridViewRow()));

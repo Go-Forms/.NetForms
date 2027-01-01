@@ -21,13 +21,18 @@ public class CursorConverter : TypeConverter
             .ToArray());
 
     public override bool CanConvertFrom(ITypeDescriptorContext? context, Type sourceType) =>
-        sourceType == typeof(string) || base.CanConvertFrom(context, sourceType);
+        sourceType == typeof(string) || sourceType == typeof(byte[]) || base.CanConvertFrom(context, sourceType);
 
     public override bool CanConvertTo(ITypeDescriptorContext? context, Type? destinationType) =>
-        destinationType == typeof(string) || destinationType == typeof(InstanceDescriptor) || base.CanConvertTo(context, destinationType);
+        destinationType == typeof(string) || destinationType == typeof(byte[]) || destinationType == typeof(InstanceDescriptor) || base.CanConvertTo(context, destinationType);
 
     public override object? ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
     {
+        if (value is byte[] data)
+        {
+            using var stream = new System.IO.MemoryStream(data, writable: false);
+            return new Cursor(stream);
+        }
         if (value is string text)
         {
             text = text.Trim();
@@ -42,6 +47,10 @@ public class CursorConverter : TypeConverter
     {
         if (value is Cursor cursor)
         {
+            if (destinationType == typeof(byte[])) return cursor.Source;
+            if (cursor.IsCustom && destinationType == typeof(string))
+                throw new FormatException("A custom cursor has no system cursor name.");
+            if (destinationType == typeof(string) && !cursor.IsCustom) return cursor.Name == "Wait" ? "WaitCursor" : cursor.Name;
             foreach (var (name, property, known) in s_known.Value)
             {
                 if (!known.Equals(cursor)) continue;
@@ -50,6 +59,7 @@ public class CursorConverter : TypeConverter
             }
             if (destinationType == typeof(string)) return cursor.ToString();
         }
+        if (value == null && destinationType == typeof(byte[])) return Array.Empty<byte>();
         if (value == null && destinationType == typeof(string)) return "(none)";
         return base.ConvertTo(context, culture, value, destinationType);
     }

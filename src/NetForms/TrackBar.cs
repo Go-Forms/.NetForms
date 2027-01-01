@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System;
 using System.Drawing;
+using System.Windows.Forms.VisualStyles;
 
 namespace System.Windows.Forms;
 
@@ -22,6 +23,8 @@ public enum TickStyle
 [DefaultProperty("Value")]
 public class TrackBar : Control, ISupportInitialize
 {
+    protected override ImeMode DefaultImeMode => ImeMode.Disable;
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -80,6 +83,8 @@ public class TrackBar : Control, ISupportInitialize
     private TickStyle _tickStyle = TickStyle.BottomRight;
     private bool _dragging;
     private bool _hot;
+    private bool _initializing;
+    private bool _rightToLeftLayout;
 
     public TrackBar()
     {
@@ -139,7 +144,7 @@ public class TrackBar : Control, ISupportInitialize
         get => _value;
         set
         {
-            if (value < _minimum || value > _maximum) throw new ArgumentOutOfRangeException(nameof(value), "Value must be between Minimum and Maximum.");
+            if (!_initializing && (value < _minimum || value > _maximum)) throw new ArgumentOutOfRangeException(nameof(value), "Value must be between Minimum and Maximum.");
             if (_value == value) return;
             _value = value;
             Invalidate();
@@ -231,14 +236,44 @@ public class TrackBar : Control, ISupportInitialize
         Invalidate();
     }
 
-    public void BeginInit() { }
+    public void BeginInit() => _initializing = true;
 
-    public void EndInit() { }
+    public void EndInit()
+    {
+        _initializing = false;
+        Value = Math.Clamp(_value, _minimum, _maximum);
+    }
+
+    [Category("Appearance")]
+    [Description("Mirror the slider layout for right-to-left languages.")]
+    [DefaultValue(false)]
+    [Localizable(true)]
+    public virtual bool RightToLeftLayout
+    {
+        get => _rightToLeftLayout;
+        set
+        {
+            if (_rightToLeftLayout == value) return;
+            _rightToLeftLayout = value;
+            OnRightToLeftLayoutChanged(EventArgs.Empty);
+        }
+    }
+
+    [Category("Property Changed")]
+    [Description("Occurs when the RightToLeftLayout property changes.")]
+    public event EventHandler? RightToLeftLayoutChanged;
+
+    protected virtual void OnRightToLeftLayoutChanged(EventArgs e)
+    {
+        Invalidate();
+        RightToLeftLayoutChanged?.Invoke(this, e);
+    }
 
     protected virtual void OnScroll(EventArgs e) => Scroll?.Invoke(this, e);
     protected virtual void OnValueChanged(EventArgs e) => ValueChanged?.Invoke(this, e);
 
     private bool Horizontal => _orientation == Orientation.Horizontal;
+    private bool Mirrored => Horizontal && RightToLeft == RightToLeft.Yes && RightToLeftLayout;
 
     private int TrackLength => Math.Max(1, (Horizontal ? Width : Height) - 2 * EdgePadding - ThumbLength);
 
@@ -246,18 +281,19 @@ public class TrackBar : Control, ISupportInitialize
 
     private int ValueToPosition(int value)
     {
-        int range = _maximum - _minimum;
-        if (range <= 0) return TrackStart;
-        int pos = TrackStart + (int)Math.Round((double)TrackLength * (value - _minimum) / range);
-        return Horizontal ? pos : (Height - pos);
+        long range = (long)_maximum - _minimum;
+        int pos = TrackStart;
+        if (range > 0) pos += (int)Math.Round(TrackLength * ((double)Math.Clamp(value, _minimum, _maximum) - _minimum) / range);
+        return !Horizontal ? Height - pos : Mirrored ? Width - pos : pos;
     }
 
     private int PositionToValue(int pos)
     {
         if (!Horizontal) pos = Height - pos;
-        int range = _maximum - _minimum;
+        else if (Mirrored) pos = Width - pos;
+        long range = (long)_maximum - _minimum;
         double t = Math.Clamp((pos - TrackStart) / (double)TrackLength, 0, 1);
-        return _minimum + (int)Math.Round(t * range);
+        return (int)(_minimum + Math.Round(t * range));
     }
 
     private int CrossCenter
@@ -285,9 +321,9 @@ public class TrackBar : Control, ISupportInitialize
         }
     }
 
-    private void SetValueFromUser(int value)
+    private void SetValueFromUser(long candidate)
     {
-        value = Math.Clamp(value, _minimum, _maximum);
+        int value = (int)Math.Clamp(candidate, _minimum, _maximum);
         if (value == _value) return;
         _value = value;
         Invalidate();
@@ -308,8 +344,8 @@ public class TrackBar : Control, ISupportInitialize
             {
                 int pos = Horizontal ? e.X : e.Y;
                 int thumbPos = ValueToPosition(_value);
-                bool forward = Horizontal ? pos > thumbPos : pos < thumbPos;
-                SetValueFromUser(_value + (forward ? _largeChange : -_largeChange));
+                bool forward = Horizontal && !Mirrored ? pos > thumbPos : pos < thumbPos;
+                SetValueFromUser((long)_value + (forward ? _largeChange : -_largeChange));
             }
         }
         base.OnMouseDown(e);
@@ -348,7 +384,7 @@ public class TrackBar : Control, ISupportInitialize
     {
         int notches = e.Delta / 120;
         if (notches == 0) notches = Math.Sign(e.Delta);
-        SetValueFromUser(_value + notches * _smallChange);
+        SetValueFromUser((long)_value + (long)notches * _smallChange);
         base.OnMouseWheel(e);
     }
 
@@ -359,10 +395,12 @@ public class TrackBar : Control, ISupportInitialize
     {
         switch (e.KeyCode)
         {
-            case Keys.Left or Keys.Down: SetValueFromUser(_value - _smallChange); e.Handled = true; break;
-            case Keys.Right or Keys.Up: SetValueFromUser(_value + _smallChange); e.Handled = true; break;
-            case Keys.PageDown: SetValueFromUser(_value - _largeChange); e.Handled = true; break;
-            case Keys.PageUp: SetValueFromUser(_value + _largeChange); e.Handled = true; break;
+            case Keys.Left: SetValueFromUser((long)_value + (Mirrored ? _smallChange : -_smallChange)); e.Handled = true; break;
+            case Keys.Right: SetValueFromUser((long)_value + (Mirrored ? -_smallChange : _smallChange)); e.Handled = true; break;
+            case Keys.Down: SetValueFromUser((long)_value - _smallChange); e.Handled = true; break;
+            case Keys.Up: SetValueFromUser((long)_value + _smallChange); e.Handled = true; break;
+            case Keys.PageDown: SetValueFromUser((long)_value - _largeChange); e.Handled = true; break;
+            case Keys.PageUp: SetValueFromUser((long)_value + _largeChange); e.Handled = true; break;
             case Keys.Home: SetValueFromUser(_minimum); e.Handled = true; break;
             case Keys.End: SetValueFromUser(_maximum); e.Handled = true; break;
         }
@@ -392,24 +430,37 @@ public class TrackBar : Control, ISupportInitialize
         var track = Horizontal
             ? new Rectangle(start, c - TrackThickness / 2, TrackLength, TrackThickness)
             : new Rectangle(c - TrackThickness / 2, Height - end, TrackThickness, TrackLength);
-        using (var b = new SolidBrush(Theme.ProgressTrack)) g.FillRectangle(b, track);
-        using (var p = new Pen(Theme.ProgressTrackBorder)) g.DrawRectangle(p, track.X, track.Y, track.Width - 1, track.Height - 1);
+        if (Horizontal) TrackBarRenderer.DrawHorizontalTrack(g, track);
+        else TrackBarRenderer.DrawVerticalTrack(g, track);
 
         // Ticks.
         if (_tickStyle != TickStyle.None && _maximum > _minimum)
         {
             using var tick = new Pen(enabled ? Theme.ScrollArrow : Theme.ScrollThumbDisabled);
-            for (int v = _minimum; v <= _maximum; v += _tickFrequency)
+            // More than one tick per pixel is indistinguishable. Bound the work by the
+            // length of the track, even for the full signed integer range.
+            long range = (long)_maximum - _minimum;
+            long count = Math.Min(TrackLength, (range + _tickFrequency - 1) / _tickFrequency);
+            for (long i = 0; i < count; i++)
             {
-                DrawTick(g, tick, v, c);
+                long offset = range > (long)TrackLength * _tickFrequency
+                    ? (long)Math.Round((double)i * range / TrackLength)
+                    : i * _tickFrequency;
+                DrawTick(g, tick, (int)(_minimum + offset), c);
             }
-            if ((_maximum - _minimum) % _tickFrequency != 0) DrawTick(g, tick, _maximum, c);
+            DrawTick(g, tick, _maximum, c);
         }
 
         // Thumb.
-        var thumb = ThumbRectangle;
-        var face = !enabled ? Theme.ButtonFaceDisabled : _dragging ? Theme.ButtonBorderPressed : _hot ? Theme.ButtonBorderHot : Theme.Accent;
-        using (var b = new SolidBrush(face)) g.FillRectangle(b, thumb);
+        var state = !enabled ? TrackBarThumbState.Disabled : _dragging ? TrackBarThumbState.Pressed
+            : _hot ? TrackBarThumbState.Hot : TrackBarThumbState.Normal;
+        var direction = _tickStyle switch
+        {
+            TickStyle.BottomRight => Horizontal ? DockStyle.Bottom : DockStyle.Right,
+            TickStyle.TopLeft => Horizontal ? DockStyle.Top : DockStyle.Left,
+            _ => DockStyle.None,
+        };
+        TrackBarRenderer.Thumb(g, ThumbRectangle, state, direction);
 
         if (Focused && ShowFocusCues)
         {

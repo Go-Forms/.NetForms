@@ -1,24 +1,79 @@
 using System.Collections.Generic;
+using System.Buffers.Binary;
 using System.IO;
 using SkiaSharp;
 
 namespace System.Drawing.Imaging;
 
 /// <summary>
-/// The encoders GDI+ has and Skia does not: BMP (32 bpp with alpha, 24 bpp without), TIFF (uncompressed RGBA) and GIF
-/// (8 bpp with a fixed palette, a transparent index for transparent pixels, LZW). PNG, JPEG and WEBP are Skia's.
+/// The encoders GDI+ has and Skia does not: indexed and true-color BMP, and GIF
+/// (8 bpp with a local palette, transparent index and LZW).
 /// </summary>
 internal static class ImageEncoders
 {
-    public static void Encode(SKBitmap bitmap, ImageFormat format, Stream stream)
+    internal static void WriteBmp(Image image, Stream stream)
     {
-        using var rgba = ToRgba(bitmap);
-        var pixels = rgba.GetPixelSpan();
-        int w = rgba.Width, h = rgba.Height;
-        if (format.Equals(ImageFormat.Bmp) || format.Equals(ImageFormat.MemoryBmp)) WriteBmp(pixels, w, h, stream);
-        else if (format.Equals(ImageFormat.Tiff)) WriteTiff(pixels, w, h, stream);
-        else if (format.Equals(ImageFormat.Gif)) WriteGif(pixels, w, h, stream);
-        else throw new NotSupportedException($"No encoder for {format}.");
+        int w = image.Width, h = image.Height;
+        int horizontal = (int)Math.Round(image.HorizontalResolution / .0254);
+        int vertical = (int)Math.Round(image.VerticalResolution / .0254);
+        if (image.IsIndexed)
+        {
+            int bits = Image.GetPixelFormatSize(image.PixelFormat);
+            var colors = image.Palette.Entries;
+            int count = 1 << bits;
+            int stride = checked((int)(((long)w * bits + 31) / 32 * 4));
+            int start = 54 + count * 4;
+            using var bw = new BinaryWriter(stream, System.Text.Encoding.ASCII, leaveOpen: true);
+            bw.Write("BM"u8); bw.Write(checked(start + stride * h)); bw.Write(0); bw.Write(start);
+            bw.Write(40); bw.Write(w); bw.Write(h); bw.Write((short)1); bw.Write((short)bits);
+            bw.Write(0); bw.Write(stride * h); bw.Write(horizontal); bw.Write(vertical); bw.Write(count); bw.Write(0);
+            for (int i = 0; i < count; i++) bw.Write(i < colors.Length ? colors[i].ToArgb() & 0xFFFFFF : 0);
+            var row = new byte[stride];
+            for (int y = h - 1; y >= 0; y--)
+            {
+                Array.Clear(row);
+                for (int x = 0; x < w; x++)
+                    row[x * bits >> 3] |= (byte)(image.Indices![y * w + x] << (8 - bits - (x * bits & 7)));
+                bw.Write(row);
+            }
+            return;
+        }
+        using var rgba = ToRgba(image.SkBitmap!);
+        WriteBmp(rgba.GetPixelSpan(), w, h, stream, horizontal, vertical);
+    }
+
+    internal static void WriteJpeg(Image image, ReadOnlySpan<byte> encoded, Stream stream)
+    {
+        // Preserve the codec bitstream and express resolution in the JFIF
+        // header. Store EXIF tags separately so JPEG quantization stays intact.
+        int pos = 2;
+        stream.Write(encoded[..2]);
+        if (encoded.Length >= 18 && encoded[2] == 0xFF && encoded[3] == 0xE0 && encoded[6..].StartsWith("JFIF\0"u8))
+        {
+            int length = BinaryPrimitives.ReadUInt16BigEndian(encoded[4..]);
+            if (length >= 16 && length <= encoded.Length - 4)
+            {
+                Span<byte> header = stackalloc byte[16];
+                encoded.Slice(2, 16).CopyTo(header);
+                header[11] = 1;
+                BinaryPrimitives.WriteUInt16BigEndian(header[12..], (ushort)Math.Clamp(Math.Round(image.HorizontalResolution), 1, 65535));
+                BinaryPrimitives.WriteUInt16BigEndian(header[14..], (ushort)Math.Clamp(Math.Round(image.VerticalResolution), 1, 65535));
+                stream.Write(header);
+                pos = length + 4;
+                stream.Write(encoded[18..pos]);
+            }
+        }
+        if (TiffDirectory.EncodeExif(image) is { } exif)
+        {
+            Span<byte> prefix = stackalloc byte[4];
+            prefix[0] = 255;
+            prefix[1] = 225;
+            BinaryPrimitives.WriteUInt16BigEndian(prefix[2..], checked((ushort)(exif.Length + 8)));
+            stream.Write(prefix);
+            stream.Write("Exif\0\0"u8);
+            stream.Write(exif);
+        }
+        stream.Write(encoded[pos..]);
     }
 
     private static SKBitmap ToRgba(SKBitmap source)
@@ -39,7 +94,7 @@ internal static class ImageEncoders
 
     // --- BMP -------------------------------------------------------------------------------------------------
 
-    private static void WriteBmp(ReadOnlySpan<byte> rgba, int w, int h, Stream stream)
+    private static void WriteBmp(ReadOnlySpan<byte> rgba, int w, int h, Stream stream, int horizontal, int vertical)
     {
         bool alpha = HasAlpha(rgba);
         int bpp = alpha ? 32 : 24;
@@ -51,7 +106,7 @@ internal static class ImageEncoders
         bw.Write((byte)'B'); bw.Write((byte)'M'); bw.Write(size); bw.Write(0); bw.Write(offset);
         bw.Write(headerSize); bw.Write(w); bw.Write(h); bw.Write((short)1); bw.Write((short)bpp);
         bw.Write(alpha ? 3 : 0); // BI_BITFIELDS : BI_RGB
-        bw.Write(stride * h); bw.Write(3780); bw.Write(3780); bw.Write(0); bw.Write(0);
+        bw.Write(stride * h); bw.Write(horizontal); bw.Write(vertical); bw.Write(0); bw.Write(0);
         if (alpha)
         {
             bw.Write(0x00FF0000); bw.Write(0x0000FF00); bw.Write(0x000000FF); bw.Write(unchecked((int)0xFF000000));
@@ -72,73 +127,61 @@ internal static class ImageEncoders
         }
     }
 
-    // --- TIFF ------------------------------------------------------------------------------------------------
-
-    private static void WriteTiff(ReadOnlySpan<byte> rgba, int w, int h, Stream stream)
+    internal static void WriteGifFrame(Stream stream, Image image, bool first, bool multi, int delay)
     {
-        // Little-endian baseline TIFF: one strip of uncompressed RGBA (ExtraSamples = unassociated alpha).
-        using var bw = new BinaryWriter(stream, System.Text.Encoding.ASCII, leaveOpen: true);
-        const int entries = 11;
-        int ifdOffset = 8;
-        int ifdSize = 2 + entries * 12 + 4;
-        int bitsOffset = ifdOffset + ifdSize;
-        int resOffset = bitsOffset + 8;
-        int dataOffset = resOffset + 16;
-        bw.Write((byte)'I'); bw.Write((byte)'I'); bw.Write((short)42); bw.Write(ifdOffset);
-        bw.Write((short)entries);
-        void Entry(short tag, short type, int count, int value) { bw.Write(tag); bw.Write(type); bw.Write(count); bw.Write(value); }
-        Entry(256, 4, 1, w);                  // ImageWidth
-        Entry(257, 4, 1, h);                  // ImageLength
-        Entry(258, 3, 4, bitsOffset);         // BitsPerSample 8,8,8,8
-        Entry(259, 3, 1, 1);                  // Compression: none
-        Entry(262, 3, 1, 2);                  // Photometric: RGB
-        Entry(273, 4, 1, dataOffset);         // StripOffsets
-        Entry(277, 3, 1, 4);                  // SamplesPerPixel
-        Entry(278, 4, 1, h);                  // RowsPerStrip
-        Entry(279, 4, 1, w * h * 4);          // StripByteCounts
-        Entry(282, 5, 1, resOffset);          // XResolution
-        Entry(338, 3, 1, 2);                  // ExtraSamples: unassociated alpha
-        bw.Write(0);                          // no next IFD
-        bw.Write((short)8); bw.Write((short)8); bw.Write((short)8); bw.Write((short)8);
-        bw.Write(96); bw.Write(1); bw.Write(96); bw.Write(1);
-        bw.Write(rgba);
-    }
-
-    // --- GIF -------------------------------------------------------------------------------------------------
-
-    private static void WriteGif(ReadOnlySpan<byte> rgba, int w, int h, Stream stream)
-    {
-        // The palette: 6x7x6 levels of red, green and blue (252 colours), then black, white, grey and the transparent
-        // index 255. GDI+ writes GIFs with its own fixed halftone palette too.
-        var palette = new byte[256 * 3];
-        int n = 0;
-        for (int r = 0; r < 6; r++)
-            for (int g = 0; g < 7; g++)
-                for (int b = 0; b < 6; b++)
-                {
-                    palette[n * 3] = (byte)(r * 51); palette[n * 3 + 1] = (byte)(g * 255 / 6); palette[n * 3 + 2] = (byte)(b * 51);
-                    n++;
-                }
-        bool alpha = HasAlpha(rgba);
-        var indices = new byte[w * h];
-        for (int i = 0; i < indices.Length; i++)
+        if (image.Width > ushort.MaxValue || image.Height > ushort.MaxValue)
+            throw new ArgumentException("GIF dimensions cannot exceed 65535.");
+        using var rendered = image is Bitmap ? null : new Bitmap(image);
+        var source = rendered ?? (Bitmap)image;
+        int w = source.Width, h = source.Height;
+        bool alpha = false;
+        for (int y = 0; y < h && !alpha; y++)
+            for (int x = 0; x < w; x++)
+                if (source.GetPixel(x, y).A < 128) { alpha = true; break; }
+        ColorPalette colors;
+        byte[] indices;
+        if (source.Indices != null && source.Palette.Entries.Length is > 0 and <= 256)
         {
-            int s = i * 4;
-            if (alpha && rgba[s + 3] < 128) { indices[i] = 255; continue; }
-            int r = (rgba[s] * 5 + 127) / 255, g = (rgba[s + 1] * 6 + 127) / 255, b = (rgba[s + 2] * 5 + 127) / 255;
-            indices[i] = (byte)(r * 42 + g * 6 + b);
+            colors = source.Palette;
+            indices = source.Indices;
         }
-
-        using var bw = new BinaryWriter(stream, System.Text.Encoding.ASCII, leaveOpen: true);
-        bw.Write("GIF89a"u8.ToArray());
-        bw.Write((short)w); bw.Write((short)h);
-        bw.Write((byte)0xF7); bw.Write((byte)0); bw.Write((byte)0); // global table of 256 colours
-        bw.Write(palette);
-        if (alpha)
+        else
         {
-            bw.Write(new byte[] { 0x21, 0xF9, 4, 0x01, 0, 0, 255, 0 }); // graphic control: transparent index 255
+            colors = ColorPalette.CreateOptimalPalette(256, alpha, source);
+            indices = new PaletteMapper(colors, DitherType.ErrorDiffusion, 50).Map(source);
         }
-        bw.Write((byte)0x2C); bw.Write((short)0); bw.Write((short)0); bw.Write((short)w); bw.Write((short)h); bw.Write((byte)0);
+        byte[] palette = new byte[768];
+        for (int i = 0; i < colors.Entries.Length; i++)
+        {
+            var c = colors.Entries[i];
+            palette[i * 3] = c.R;
+            palette[i * 3 + 1] = c.G;
+            palette[i * 3 + 2] = c.B;
+        }
+        int transparent = alpha ? Array.FindIndex(colors.Entries, static c => c.A < 128) : -1;
+        using var bw = new BinaryWriter(stream, System.Text.Encoding.ASCII, leaveOpen: true);
+        if (first)
+        {
+            bw.Write("GIF89a"u8);
+            bw.Write((ushort)w); bw.Write((ushort)h);
+            bw.Write((byte)0xF7); bw.Write((byte)0); bw.Write((byte)0);
+            bw.Write(palette);
+            if (multi)
+            {
+                bw.Write(new byte[] { 0x21, 0xFF, 11 });
+                bw.Write("NETSCAPE2.0"u8);
+                bw.Write((byte)3); bw.Write((byte)1); bw.Write((ushort)(image.LoopCount ?? 0)); bw.Write((byte)0);
+            }
+        }
+        if (alpha || multi || delay > 0)
+        {
+            bw.Write(new byte[] { 0x21, 0xF9, 4, (byte)((multi ? 8 : 0) | (transparent >= 0 ? 1 : 0)) });
+            bw.Write((ushort)Math.Clamp(delay, 0, ushort.MaxValue));
+            bw.Write((byte)Math.Max(0, transparent)); bw.Write((byte)0);
+        }
+        bw.Write((byte)0x2C); bw.Write((short)0); bw.Write((short)0); bw.Write((ushort)w); bw.Write((ushort)h);
+        bw.Write((byte)(first ? 0 : 0x87));
+        if (!first) bw.Write(palette);
         const int minCodeSize = 8;
         bw.Write((byte)minCodeSize);
         var lzw = Lzw(indices, minCodeSize);
@@ -149,7 +192,6 @@ internal static class ImageEncoders
             bw.Write(lzw, i, len);
         }
         bw.Write((byte)0);
-        bw.Write((byte)0x3B);
     }
 
     private static byte[] Lzw(byte[] data, int minCodeSize)

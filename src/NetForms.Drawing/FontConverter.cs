@@ -15,6 +15,42 @@ public class FontConverter : TypeConverter
 {
     private const byte DefaultCharSet = 1;
 
+    public sealed class FontNameConverter : TypeConverter, IDisposable
+    {
+        private StandardValuesCollection? _names;
+
+        void IDisposable.Dispose() => _names = null;
+
+        public override bool CanConvertFrom(ITypeDescriptorContext? context, Type sourceType) =>
+            sourceType == typeof(string) || base.CanConvertFrom(context, sourceType);
+
+        public override object? ConvertFrom(ITypeDescriptorContext? context, CultureInfo? culture, object value)
+        {
+            if (value is not string prefix) return base.ConvertFrom(context, culture, value);
+            string? best = null;
+            foreach (string name in GetStandardValues(context))
+            {
+                if (!name.StartsWith(prefix, StringComparison.CurrentCultureIgnoreCase)) continue;
+                if (name.Length == prefix.Length) return name;
+                if (best == null || best.Length > name.Length) best = name;
+            }
+            return best ?? prefix;
+        }
+
+        public override bool GetStandardValuesSupported(ITypeDescriptorContext? context) => true;
+        public override bool GetStandardValuesExclusive(ITypeDescriptorContext? context) => false;
+        public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context) =>
+            _names ??= new StandardValuesCollection(FontFamily.Families.Select(f => f.Name)
+                .Distinct(StringComparer.CurrentCultureIgnoreCase).Order(StringComparer.CurrentCultureIgnoreCase).ToArray());
+    }
+
+    public class FontUnitConverter : EnumConverter
+    {
+        public FontUnitConverter() : base(typeof(GraphicsUnit)) { }
+        public override StandardValuesCollection GetStandardValues(ITypeDescriptorContext? context) =>
+            new(Enum.GetValues<GraphicsUnit>().Where(u => u != GraphicsUnit.Display).ToArray());
+    }
+
     public override bool CanConvertFrom(ITypeDescriptorContext? context, Type sourceType) =>
         sourceType == typeof(string) || base.CanConvertFrom(context, sourceType);
 

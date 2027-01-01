@@ -85,6 +85,10 @@ public class DefaultValueTests
     {
         // --- WinForms is inconsistent here too --------------------------------------------
         "GroupBox.TabStop", "PictureBox.TabStop",        // [DefaultValue(true)] inherited, actually false
+        // LayoutSettings is declared null, then the constructors select Table or Flow.
+        "StatusStrip.LayoutSettings", "ToolStripDropDown.LayoutSettings", "ToolStripDropDownMenu.LayoutSettings",
+        "ContextMenuStrip.LayoutSettings",
+        "MdiClient.Dock",                                // WinForms inherits None, but the client starts docked Fill
         "Splitter.TabStop",                              // the same (VS writes splitter1.TabStop = false on every splitter)
         "ToolStripPanel.TabStop",                        // the same: false in the constructor, the hidden TabStop inherits the default
         "DataGridViewTextBoxEditingControl.TabStop", "DataGridViewComboBoxEditingControl.TabStop", // the same: false in the constructor

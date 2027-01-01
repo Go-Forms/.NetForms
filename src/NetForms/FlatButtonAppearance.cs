@@ -30,6 +30,7 @@ public class FlatButtonAppearance
             ArgumentOutOfRangeException.ThrowIfNegative(value);
             if (_borderSize == value) return;
             _borderSize = value;
+            _owner.AdjustSizeToPreferred();
             _owner.Invalidate();
         }
     }

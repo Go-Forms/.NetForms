@@ -41,9 +41,12 @@ public class GroupBox : Control
     [Category("Behavior")]
     [Description("Specifies whether text rendering should be compatible with previous releases of Windows Forms.")]
     [DefaultValue(false)]
-    public bool UseCompatibleTextRendering { get; set; }
+    public bool UseCompatibleTextRendering
+    {
+        get => CompatibleRendering;
+        set => CompatibleRendering = value;
+    }
 
-    private AutoSizeMode _autoSizeMode = AutoSizeMode.GrowOnly;
 
     [Category("Layout")]
     [Description("Specifies the mode by which the user interface element automatically resizes itself.")]
@@ -51,16 +54,27 @@ public class GroupBox : Control
     [Localizable(true)]
     public virtual AutoSizeMode AutoSizeMode
     {
-        get => _autoSizeMode;
+        get => GetAutoSizeMode();
         set
         {
-            if (_autoSizeMode == value) return;
-            _autoSizeMode = value;
+            if (GetAutoSizeMode() == value) return;
+            SetAutoSizeMode(value);
             if (AutoSize) AdjustSizeToPreferred();
         }
     }
 
-    internal override AutoSizeMode AutoSizeModeCore => _autoSizeMode;
+    internal override AutoSizeMode AutoSizeModeCore => GetAutoSizeMode();
+
+    // WinForms initializes the caption height lazily in DisplayRectangle.
+    private int _captionHeight = -1;
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        var padding = Padding;
+        var origin = new Point(padding.Left, padding.Top);
+        var content = System.Windows.Forms.Layout.DefaultLayout.GetPreferredContentSize(this, origin);
+        return ConstrainPreferredSize(content + padding.Size + new Size(0, _captionHeight));
+    }
 
     [Description("Retrieves the display rectangle of this control.")]
     [Localizable(false)]
@@ -72,7 +86,7 @@ public class GroupBox : Control
         get
         {
             var p = Padding;
-            int top = Font.Height;
+            int top = _captionHeight = Font.Height;
             return new Rectangle(p.Left, top + p.Top, Math.Max(0, Width - p.Horizontal), Math.Max(0, Height - top - p.Vertical));
         }
     }
@@ -85,6 +99,7 @@ public class GroupBox : Control
 
     protected override void OnFontChanged(EventArgs e)
     {
+        _captionHeight = -1;
         base.OnFontChanged(e);
         PerformLayout(this, nameof(Font));
     }
@@ -95,7 +110,7 @@ public class GroupBox : Control
         var lineColor = _flatStyle == FlatStyle.Flat ? ForeColor : Theme.GroupBoxBorder;
         var textColor = Enabled ? ForeColor : Theme.DisabledText;
         var flags = RightToLeft == RightToLeft.Yes ? TextFormatFlags.Right : TextFormatFlags.Left;
-        GroupBoxRenderer.DrawFrame(e.Graphics, new Rectangle(0, 0, Width, Height), Text, Font, textColor, lineColor, flags);
+        GroupBoxRenderer.DrawFrame(e.Graphics, new Rectangle(0, 0, Width, Height), Text, Font, textColor, lineColor, flags, UseCompatibleTextRendering);
         base.OnPaint(e);
     }
 
@@ -123,7 +138,7 @@ public class GroupBox : Control
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
-    public new bool AllowDrop { get => base.AllowDrop; set => base.AllowDrop = value; }
+    public override bool AllowDrop { get => base.AllowDrop; set => base.AllowDrop = value; }
 
     [Category("Layout")]
     [DefaultValue(false)]

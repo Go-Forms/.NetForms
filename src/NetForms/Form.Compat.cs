@@ -50,7 +50,7 @@ public partial class Form
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public virtual Size AutoScaleBaseSize
     {
-        get => _autoScaleBaseSize.IsEmpty ? Size.Round(GetAutoScaleSize(Font)) : _autoScaleBaseSize;
+        get => _autoScaleBaseSize.IsEmpty ? Size.Round(MeasureAutoScaleSize(Font)) : _autoScaleBaseSize;
         set => _autoScaleBaseSize = value;
     }
 
@@ -69,7 +69,9 @@ public partial class Form
     /// <summary>The average character size of <paramref name="font"/>, as WinForms measures it for AutoScaleBaseSize.</summary>
     [EditorBrowsable(EditorBrowsableState.Never)]
     [Obsolete("This method has been deprecated. Use the AutoScaleDimensions property instead.  https://go.microsoft.com/fwlink/?linkid=14202")]
-    public static SizeF GetAutoScaleSize(Font font)
+    public static SizeF GetAutoScaleSize(Font font) => MeasureAutoScaleSize(font);
+
+    private static SizeF MeasureAutoScaleSize(Font font)
     {
         float width = 9.0f;
         try
@@ -85,6 +87,20 @@ public partial class Form
         }
         return new SizeF(width, font.Height);
     }
+
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [Obsolete("Use PerformAutoScale instead.")]
+    protected void ApplyAutoScaling()
+    {
+        Size basis = AutoScaleBaseSize;
+        Size current = Size.Round(MeasureAutoScaleSize(Font));
+        if (basis.Width > 0 && basis.Height > 0 && basis != current)
+            Scale(new SizeF((float)current.Width / basis.Width, (float)current.Height / basis.Height));
+        AutoScaleBaseSize = current;
+    }
+
+    protected override void ScaleMinMaxSize(float xScaleFactor, float yScaleFactor, bool updateContainerSize = true)
+        => ScaleSizeLimits(xScaleFactor, yScaleFactor);
 
     // --- .NET 1.x closing events --------------------------------------------------------------------------
 
@@ -179,7 +195,16 @@ public partial class Form
     [Category("Window Style")]
     [DefaultValue(false)]
     [Description("Determines whether a form has a Help button on the caption bar.")]
-    public bool HelpButton { get; set; }
+    public bool HelpButton
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            ApplyWindowAppearance();
+        }
+    }
 
     [Browsable(true)]
     [EditorBrowsable(EditorBrowsableState.Always)]
@@ -191,14 +216,38 @@ public partial class Form
 
     [Category("Window Style")]
     [Description("A color which will appear transparent when painted on the form.")]
-    public Color TransparencyKey { get; set; } = Color.Empty;
+    public Color TransparencyKey
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (!value.IsEmpty && !IsMdiContainer && !AllowTransparency) AllowTransparency = true;
+            else ApplyWindowAppearance();
+        }
+    } = Color.Empty;
 
     internal bool ShouldSerializeTransparencyKey() => !TransparencyKey.IsEmpty;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     [Description("Indicates whether the opacity of the control can be adjusted. ")]
-    public bool AllowTransparency { get; set; }
+    public bool AllowTransparency
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (!value)
+            {
+                Opacity = 1d;
+                TransparencyKey = Color.Empty;
+            }
+            ApplyWindowAppearance();
+        }
+    }
 
     private Rectangle _maximizedBounds;
 

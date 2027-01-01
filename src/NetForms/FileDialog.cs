@@ -1,6 +1,8 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Linq;
 using NetForms.Platform;
 
 namespace System.Windows.Forms;
@@ -8,6 +10,8 @@ namespace System.Windows.Forms;
 /// <summary>The base of the modal dialogs, as WinForms shapes it: <see cref="ShowDialog()"/> and <see cref="Reset"/>.</summary>
 public abstract class CommonDialog : Component
 {
+    public CommonDialog() { }
+
     [Category("Data")]
     [Description("User-defined data associated with the object.")]
     [DefaultValue(null)]
@@ -20,15 +24,49 @@ public abstract class CommonDialog : Component
 
     public abstract void Reset();
 
-    /// <summary>Shows the dialog; the handle is a WinForms leftover and is not used here.</summary>
+    /// <summary>Shows the dialog with the native owner handle when the platform exposes one.</summary>
     protected abstract bool RunDialog(IntPtr hwndOwner);
+
+    protected virtual IntPtr HookProc(IntPtr hWnd, int msg, IntPtr wparam, IntPtr lparam) => IntPtr.Zero;
+
+    protected virtual IntPtr OwnerWndProc(IntPtr hWnd, int msg, IntPtr wparam, IntPtr lparam)
+    {
+        if (msg == 0x0053) OnHelpRequest(EventArgs.Empty); // WM_HELP
+        return IntPtr.Zero;
+    }
+
+    private protected static IntPtr ApplicationInstance
+    {
+        get
+        {
+            if (!OperatingSystem.IsWindows()) return IntPtr.Zero;
+            using var process = Diagnostics.Process.GetCurrentProcess();
+            return process.MainModule?.BaseAddress ?? IntPtr.Zero;
+        }
+    }
+
+    private protected void ConnectDialog(Form dialog)
+    {
+        dialog.Load += (_, _) => HookProc(dialog.Handle, 0x0110, IntPtr.Zero, IntPtr.Zero); // WM_INITDIALOG
+        dialog.HelpRequested += (_, e) =>
+        {
+            OwnerWndProc(OwnerWindow?.Handle ?? IntPtr.Zero, 0x0053, IntPtr.Zero, IntPtr.Zero);
+            e.Handled = true;
+        };
+    }
 
     public DialogResult ShowDialog() => ShowDialog(null);
 
     public DialogResult ShowDialog(IWin32Window? owner)
     {
+        var previous = OwnerWindow;
         OwnerWindow = owner as Form ?? (owner as Control)?.FindForm() ?? Form.ActiveForm;
-        return RunDialog(IntPtr.Zero) ? DialogResult.OK : DialogResult.Cancel;
+        try
+        {
+            var handle = OwnerWindow?.Handle ?? owner?.Handle ?? IntPtr.Zero;
+            return RunDialog(handle) ? DialogResult.OK : DialogResult.Cancel;
+        }
+        finally { OwnerWindow = previous; }
     }
 
     /// <summary>The form the dialog is modal against; set by <see cref="ShowDialog(IWin32Window)"/>.</summary>
@@ -46,24 +84,50 @@ public abstract class FileDialog : CommonDialog
 {
     private string _fileName = string.Empty;
     private string[] _fileNames = Array.Empty<string>();
+    private string? _defaultExt, _initialDirectory, _title;
+    protected static readonly object EventFileOk = new();
 
     protected FileDialog() => Reset();
 
     [Description("Occurs when the user clicks the Open or Save button in the dialog box.")]
-    public event CancelEventHandler? FileOk;
+    public event CancelEventHandler? FileOk
+    {
+        add => Events.AddHandler(EventFileOk, value);
+        remove => Events.RemoveHandler(EventFileOk, value);
+    }
 
-    protected void OnFileOk(CancelEventArgs e) => FileOk?.Invoke(this, e);
+    protected void OnFileOk(CancelEventArgs e) => (Events[EventFileOk] as CancelEventHandler)?.Invoke(this, e);
+
+    protected override IntPtr HookProc(IntPtr hWnd, int msg, IntPtr wparam, IntPtr lparam) =>
+        base.HookProc(hWnd, msg, wparam, lparam);
+
+    protected virtual IntPtr Instance => ApplicationInstance;
+
+    // The protected mask includes only the flags exposed by WinForms to derived file dialogs.
+    protected int Options =>
+        (this is OpenFileDialog { ReadOnlyChecked: true } ? 1 : 0) |
+        (this is OpenFileDialog { ShowReadOnly: true } ? 0 : 4) |
+        (RestoreDirectory ? 8 : 0) | (ShowHelp ? 16 : 0) | (ValidateNames ? 0 : 0x100) |
+        (this is OpenFileDialog { Multiselect: true } ? 0x200 : 0) | (CheckPathExists ? 0x800 : 0) |
+        (this is OpenFileDialog { SelectReadOnly: false } ? 0x8000 : 0) |
+        (this is SaveFileDialog { CheckWriteAccess: false } ? 0x10000 : 0) |
+        (ShowPinnedPlaces ? 0 : 0x40000) | (DereferenceLinks ? 0 : 0x100000) |
+        (OkRequiresInteraction ? 0x200000 : 0) | (AddToRecent ? 0 : 0x2000000) |
+        (ShowHiddenFiles ? 0x10000000 : 0) |
+        (this is SaveFileDialog { ExpandedMode: true } ? 0x20000000 : 0) |
+        (this is OpenFileDialog { ShowPreview: true } ? 0x40000000 : 0);
 
     [Category("Data")]
     [Description("The file first shown in the dialog box, or the last one selected by the user.")]
     [DefaultValue("")]
+    [AllowNull]
     public virtual string FileName
     {
         get => _fileName;
         set
         {
             _fileName = value ?? string.Empty;
-            _fileNames = _fileName.Length > 0 ? new[] { _fileName } : Array.Empty<string>();
+            _fileNames = value is null ? Array.Empty<string>() : new[] { value };
         }
     }
 
@@ -77,6 +141,7 @@ public abstract class FileDialog : CommonDialog
     [Description("The file filters to display in the dialog box, for example, \"C# files|*.cs|All files|*.*\".")]
     [DefaultValue("")]
     [Localizable(true)]
+    [AllowNull]
     public string Filter
     {
         get => _filter;
@@ -99,18 +164,25 @@ public abstract class FileDialog : CommonDialog
     [Category("Data")]
     [Description("The initial directory for the dialog box.")]
     [DefaultValue("")]
-    public string InitialDirectory { get; set; } = string.Empty;
+    [AllowNull]
+    public string InitialDirectory { get => _initialDirectory ?? string.Empty; set => _initialDirectory = value; }
 
     [Category("Appearance")]
     [Description("The string to display in the title bar of the dialog box.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string Title { get; set; } = string.Empty;
+    [AllowNull]
+    public string Title { get => _title ?? string.Empty; set => _title = value; }
 
     [Category("Behavior")]
     [Description("The default file name extension. If the user types a file name, this extension is added at the end of the file name if one is not specified.")]
     [DefaultValue("")]
-    public string DefaultExt { get; set; } = string.Empty;
+    [AllowNull]
+    public string DefaultExt
+    {
+        get => _defaultExt ?? string.Empty;
+        set => _defaultExt = value?.StartsWith('.') == true ? value[1..] : value;
+    }
 
     [Category("Behavior")]
     [Description("Controls whether extensions are automatically added to file names.")]
@@ -120,7 +192,7 @@ public abstract class FileDialog : CommonDialog
     [Category("Behavior")]
     [Description("Checks that the specified file exists before returning from the dialog.")]
     [DefaultValue(false)]
-    public bool CheckFileExists { get; set; }
+    public virtual bool CheckFileExists { get; set; }
 
     [Category("Behavior")]
     [Description("Checks that the specified path exists before returning from the dialog.")]
@@ -152,12 +224,36 @@ public abstract class FileDialog : CommonDialog
     [DefaultValue(true)]
     public bool ValidateNames { get; set; } = true;
 
+    [Category("Behavior")]
+    [Description("Add the selected item to the list of recent documents.")]
+    [DefaultValue(true)]
+    public bool AddToRecent { get; set; } = true;
+
+    [Category("Behavior")]
+    [Description("Show hidden and system items in the picker.")]
+    [DefaultValue(false)]
+    public bool ShowHiddenFiles { get; set; }
+
+    [Category("Behavior")]
+    [Description("Show pinned locations in the navigation pane.")]
+    [DefaultValue(true)]
+    public bool ShowPinnedPlaces { get; set; } = true;
+
+    [Category("Behavior")]
+    [Description("Require a user action before enabling the confirmation button.")]
+    [DefaultValue(false)]
+    public bool OkRequiresInteraction { get; set; }
+
     [DefaultValue(true)]
     public bool AutoUpgradeEnabled { get; set; } = true;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public string? ClientGuid { get; set; }
+    public Guid? ClientGuid { get; set; }
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public FileDialogCustomPlacesCollection CustomPlaces { get; } = new();
 
     public override void Reset()
     {
@@ -169,6 +265,15 @@ public abstract class FileDialog : CommonDialog
         Title = string.Empty;
         DefaultExt = string.Empty;
         AddExtension = true;
+        AddToRecent = true;
+        ShowHiddenFiles = false;
+        ShowPinnedPlaces = true;
+        OkRequiresInteraction = false;
+        ClientGuid = null;
+        CustomPlaces.Clear();
+        DereferenceLinks = true;
+        ShowHelp = false;
+        SupportMultiDottedExtensions = false;
         CheckFileExists = false;
         CheckPathExists = true;
         RestoreDirectory = false;
@@ -180,32 +285,112 @@ public abstract class FileDialog : CommonDialog
         Title = Title,
         Filter = _filter,
         FilterIndex = FilterIndex,
-        InitialDirectory = InitialDirectory,
+        InitialDirectory = string.IsNullOrEmpty(InitialDirectory) && Path.IsPathFullyQualified(_fileName)
+            ? Path.GetDirectoryName(_fileName) ?? string.Empty : InitialDirectory,
         FileName = _fileName.Length > 0 ? Path.GetFileName(_fileName) : string.Empty,
         DefaultExt = DefaultExt,
         AddExtension = AddExtension,
+        SupportMultiDottedExtensions = SupportMultiDottedExtensions,
+        ClientGuid = ClientGuid,
+        AddToRecent = AddToRecent,
+        ShowHiddenFiles = ShowHiddenFiles,
+        ShowPinnedPlaces = ShowPinnedPlaces,
+        OkRequiresInteraction = OkRequiresInteraction,
+        CheckFileExists = CheckFileExists,
+        CheckPathExists = CheckPathExists,
+        ValidateNames = ValidateNames,
+        DereferenceLinks = DereferenceLinks,
+        RestoreDirectory = RestoreDirectory,
+        HelpLabel = SystemStrings.Get("Help"),
+        ReadOnlyLabel = SystemStrings.Get("Open as read-only"),
+        CustomPlaces = CustomPlaces.Where(p => p != null).Select(p => new FileDialogPlace(p.Path, p.KnownFolderGuid)).ToArray(),
     };
 
-    private protected bool Accept(string[]? paths)
+    private bool Accept(string[]? paths, FileDialogOptions options)
     {
         if (paths == null || paths.Length == 0) return false;
-        _fileNames = paths;
-        _fileName = paths[0];
-
-        var e = new CancelEventArgs();
-        OnFileOk(e);
-        if (e.Cancel)
+        var oldNames = _fileNames;
+        int oldFilter = FilterIndex;
+        bool oldReadOnly = this is OpenFileDialog { ReadOnlyChecked: true };
+        _fileNames = (string[])paths.Clone();
+        if (options.ValidateNames && options.GetDefaultExtension() is { } ext)
         {
-            _fileNames = Array.Empty<string>();
-            _fileName = string.Empty;
-            return false;
+            for (int i = 0; i < _fileNames.Length; i++)
+            {
+                if (Path.HasExtension(_fileNames[i])) continue;
+                string candidate = Path.ChangeExtension(_fileNames[i], ext);
+                if (!options.CheckFileExists || File.Exists(candidate)) _fileNames[i] = candidate;
+            }
         }
-        return true;
+        _fileName = _fileNames[0];
+        FilterIndex = options.FilterIndex;
+        if (this is OpenFileDialog open) open.ReadOnlyChecked = options.ReadOnlyChecked;
+        var e = new CancelEventArgs();
+        bool accepted = false;
+        try
+        {
+            OnFileOk(e);
+            accepted = !e.Cancel;
+            return accepted;
+        }
+        finally
+        {
+            if (!accepted)
+            {
+                _fileNames = oldNames;
+                _fileName = oldNames.Length == 0 ? string.Empty : oldNames[0];
+                FilterIndex = oldFilter;
+                if (this is OpenFileDialog dialog) dialog.ReadOnlyChecked = oldReadOnly;
+            }
+        }
     }
 
     private protected IPlatformWindow? OwnerPlatformWindow => OwnerWindow?.PlatformWindow;
 
+    private protected bool ChooseFiles(FileDialogOptions options, bool save)
+    {
+        bool? accepted = null;
+        if (ShowHelp) options.RequestHelp = () => OnHelpRequest(EventArgs.Empty);
+        options.ConfirmSelection = paths =>
+        {
+            bool result = Accept(paths, options);
+            accepted = result;
+            return result;
+        };
+        try
+        {
+            string[]? paths;
+            if (save)
+            {
+                string? path = Application.Platform.ShowSaveFileDialog(OwnerPlatformWindow, options);
+                paths = path == null ? null : new[] { path };
+            }
+            else paths = Application.Platform.ShowOpenFileDialog(OwnerPlatformWindow, options);
+            // Some storage providers return only a final result and have no pre-close callback.
+            return accepted ?? Accept(paths, options);
+        }
+        finally
+        {
+            options.ConfirmSelection = null;
+            options.RequestHelp = null;
+        }
+    }
+
     public override string ToString() => base.ToString() + ": Title: " + Title + ", FileName: " + _fileName;
+
+    protected override bool RunDialog(IntPtr hWndOwner)
+    {
+        var options = BuildOptions();
+        if (this is OpenFileDialog open)
+        {
+            options.Multiselect = open.Multiselect;
+            options.ShowPreview = open.ShowPreview;
+            options.SelectReadOnly = open.SelectReadOnly;
+            options.ShowReadOnly = open.ShowReadOnly;
+            options.ReadOnlyChecked = open.ReadOnlyChecked;
+        }
+        return ChooseFiles(options, save: false);
+    }
 }
 
 public class OpenFileDialog : FileDialog
@@ -221,7 +406,7 @@ public class OpenFileDialog : FileDialog
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string[] SafeFileNames => Array.ConvertAll(FileNames, f => System.IO.Path.GetFileName(f));
 
-    /// <summary>Whether the Open as read-only choice is offered selected (the system picker has none; kept for code that sets it).</summary>
+    /// <summary>Whether the user may select read-only files.</summary>
     [Category("Behavior")]
     [DefaultValue(true)]
     [Description("Indicates whether the read-only check box is selectable.")]
@@ -252,14 +437,9 @@ public class OpenFileDialog : FileDialog
         Multiselect = false;
         ReadOnlyChecked = false;
         ShowReadOnly = false;
+        ShowPreview = false;
+        SelectReadOnly = true;
         CheckFileExists = true;
-    }
-
-    protected override bool RunDialog(IntPtr hwndOwner)
-    {
-        var options = BuildOptions();
-        options.Multiselect = Multiselect;
-        return Accept(Application.Platform.ShowOpenFileDialog(OwnerPlatformWindow, options));
     }
 
     public Stream OpenFile()
@@ -277,11 +457,16 @@ public class OpenFileDialog : FileDialog
     [Browsable(true)]
     [EditorBrowsable(EditorBrowsableState.Always)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Visible)]
-    public new bool CheckFileExists { get => base.CheckFileExists; set => base.CheckFileExists = value; }
+    public override bool CheckFileExists { get => base.CheckFileExists; set => base.CheckFileExists = value; }
 }
 
 public class SaveFileDialog : FileDialog
 {
+    [Category("Behavior")]
+    [Description("Check write access before accepting a file name.")]
+    [DefaultValue(true)]
+    public bool CheckWriteAccess { get; set; } = true;
+
     [Category("Behavior")]
     [Description("Controls whether to prompt the user when an existing file is about to be overwritten. It is only applicable if 'ValidateNames' is set to true.")]
     [DefaultValue(true)]
@@ -301,14 +486,20 @@ public class SaveFileDialog : FileDialog
     {
         base.Reset();
         OverwritePrompt = true;
+        ExpandedMode = true;
+        CheckWriteAccess = true;
         CreatePrompt = false;
         CheckFileExists = false;
     }
 
-    protected override bool RunDialog(IntPtr hwndOwner)
+    protected override bool RunDialog(IntPtr hWndOwner)
     {
-        var path = Application.Platform.ShowSaveFileDialog(OwnerPlatformWindow, BuildOptions());
-        return Accept(path == null ? null : new[] { path });
+        var options = BuildOptions();
+        options.OverwritePrompt = OverwritePrompt;
+        options.CreatePrompt = CreatePrompt;
+        options.CheckWriteAccess = CheckWriteAccess;
+        options.ExpandedMode = ExpandedMode;
+        return ChooseFiles(options, save: true);
     }
 
     public Stream OpenFile()
@@ -322,24 +513,38 @@ public class SaveFileDialog : FileDialog
 [DefaultProperty("SelectedPath")]
 public class FolderBrowserDialog : CommonDialog
 {
+    private string[] _selectedPaths = Array.Empty<string>();
+    private string? _description, _initialDirectory;
+
     public FolderBrowserDialog() => Reset();
+
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Guid? ClientGuid { get; set; }
 
     [Category("Folder Browsing")]
     [Description("The path of the folder first selected in the dialog or the last one selected by the user.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string SelectedPath { get; set; } = string.Empty;
+    [AllowNull]
+    public string SelectedPath
+    {
+        get => _selectedPaths.Length == 0 ? string.Empty : _selectedPaths[0];
+        set => _selectedPaths = value is null ? Array.Empty<string>() : new[] { value };
+    }
 
     [Category("Folder Browsing")]
     [Description("The string that is displayed above the tree view control in the dialog box. This string can be used to specify instructions to the user.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string Description { get; set; } = string.Empty;
+    [AllowNull]
+    public string Description { get => _description ?? string.Empty; set => _description = value; }
 
     [Category("Folder Browsing")]
     [Description("The initial directory for the dialog box.")]
     [DefaultValue("")]
-    public string InitialDirectory { get; set; } = string.Empty;
+    [AllowNull]
+    public string InitialDirectory { get => _initialDirectory ?? string.Empty; set => _initialDirectory = value; }
 
     [Category("Folder Browsing")]
     [Description("Include the New Folder button in the dialog box.")]
@@ -352,6 +557,26 @@ public class FolderBrowserDialog : CommonDialog
     [Localizable(true)]
     public bool UseDescriptionForTitle { get; set; }
 
+    [Category("Behavior")]
+    [Description("Add the selected item to the list of recent documents.")]
+    [DefaultValue(true)]
+    public bool AddToRecent { get; set; } = true;
+
+    [Category("Behavior")]
+    [Description("Show hidden and system items in the picker.")]
+    [DefaultValue(false)]
+    public bool ShowHiddenFiles { get; set; }
+
+    [Category("Behavior")]
+    [Description("Show pinned locations in the navigation pane.")]
+    [DefaultValue(true)]
+    public bool ShowPinnedPlaces { get; set; } = true;
+
+    [Category("Behavior")]
+    [Description("Require a user action before enabling the confirmation button.")]
+    [DefaultValue(false)]
+    public bool OkRequiresInteraction { get; set; }
+
     [DefaultValue(true)]
     public bool AutoUpgradeEnabled { get; set; } = true;
 
@@ -363,7 +588,7 @@ public class FolderBrowserDialog : CommonDialog
     [Description("Retrieves the paths of all selected folders in the dialog box.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public string[] SelectedPaths => SelectedPath.Length > 0 ? new[] { SelectedPath } : Array.Empty<string>();
+    public string[] SelectedPaths => (string[])_selectedPaths.Clone();
 
     [Category("Folder Browsing")]
     [Description("The location of the root folder from which to start browsing. Only the specified folder and any subfolders that are beneath it will appear in the dialog box.")]
@@ -372,7 +597,13 @@ public class FolderBrowserDialog : CommonDialog
 
     public override void Reset()
     {
-        SelectedPath = string.Empty;
+        SelectedPath = null;
+        Multiselect = false;
+        AddToRecent = true;
+        ShowHiddenFiles = false;
+        ShowPinnedPlaces = true;
+        OkRequiresInteraction = false;
+        ClientGuid = null;
         Description = string.Empty;
         InitialDirectory = string.Empty;
         ShowNewFolderButton = true;
@@ -385,13 +616,22 @@ public class FolderBrowserDialog : CommonDialog
             : SelectedPath.Length > 0 ? SelectedPath
             : Environment.GetFolderPath(RootFolder);
 
-        var path = Application.Platform.ShowFolderDialog(OwnerWindow?.PlatformWindow, new FolderDialogOptions
+        var paths = Application.Platform.ShowFolderDialogs(OwnerWindow?.PlatformWindow, new FolderDialogOptions
         {
-            Title = UseDescriptionForTitle ? Description : Description,
+            Title = Description,
             InitialDirectory = start,
+            SelectedPath = SelectedPath,
+            UseDescriptionForTitle = UseDescriptionForTitle,
+            ShowNewFolderButton = ShowNewFolderButton,
+            Multiselect = Multiselect,
+            ClientGuid = ClientGuid,
+            AddToRecent = AddToRecent,
+            ShowHiddenFiles = ShowHiddenFiles,
+            ShowPinnedPlaces = ShowPinnedPlaces,
+            OkRequiresInteraction = OkRequiresInteraction,
         });
-        if (path == null) return false;
-        SelectedPath = path;
+        if (paths is not { Length: > 0 }) return false;
+        _selectedPaths = Multiselect ? (string[])paths.Clone() : new[] { paths[0] };
         return true;
     }
 

@@ -152,6 +152,7 @@ public sealed class PageSetupDialog : CommonDialog
     {
         if (_pageSettings == null) throw new ArgumentException("PageSettings must be set to show the dialog box.");
         using var form = new PageSetupForm(this, _pageSettings);
+        ConnectDialog(form);
         if (form.ShowDialog(OwnerWindow) != DialogResult.OK) return false;
         form.Apply();
         return true;

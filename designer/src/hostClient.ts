@@ -39,6 +39,8 @@ export interface HandlerLocation { file: string; method: string; line: number; c
 
 export interface DesignerView {
 	className: string;
+	language?: string;
+	languages?: string[];
 	rootType: string;
 	text: string;
 	width: number;

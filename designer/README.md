@@ -12,6 +12,9 @@ unchanged.
 
 ## Features
 
+- Choose a system cursor or load a `.cur` file from the **Cursor** row. The designer stores the image and hot spot in the form's resources.
+- Place a **WebBrowser** and edit its URL offline. At run time NetForms displays basic HTML and forms without executing JavaScript.
+
 - **Canvas.** Move, resize, snap lines to edges, centres and `Margin`/`Padding`, group selection
   (Ctrl/Shift), move into another container, Format → Align/Make Same Size/Spacing, zoom, lock,
   bring to front/send to back, tab order mode. Docked controls behave as in Visual Studio.
@@ -19,7 +22,7 @@ unchanged.
   right-click **context menu** as in Visual Studio.
 - **Toolbox** with search: click to add into the selected container, or drag to a point. Components
   (Timer, ToolTip, ImageList, menus, dialogs) go to the component tray.
-- **Properties and Events** by category, with an editor per type: booleans, enums, flags, colours,
+- **Properties and Events** by category, with an editor per type: booleans, enums, flags, shortcuts, colours,
   string collections one per line, `ListView` items with sub-items, `TreeView` nodes as an indented
   outline; reset to default. **+** next to an event (or a double-click on it, or on the control) writes a
   handler stub with the default name (`button1_Click`) in `MainForm.cs` and jumps to it; **→** goes to an
@@ -76,10 +79,13 @@ unchanged.
 | `netforms.checkForUpdates` | Look for a newer NetForms, extension and .NET SDK once a day (default: on). |
 | `netforms.snapToLines` | Snap while dragging (hold Alt to move freely). |
 
-## Not in this preview
+## Resources and translations
 
-Writing `.resx` (new images from the property grid, localizable forms), extender properties
-("ToolTip on toolTip1") in the property grid, a theme editor. See the
+Choose images and icons in the property grid. To translate a form, set its `Localizable` property to
+`True`, then choose a language on the toolbar. Translated properties go into the selected culture's
+`.resx` file. Choose **Default language** to change the form structure and shared properties.
+
+The webview does not yet host third-party designers or provide a theme editor. See the
 [compatibility guide](https://github.com/Go-Forms/.NetForms/blob/main/docs/compatibility.md) for the
 state of NetForms itself.
 

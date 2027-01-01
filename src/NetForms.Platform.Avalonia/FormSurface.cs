@@ -3,6 +3,8 @@ using Size = System.Drawing.Size;
 using Rectangle = System.Drawing.Rectangle;
 using Avalonia;
 using Avalonia.Input;
+using Avalonia.Input.TextInput;
+using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Platform;
 using Avalonia.Platform.Storage;
@@ -27,9 +29,54 @@ namespace NetForms.Platform.Avalonia;
 /// straight onto the GPU surface. OnPaint keeps WinForms' single-threaded contract, an
 /// Invalidate of a 75×23 button costs a 75×23 repaint, and nothing ever flickers.
 /// </summary>
-internal sealed class FormSurface : AvaloniaControl
+internal sealed partial class FormSurface : AvaloniaControl
 {
     private readonly IWindowHost _host;
+    private global::Avalonia.Controls.TopLevel? _topLevel;
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        _topLevel = global::Avalonia.Controls.TopLevel.GetTopLevel(this);
+        if (_topLevel == null) return;
+        _topLevel.ScalingChanged += OnScalingChanged;
+        _settings = global::Avalonia.Application.Current?.PlatformSettings;
+        if (_settings != null) _settings.ColorValuesChanged += OnColorValuesChanged;
+        OnScalingChanged(this, EventArgs.Empty);
+    }
+
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        if (_topLevel != null) _topLevel.ScalingChanged -= OnScalingChanged;
+        if (_settings != null) _settings.ColorValuesChanged -= OnColorValuesChanged;
+        _settings = null;
+        _topLevel = null;
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    private global::Avalonia.Platform.IPlatformSettings? _settings;
+
+    private void OnColorValuesChanged(object? sender, global::Avalonia.Platform.PlatformColorValues e) =>
+        _host.SystemColorsChanged();
+
+    private void OnScalingChanged(object? sender, EventArgs e)
+    {
+        if (_topLevel == null) return;
+        _dirtyAll = true;
+        _host.ScalingChanged(_topLevel.RenderScaling);
+        InvalidateVisual();
+    }
+
+    private readonly SurfaceTextClient _textClient;
+    private TextInputState? _textState;
+    private IPointer? _pointer;
+    internal void SetPointerCapture(bool capture) => _pointer?.Capture(capture ? this : null);
+    internal void ReleaseBuffer()
+    {
+        _backBuffer?.Dispose();
+        _backBuffer = null;
+        ReplaceCursor(null, null);
+    }
     private SKBitmap? _backBuffer;
     private Rectangle _dirty = Rectangle.Empty;
     private bool _dirtyAll = true;
@@ -43,6 +90,12 @@ internal sealed class FormSurface : AvaloniaControl
     public FormSurface(IWindowHost host)
     {
         _host = host;
+        _textClient = new SurfaceTextClient(this);
+        AddHandler(TextInputMethodClientRequestedEvent, (_, e) =>
+        {
+            UpdateTextInput();
+            e.Client = _textState == null ? null : _textClient;
+        });
         Focusable = true;
         IsHitTestVisible = true;
         ClipToBounds = true;
@@ -87,7 +140,7 @@ internal sealed class FormSurface : AvaloniaControl
         e.Handled = true;
     }
 
-    private static PlatformDragData ReadDragData(IDataTransfer transfer)
+    internal static PlatformDragData ReadDragData(IDataTransfer transfer)
     {
         var files = new System.Collections.Generic.List<string>();
         try
@@ -110,7 +163,43 @@ internal sealed class FormSurface : AvaloniaControl
         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException)
         {
         }
-        return new PlatformDragData { Files = files, Text = text };
+        byte[]? png = null;
+        try
+        {
+            if (transfer.TryGetBitmap() is { } bitmap)
+            {
+                using var buffer = new System.IO.MemoryStream();
+                bitmap.Save(buffer, global::Avalonia.Media.Imaging.PngBitmapEncoderOptions.Default);
+                png = buffer.ToArray();
+            }
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.IO.IOException)
+        {
+            // Some platform providers support only asynchronous access to this format.
+        }
+
+        System.Collections.Generic.Dictionary<string, string>? extra = null;
+        foreach (var format in transfer.Formats)
+        {
+            string? name = TransferFormats.ManagedName(format);
+            if (name is not ("Rich Text Format" or "HTML Format" or "Csv")) continue;
+            try
+            {
+                foreach (var item in transfer.GetItems(format))
+                {
+                    var value = item.TryGetRaw(format);
+                    string? content = value is byte[] bytes ? TransferFormats.Decode(name, bytes) : value as string;
+                    if (content == null) continue;
+                    (extra ??= new())[name] = content;
+                    break;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or System.IO.IOException)
+            {
+                // Keep the remaining formats usable.
+            }
+        }
+        return new PlatformDragData { Files = files, Text = text, ImagePng = png, TextFormats = extra };
     }
 
     private static PlatformDragEffects ToEffects(DragDropEffects effects)
@@ -134,6 +223,7 @@ internal sealed class FormSurface : AvaloniaControl
     /// <summary>Mark part of the client area (all of it for <c>null</c>) as needing a repaint.</summary>
     public void Invalidate(Rectangle? area)
     {
+        UpdateTextInput();
         if (area == null)
         {
             _dirtyAll = true;
@@ -210,11 +300,12 @@ internal sealed class FormSurface : AvaloniaControl
             canvas.ClipRect(new SKRect(clip.Left, clip.Top, clip.Right, clip.Bottom), SKClipOperation.Intersect, false);
             _host.Paint(canvas, new Size(w, h), clip);
             canvas.Flush();
+            if (!_transparencyKey.IsEmpty) ApplyColorKey(_backBuffer, canvas.DeviceClipBounds, _transparencyKey);
         }
 
         // The render thread gets its own copy; the back buffer stays ours to paint into.
         var snapshot = SKImage.FromBitmap(_backBuffer);
-        context.Custom(new BlitDrawOperation(snapshot, new AvaloniaRect(0, 0, w, h)));
+        context.Custom(new BlitDrawOperation(snapshot, new AvaloniaRect(0, 0, w, h), !_transparencyKey.IsEmpty));
     }
 
     // --- pointer ---------------------------------------------------------------------
@@ -241,6 +332,71 @@ internal sealed class FormSurface : AvaloniaControl
         return r;
     }
 
+    private global::Avalonia.Input.Cursor? _currentCursor;
+    private global::Avalonia.Media.Imaging.Bitmap? _cursorBitmap;
+
+    private void ReplaceCursor(global::Avalonia.Input.Cursor? cursor, global::Avalonia.Media.Imaging.Bitmap? image)
+    {
+        Cursor = cursor;
+        _currentCursor?.Dispose();
+        _cursorBitmap?.Dispose();
+        _currentCursor = cursor;
+        _cursorBitmap = image;
+    }
+
+    internal void SetCursor(byte[] png, System.Drawing.Point hotSpot)
+    {
+        using var buffer = new System.IO.MemoryStream(png, writable: false);
+        var image = new global::Avalonia.Media.Imaging.Bitmap(buffer);
+        var point = new PixelPoint(Math.Clamp(hotSpot.X, 0, image.PixelSize.Width - 1),
+            Math.Clamp(hotSpot.Y, 0, image.PixelSize.Height - 1));
+        try { ReplaceCursor(new global::Avalonia.Input.Cursor(image, point), image); }
+        catch (NotSupportedException)
+        {
+            image.Dispose();
+            SetCursor("Default");
+        }
+    }
+
+    internal void SetCursor(string cursorName)
+    {
+        var type = cursorName switch
+        {
+            "None" => StandardCursorType.None,
+            "Hand" => StandardCursorType.Hand,
+            "IBeam" => StandardCursorType.Ibeam,
+            "Wait" => StandardCursorType.Wait,
+            "Cross" => StandardCursorType.Cross,
+            "No" => StandardCursorType.No,
+            "SizeAll" => StandardCursorType.SizeAll,
+            "SizeNS" => StandardCursorType.SizeNorthSouth,
+            "SizeWE" => StandardCursorType.SizeWestEast,
+            "SizeNESW" => StandardCursorType.BottomLeftCorner,
+            "SizeNWSE" => StandardCursorType.BottomRightCorner,
+            "Help" => StandardCursorType.Help,
+            "AppStarting" => StandardCursorType.AppStarting,
+            "HSplit" => StandardCursorType.SizeNorthSouth,
+            "VSplit" => StandardCursorType.SizeWestEast,
+            "UpArrow" => StandardCursorType.UpArrow,
+            "NoMove2D" => StandardCursorType.SizeAll,
+            "NoMoveHoriz" => StandardCursorType.SizeWestEast,
+            "NoMoveVert" => StandardCursorType.SizeNorthSouth,
+            "PanEast" => StandardCursorType.RightSide,
+            "PanNE" => StandardCursorType.TopRightCorner,
+            "PanNorth" => StandardCursorType.TopSide,
+            "PanNW" => StandardCursorType.TopLeftCorner,
+            "PanSE" => StandardCursorType.BottomRightCorner,
+            "PanSouth" => StandardCursorType.BottomSide,
+            "PanSW" => StandardCursorType.BottomLeftCorner,
+            "PanWest" => StandardCursorType.LeftSide,
+            "DragCopy" => StandardCursorType.DragCopy,
+            "DragMove" => StandardCursorType.DragMove,
+            "DragLink" => StandardCursorType.DragLink,
+            _ => StandardCursorType.Arrow,
+        };
+        ReplaceCursor(new global::Avalonia.Input.Cursor(type), null);
+    }
+
     private static MouseButton ToButton(PointerUpdateKind kind) => kind switch
     {
         PointerUpdateKind.LeftButtonPressed or PointerUpdateKind.LeftButtonReleased => MouseButton.Left,
@@ -263,19 +419,22 @@ internal sealed class FormSurface : AvaloniaControl
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
+        _pointer = e.Pointer;
         var point = e.GetCurrentPoint(this);
-        var button = ToButton(point.Properties.PointerUpdateKind);
+        var button = e.Pointer.Type == PointerType.Touch ? MouseButton.Left : ToButton(point.Properties.PointerUpdateKind);
         Trace($"pressed {point.Properties.PointerUpdateKind} at {point.Position} clicks={e.ClickCount}");
         if (button == MouseButton.None) return;
         Focus();
         _host.MouseDown(button, ToPoint(point.Position), e.ClickCount, ToModifiers(e.KeyModifiers));
+        UpdateTextInput();
+        if (_textState != null) _textClient.ShowKeyboard();
         e.Handled = true;
     }
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         var point = e.GetCurrentPoint(this);
-        var button = ToButton(e.InitialPressMouseButton);
+        var button = e.Pointer.Type == PointerType.Touch ? MouseButton.Left : ToButton(e.InitialPressMouseButton);
         Trace($"released {e.InitialPressMouseButton} at {point.Position}");
         if (button == MouseButton.None) return;
         _host.MouseUp(button, ToPoint(point.Position), ToModifiers(e.KeyModifiers));
@@ -304,6 +463,44 @@ internal sealed class FormSurface : AvaloniaControl
     }
 
     // --- keyboard --------------------------------------------------------------------
+
+    private void UpdateTextInput()
+    {
+        var state = _host.GetTextInputState();
+        var old = _textState;
+        if (Equals(old, state)) return;
+        _textState = state;
+        if (!ReferenceEquals(old?.Identity, state?.Identity) || old?.Password != state?.Password || old?.Multiline != state?.Multiline)
+        {
+            TextInputOptions.SetMultiline(this, state?.Multiline ?? false);
+            TextInputOptions.SetContentType(this, state?.Password == true ? TextInputContentType.Password : TextInputContentType.Normal);
+            RaiseEvent(new TextInputMethodClientRequeryRequestedEventArgs
+            {
+                RoutedEvent = InputMethod.TextInputMethodClientRequeryRequestedEvent
+            });
+        }
+        _textClient.Changed();
+    }
+
+    private sealed class SurfaceTextClient(FormSurface surface) : TextInputMethodClient
+    {
+        public override Visual TextViewVisual => surface;
+        // Committed text and surrounding selection are supported; inline preedit is deferred.
+        public override bool SupportsPreedit => false;
+        public override bool SupportsSurroundingText => surface._textState is { Password: false };
+        public override string SurroundingText => surface._textState?.Text ?? string.Empty;
+        public override Rect CursorRectangle
+        {
+            get { var r = surface._textState?.Caret ?? Rectangle.Empty; return new(r.X, r.Y, r.Width, r.Height); }
+        }
+        public override TextSelection Selection
+        {
+            get => new(surface._textState?.SelectionStart ?? 0, surface._textState?.SelectionEnd ?? 0);
+            set { surface._host.SetTextInputSelection(value.Start, value.End); surface.UpdateTextInput(); }
+        }
+        internal void Changed() { RaiseSurroundingTextChanged(); RaiseSelectionChanged(); RaiseCursorRectangleChanged(); }
+        internal void ShowKeyboard() => RaiseInputPaneActivationRequested();
+    }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -334,15 +531,26 @@ internal sealed class FormSurface : AvaloniaControl
     {
         private readonly SKImage _image;
 
-        public BlitDrawOperation(SKImage image, AvaloniaRect bounds)
+        private readonly bool _keyed;
+
+        public BlitDrawOperation(SKImage image, AvaloniaRect bounds, bool keyed)
         {
+            _keyed = keyed;
             _image = image;
             Bounds = bounds;
         }
 
         public AvaloniaRect Bounds { get; }
 
-        public bool HitTest(AvaloniaPoint p) => Bounds.Contains(p);
+        public bool HitTest(AvaloniaPoint p)
+        {
+            if (!Bounds.Contains(p)) return false;
+            if (!_keyed) return true;
+            int x = (int)(p.X * _image.Width / Bounds.Width), y = (int)(p.Y * _image.Height / Bounds.Height);
+            if ((uint)x >= _image.Width || (uint)y >= _image.Height) return false;
+            using var pixels = _image.PeekPixels();
+            return pixels == null || pixels.GetPixelColor(x, y).Alpha != 0;
+        }
 
         public bool Equals(ICustomDrawOperation? other) => false;
 

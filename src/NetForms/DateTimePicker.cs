@@ -23,7 +23,7 @@ public enum DateTimePickerFormat
 [DefaultProperty("Value")]
 [DefaultEvent("ValueChanged")]
 [DefaultBindingProperty("Value")]
-public class DateTimePicker : Control
+public partial class DateTimePicker : Control
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -265,9 +265,9 @@ public class DateTimePicker : Control
 
     internal bool ShouldSerializeMaxDate() => _maxDate != s_maxDateTime;
 
-    public DateTime MinimumDateTime => s_minDateTime;
+    public static DateTime MinimumDateTime => s_minDateTime;
 
-    public DateTime MaximumDateTime => s_maxDateTime;
+    public static DateTime MaximumDateTime => s_maxDateTime;
 
     [Category("Appearance")]
     [RefreshProperties(RefreshProperties.Repaint)]
@@ -783,7 +783,8 @@ public class DateTimePicker : Control
         calendar.MaxDate = _maxDate;
         calendar.MaxSelectionCount = 1;
         calendar.SetDate(_value.Date);
-        var size = calendar.SingleMonthSize;
+        calendar.EnsureControlHandle();
+        var size = calendar.Size;
         var at = PointToScreen(new Point(_dropDownAlign == LeftRightAlignment.Right ? Width - size.Width : 0, Height));
         OnDropDown(EventArgs.Empty);
         _droppedDown = true;

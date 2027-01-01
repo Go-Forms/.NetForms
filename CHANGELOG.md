@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 — .NET 10 API coverage, portable hosts and designer support
+
+- Matched the names and signatures of all 1,429 types and 16,434 declarations checked across five .NET 10 reference assemblies. The [API report](https://github.com/Go-Forms/.NetForms/blob/v0.2.0/docs/api/README.md) includes protected nested types, design-time APIs and accessibility contracts. Review the [runtime limitations](https://github.com/Go-Forms/.NetForms/blob/v0.2.0/docs/compatibility.md) when porting applications.
+- Added the optional `NetForms.WindowsForms.Design` package, desktop host packaging and a [shared desktop, WebAssembly and Android sample](https://github.com/Go-Forms/.NetForms/tree/v0.2.0/samples/Portable). The browser and Android hosts are experimental.
+- Improved control lifetime, binding and virtual grids, menu behaviour, drawing, image codecs, accessibility and native Windows integration.
+- Added a managed HTML viewer for `WebBrowser` and support for windowed ActiveX controls on Windows. The viewer does not run arbitrary JavaScript.
+- Updated NetForms Designer to 0.3.0 with localized resource editing, keyboard shortcuts, image previews and classic control editors.
+
 ## 0.1.5 — nested menus stay open
 
 - **Fixed: a nested submenu closed before the mouse could reach it.** A submenu is a window of its own, so on the way

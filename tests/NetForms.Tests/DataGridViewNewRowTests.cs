@@ -29,9 +29,9 @@ public class DataGridViewNewRowTests
         var (form, grid) = ShowGrid();
         using (form)
         {
-            Assert.Equal(0, grid.Rows.Count);
+            Assert.Empty(grid.Rows);
             grid.Columns.Add("Name", "Name");
-            Assert.Equal(1, grid.Rows.Count);
+            Assert.Single(grid.Rows);
             Assert.True(grid.Rows[0].IsNewRow);
             Assert.Equal(0, grid.NewRowIndex);
 
@@ -57,17 +57,17 @@ public class DataGridViewNewRowTests
             Assert.True(grid.Rows[2].IsNewRow);
 
             grid.Rows.Clear();
-            Assert.Equal(1, grid.Rows.Count);
+            Assert.Single(grid.Rows);
             Assert.True(grid.Rows[0].IsNewRow);
 
             grid.AllowUserToAddRows = false;
-            Assert.Equal(0, grid.Rows.Count);
+            Assert.Empty(grid.Rows);
             Assert.Equal(-1, grid.NewRowIndex);
             grid.AllowUserToAddRows = true;
-            Assert.Equal(1, grid.Rows.Count);
+            Assert.Single(grid.Rows);
 
             grid.Columns.Clear();
-            Assert.Equal(0, grid.Rows.Count);
+            Assert.Empty(grid.Rows);
         }
     }
 
@@ -183,7 +183,9 @@ public class DataGridViewNewRowTests
             Assert.IsType<DataGridViewTextBoxColumn>(grid.Columns["Name"]);
             Assert.IsType<DataGridViewImageColumn>(grid.Columns["Photo"]);
             Assert.IsAssignableFrom<Image>(grid.Rows[0].Cells["Photo"].FormattedValue);
-            Assert.Equal(-1, grid.NewRowIndex);
+            Assert.Equal(1, grid.NewRowIndex);
+            Assert.True(grid.Rows[1].IsNewRow);
+            Assert.Null(grid.Rows[1].DataBoundItem);
         }
     }
 }

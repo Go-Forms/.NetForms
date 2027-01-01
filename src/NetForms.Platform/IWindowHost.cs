@@ -9,6 +9,8 @@ namespace NetForms.Platform;
 /// </summary>
 public interface IWindowHost
 {
+    IAccessibleNode? AutomationRoot => null;
+
     /// <summary>
     /// Paint onto <paramref name="canvas"/> (origin = client top-left). Only <paramref name="clip"/>
     /// needs repainting; the canvas is already clipped to it and the platform keeps the rest.
@@ -26,8 +28,17 @@ public interface IWindowHost
     bool KeyDown(int virtualKey, InputModifiers modifiers);
     bool KeyUp(int virtualKey, InputModifiers modifiers);
     void TextInput(string text);
+    /// <summary>Focused editable text, in form coordinates, for the platform input method.</summary>
+    TextInputState? GetTextInputState() => null;
+    void SetTextInputSelection(int start, int end) { }
 
     void Resized(Size clientSize);
+    /// <summary>Device pixels per logical pixel on the monitor of this surface.</summary>
+    void ScalingChanged(double scaling) { }
+    void SystemColorsChanged() { }
+    /// <summary>Return true to cancel a proposed keyboard layout change.</summary>
+    bool InputLanguageChanging(PlatformInputLanguage layout, bool systemCharSet) => false;
+    void InputLanguageChanged(PlatformInputLanguage layout, byte charSet) { }
     void Moved(Point location);
     void Activated();
     void Deactivated();
@@ -50,12 +61,17 @@ public interface IWindowHost
     PlatformDragEffects Drop(Point position, PlatformDragData data, PlatformDragEffects allowed, InputModifiers modifiers) => PlatformDragEffects.None;
 }
 
-/// <summary>What an OS drag carries, in the forms NetForms understands: file paths, text, an image as PNG.</summary>
+public sealed record TextInputState(object Identity, string Text, int SelectionStart, int SelectionEnd,
+    Rectangle Caret, bool Multiline, bool Password);
+
+/// <summary>File paths, text, formatted text and an image encoded as PNG from an OS drag.</summary>
 public sealed class PlatformDragData
 {
     public System.Collections.Generic.IReadOnlyList<string>? Files { get; init; }
 
     public string? Text { get; init; }
+
+    public System.Collections.Generic.IReadOnlyDictionary<string, string>? TextFormats { get; init; }
 
     public byte[]? ImagePng { get; init; }
 }

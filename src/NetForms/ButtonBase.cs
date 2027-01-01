@@ -1,12 +1,15 @@
 using System.ComponentModel;
 using System;
 using System.Drawing;
+using System.Windows.Input;
 
 namespace System.Windows.Forms;
 
 /// <summary>Shared behaviour of Button/CheckBox/RadioButton: press tracking, hover state, keyboard activation.</summary>
-public abstract class ButtonBase : Control
+public abstract partial class ButtonBase : Control
 {
+    protected override ImeMode DefaultImeMode => ImeMode.Disable;
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -36,6 +39,80 @@ public abstract class ButtonBase : Control
 
     protected override Size DefaultSize => new Size(75, 23);
 
+    // In particular, GrowOnly must not grow to fit a temporary default font
+    // before the button inherits the actual font of its parent.
+    internal override bool SizedByParentLayout => true;
+
+    private CommandBinding? _commandBinding;
+    private CommandBinding Binding => _commandBinding ??= new(value => Enabled = value, OnCommandChanged,
+        OnCommandParameterChanged, OnCommandCanExecuteChanged);
+
+    [Category("Data")]
+    [Description("The command executed when the button is clicked.")]
+    [Browsable(false)]
+    [Bindable(true)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public ICommand? Command
+    {
+        get => _commandBinding?.Command;
+        set => Binding.SetCommand(value, EnabledOwn);
+    }
+
+    [Category("Data")]
+    [Description("The parameter passed to the command.")]
+    [Bindable(true)]
+    [TypeConverter(typeof(StringConverter))]
+    public object? CommandParameter
+    {
+        get => _commandBinding?.Parameter;
+        set => Binding.Parameter = value;
+    }
+
+    internal bool ShouldSerializeCommandParameter() => CommandParameter != null;
+
+    [Category("Data")]
+    [Description("Occurs when the command changes.")]
+    public event EventHandler? CommandChanged;
+
+    [Category("Data")]
+    [Description("Occurs when the command parameter changes.")]
+    public event EventHandler? CommandParameterChanged;
+
+    [Category("Data")]
+    [Description("Occurs when the command reports a change in its availability.")]
+    public event EventHandler? CommandCanExecuteChanged;
+
+    protected virtual void OnCommandChanged(EventArgs e) => CommandChanged?.Invoke(this, e);
+
+    protected virtual void OnCommandParameterChanged(EventArgs e) => CommandParameterChanged?.Invoke(this, e);
+
+    protected virtual void OnCommandCanExecuteChanged(EventArgs e) => CommandCanExecuteChanged?.Invoke(this, e);
+
+    protected virtual void OnRequestCommandExecute(EventArgs e) => _commandBinding?.Execute();
+
+    protected override void OnClick(EventArgs e)
+    {
+        base.OnClick(e);
+        if (Command != null) OnRequestCommandExecute(e);
+    }
+
+    protected void ResetFlagsandPaint()
+    {
+        _mouseIsDown = _mouseIsPressed = _keyPressed = false;
+        Invalidate();
+        Update();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _commandBinding?.Dispose();
+            SetImageList(null);
+        }
+        base.Dispose(disposing);
+    }
+
     [Category("Appearance")]
     [Description("Determines the appearance of the control when a user moves the mouse over the control and clicks.")]
     [DefaultValue(FlatStyle.Standard)]
@@ -47,6 +124,7 @@ public abstract class ButtonBase : Control
         {
             if (_flatStyle == value) return;
             _flatStyle = value;
+            AdjustSizeToPreferred();
             Invalidate();
         }
     }
@@ -112,12 +190,26 @@ public abstract class ButtonBase : Control
     [Category("Appearance")]
     [Description("If true, the first character preceded by an ampersand (&&) will be used as the button's mnemonic key.")]
     [DefaultValue(true)]
-    public bool UseMnemonic { get; set; } = true;
+    public bool UseMnemonic
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            if (AutoSize) Parent?.PerformLayout(this, nameof(UseMnemonic));
+            Invalidate();
+        }
+    } = true;
 
     [Category("Behavior")]
     [Description("Specifies whether text rendering should be compatible with previous releases of Windows Forms.")]
     [DefaultValue(false)]
-    public bool UseCompatibleTextRendering { get; set; }
+    public bool UseCompatibleTextRendering
+    {
+        get => CompatibleRendering;
+        set => CompatibleRendering = value;
+    }
 
     [Category("Behavior")]
     [Description("Enables the automatic handling of text that extends beyond the width of the button.")]
@@ -133,7 +225,7 @@ public abstract class ButtonBase : Control
         {
             if (_image != null || _imageList == null) return _image;
             // No image of its own: the one ImageIndex or ImageKey names in the ImageList.
-            if (_imageIndex >= 0 && _imageIndex < _imageList.Images.Count) return _imageList.Images[_imageIndex];
+            if (ImageIndex >= 0) return _imageList.Images[ImageIndex];
             if (!string.IsNullOrEmpty(_imageKey)) return _imageList.Images[_imageKey];
             return null;
         }
@@ -145,7 +237,7 @@ public abstract class ButtonBase : Control
             {
                 _imageIndex = -1;
                 _imageKey = string.Empty;
-                _imageList = null;
+                SetImageList(null);
             }
             if (AutoSize) Parent?.PerformLayout(this, nameof(Image));
             Invalidate();
@@ -169,10 +261,33 @@ public abstract class ButtonBase : Control
         set
         {
             if (_imageList == value) return;
-            _imageList = value;
+            SetImageList(value);
             if (value != null) _image = null;
-            Invalidate();
+            ImagesChanged(this, EventArgs.Empty);
         }
+    }
+
+    private void SetImageList(ImageList? value)
+    {
+        if (_imageList != null)
+        {
+            _imageList.Disposed -= ImageListDisposed;
+            _imageList.RecreateHandle -= ImagesChanged;
+        }
+        _imageList = value;
+        if (value != null)
+        {
+            value.Disposed += ImageListDisposed;
+            value.RecreateHandle += ImagesChanged;
+        }
+    }
+
+    private void ImageListDisposed(object? sender, EventArgs e) => ImageList = null;
+
+    private void ImagesChanged(object? sender, EventArgs e)
+    {
+        if (AutoSize) Parent?.PerformLayout(this, nameof(Image));
+        Invalidate();
     }
 
     [Localizable(true)]
@@ -189,11 +304,8 @@ public abstract class ButtonBase : Control
             ArgumentOutOfRangeException.ThrowIfLessThan(value, -1);
             if (_imageIndex == value && value != -1) return;
             _imageIndex = value;
-            if (value != -1)
-            {
-                _imageKey = string.Empty;
-                _image = null;
-            }
+            _imageKey = string.Empty;
+            if (value != -1) _image = null;
             Invalidate();
         }
     }
@@ -201,7 +313,7 @@ public abstract class ButtonBase : Control
     [Localizable(true)]
     [DefaultValue("")]
     [RefreshProperties(RefreshProperties.Repaint)]
-    [Description("The index of the image in the ImageList to display on the control.")]
+    [Description("The key of the image in the ImageList to display on the control.")]
     [Category("Appearance")]
     [TypeConverter(typeof(ImageKeyConverter))]
     public string ImageKey
@@ -211,11 +323,8 @@ public abstract class ButtonBase : Control
         {
             if (_imageKey == value && !string.Equals(value, string.Empty)) return;
             _imageKey = value ?? string.Empty;
-            if (_imageKey.Length > 0)
-            {
-                _imageIndex = -1;
-                _image = null;
-            }
+            _imageIndex = -1;
+            if (_imageKey.Length > 0) _image = null;
             Invalidate();
         }
     }
@@ -252,7 +361,15 @@ public abstract class ButtonBase : Control
         if (imageSize.IsEmpty) return (Rectangle.Empty, content);
         const int gap = 2;
         Rectangle imageArea = content, textArea = content;
-        switch (_textImageRelation)
+        var relation = _textImageRelation;
+        if (RightToLeft == RightToLeft.Yes)
+            relation = relation switch
+            {
+                TextImageRelation.ImageBeforeText => TextImageRelation.TextBeforeImage,
+                TextImageRelation.TextBeforeImage => TextImageRelation.ImageBeforeText,
+                _ => relation
+            };
+        switch (relation)
         {
             case TextImageRelation.ImageBeforeText:
                 imageArea.Width = imageSize.Width;
@@ -271,7 +388,7 @@ public abstract class ButtonBase : Control
                 textArea = Rectangle.FromLTRB(content.Left, content.Top, content.Right, content.Bottom - imageSize.Height - gap);
                 break;
         }
-        return (Align(imageArea, imageSize, ImageAlign), textArea);
+        return (Align(imageArea, imageSize, RtlTranslateContent(ImageAlign)), textArea);
     }
 
     internal static Rectangle Align(Rectangle area, Size size, ContentAlignment alignment)
@@ -311,7 +428,7 @@ public abstract class ButtonBase : Control
         }
     }
 
-    internal bool ShouldSerializeImage() => Image != null;
+    internal bool ShouldSerializeImage() => _image != null;
 
     /// <summary>Left button held down over the control.</summary>
     internal bool MouseIsDown => _mouseIsDown;
@@ -323,18 +440,18 @@ public abstract class ButtonBase : Control
     /// <summary>The control looks pressed: the pointer is down and inside, or Space is held.</summary>
     internal bool IsPressedVisual => (_mouseIsDown && _mouseIsOver) || _keyPressed;
 
-    protected override void OnMouseEnter(EventArgs e)
+    protected override void OnMouseEnter(EventArgs eventargs)
     {
         _mouseIsOver = true;
         Invalidate();
-        base.OnMouseEnter(e);
+        base.OnMouseEnter(eventargs);
     }
 
-    protected override void OnMouseLeave(EventArgs e)
+    protected override void OnMouseLeave(EventArgs eventargs)
     {
         _mouseIsOver = false;
         Invalidate();
-        base.OnMouseLeave(e);
+        base.OnMouseLeave(eventargs);
     }
 
     protected override void OnMouseMove(MouseEventArgs mevent)
@@ -437,7 +554,7 @@ public abstract class ButtonBase : Control
     internal TextFormatFlags CreateTextFormatFlags()
     {
         var flags = TextFormatFlags.WordBreak;
-        switch (_textAlign)
+        switch (RtlTranslateContent(_textAlign))
         {
             case ContentAlignment.TopCenter:
             case ContentAlignment.MiddleCenter:
@@ -450,7 +567,7 @@ public abstract class ButtonBase : Control
                 flags |= TextFormatFlags.Right;
                 break;
         }
-        switch (_textAlign)
+        switch (RtlTranslateContent(_textAlign))
         {
             case ContentAlignment.MiddleLeft:
             case ContentAlignment.MiddleCenter:
@@ -463,17 +580,108 @@ public abstract class ButtonBase : Control
                 flags |= TextFormatFlags.Bottom;
                 break;
         }
+        if (RightToLeft == RightToLeft.Yes) flags |= TextFormatFlags.RightToLeft;
         if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;
+        else if (!ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
         if (AutoEllipsis) flags |= TextFormatFlags.EndEllipsis;
         return flags;
     }
 
+    private Size MeasureCaption(Size proposedSize, int reserved)
+    {
+        var flags = CreateTextFormatFlags() & ~(TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
+        if (!UseCompatibleTextRendering || FlatStyle == FlatStyle.System)
+            return TextRenderer.MeasureText(Text, Font, proposedSize, flags);
+        if (proposedSize.Width is > 0 and < int.MaxValue)
+            proposedSize.Width = Math.Max(1, proposedSize.Width - Padding.Horizontal - reserved);
+        return CompatibleText.Measure(Text, Font, proposedSize, flags);
+    }
+
+    private protected Size MeasureFocusText(Size constraint)
+    {
+        var flags = CreateTextFormatFlags() | TextFormatFlags.NoPadding;
+        return UseCompatibleTextRendering
+            ? CompatibleText.Measure(Text, Font, constraint, flags)
+            : TextRenderer.MeasureText(Text, Font, constraint, flags);
+    }
+
+    private Size MeasureContents(Size text)
+    {
+        var image = Image?.Size ?? Size.Empty;
+        if (!text.IsEmpty) text += new Size(4, 4);
+        return TextImageRelation switch
+        {
+            TextImageRelation.ImageAboveText or TextImageRelation.TextAboveImage =>
+                new Size(Math.Max(image.Width, text.Width), image.Height + text.Height),
+            TextImageRelation.ImageBeforeText or TextImageRelation.TextBeforeImage =>
+                new Size(image.Width + text.Width, Math.Max(image.Height, text.Height)),
+            _ => new Size(Math.Max(image.Width, text.Width), Math.Max(image.Height, text.Height))
+        };
+    }
+
     public override Size GetPreferredSize(Size proposedSize)
     {
-        var text = TextRenderer.MeasureText(Text, Font, proposedSize, CreateTextFormatFlags() & ~TextFormatFlags.WordBreak);
-        // WinForms' standard button: text plus 14px horizontally, 9px vertically, never below the default height.
-        var size = new Size(text.Width + Padding.Horizontal + 14, text.Height + Padding.Vertical + 9);
-        return new Size(Math.Max(size.Width, 75), Math.Max(size.Height, 23));
+        var text = MeasureCaption(proposedSize, 10);
+        int frame = 6 + (FlatStyle == FlatStyle.Flat ? 2 * FlatAppearance.BorderSize : 0);
+        Size size = FlatStyle == FlatStyle.System
+            ? text + new Size(14, 9)
+            : MeasureContents(text) + new Size(frame, frame);
+        size += Padding.Size;
+        return AutoSizeModeCore == AutoSizeMode.GrowOnly
+            ? new Size(Math.Max(size.Width, Width), Math.Max(size.Height, Height)) : size;
+    }
+
+    internal Size MeasureCheck(Size proposedSize, ContentAlignment align, bool radio)
+    {
+        var text = MeasureCaption(proposedSize, radio ? 18 : 19);
+        if (FlatStyle == FlatStyle.System)
+            return radio ? text + new Size(24, 5)
+                         : new Size(text.Width + 25, Math.Max(13, text.Height + 5)) + Padding.Size;
+
+        // Both normal and flat styles reserve one extra pixel horizontally.
+        // Top/BottomCenter stacks the check and the content. MiddleCenter overlays them.
+        int height = FlatStyle switch
+        {
+            FlatStyle.Flat => radio ? 12 : 11,
+            FlatStyle.Popup => 12,
+            _ => radio ? 13 : 14
+        };
+        var content = MeasureContents(text);
+        int width = height + 1;
+        var size = align switch
+        {
+            ContentAlignment.TopCenter or ContentAlignment.BottomCenter =>
+                new Size(Math.Max(width, content.Width), height + content.Height),
+            ContentAlignment.MiddleCenter =>
+                new Size(Math.Max(width, content.Width), Math.Max(height, content.Height)),
+            _ => new Size(width + content.Width, Math.Max(height, content.Height))
+        };
+        return size + Padding.Size;
+    }
+
+    internal static Rectangle CheckContentRectangle(Rectangle client, Rectangle glyph, ContentAlignment align)
+    {
+        const int gap = 3;
+        return align switch
+        {
+            ContentAlignment.TopCenter =>
+                new Rectangle(client.X, glyph.Bottom + 1, client.Width, Math.Max(0, client.Bottom - glyph.Bottom - 1)),
+            ContentAlignment.BottomCenter =>
+                new Rectangle(client.X, client.Y, client.Width, Math.Max(0, glyph.Top - client.Top - 1)),
+            ContentAlignment.MiddleCenter => client,
+            ContentAlignment.TopRight or ContentAlignment.MiddleRight or ContentAlignment.BottomRight =>
+                new Rectangle(client.X, client.Y, Math.Max(0, glyph.Left - gap - client.Left), client.Height),
+            _ => new Rectangle(glyph.Right + gap, client.Y, Math.Max(0, client.Right - glyph.Right - gap), client.Height)
+        };
+    }
+
+    internal Rectangle DrawButtonImage(Graphics g, Rectangle content, Color background)
+    {
+        if (Image is not { } image) return content;
+        var (imageRect, rest) = LayoutImageAndText(content, image.Size);
+        if (Enabled) g.DrawImage(image, imageRect);
+        else ControlPaint.DrawImageDisabled(g, image, imageRect.X, imageRect.Y, background);
+        return rest;
     }
 
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them
@@ -504,4 +712,7 @@ public abstract class ButtonBase : Control
         add => base.AutoSizeChanged += value;
         remove => base.AutoSizeChanged -= value;
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void OnPaint(PaintEventArgs pevent) => base.OnPaint(pevent);
 }

@@ -261,7 +261,7 @@ public sealed class NotifyIcon : Component
     private static byte[] ToPng(Icon icon)
     {
         using var stream = new MemoryStream();
-        icon.Save(stream);
+        icon.Bitmap.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
         return stream.ToArray();
     }
 

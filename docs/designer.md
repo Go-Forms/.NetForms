@@ -74,6 +74,11 @@ Debugging (F5) is the C# extension's: its **.NET: Generate Assets for Build and 
 
 ## Canvas
 
+Drag either divider to resize a side pane. With the divider focused, use the arrow keys for 10 pixels at
+a time or hold Shift for 1 pixel. Double-click the divider or press Home to restore its original position.
+The ◧ and ◨ toolbar buttons hide and restore the toolbox and property inspector. VS Code remembers the widths
+for this editor.
+
 The left pane has two tabs: the **Toolbox** and the **Document Outline** — the form's controls as a tree (each
 container's controls front-most first, a strip's items under it), as in Visual Studio. A click selects; a drag onto a
 container puts the control into it, above or below another control gives it that place among its siblings (the
@@ -128,8 +133,8 @@ move the selected control back or forth in it.
 
 A **TreeView**'s *Nodes* (**…**) open the TreeNode Editor, as in Visual Studio: the nodes as a tree — *Add Root*,
 *Add Child*, delete, move up and down, out (a sibling of its parent) and in (a child of the node above) — and the
-selected node's `Text`, `Name`, `ImageKey`, `SelectedImageKey` and `StateImageKey` (from the tree's ImageList, with
-thumbnails), `Tag`, `ToolTipText` and `Checked`. *As text…* edits the texts as indented lines instead.
+selected node's `Text`, `Name`, `ImageKey`, `SelectedImageKey` and `StateImageKey` (with previews from
+`ImageList` and, for state icons, `StateImageList`), `Tag`, `ToolTipText` and `Checked`. *As text…* edits the texts as indented lines instead.
 
 **▾** beside `Anchor`, `Dock`, a color or a font opens Visual Studio's editor for it: four bars around a box for
 `Anchor`, the six places for `Dock`, a color picker with *Custom* (a palette), *Web* and *System* colors, and the font's
@@ -159,13 +164,38 @@ no room). Hide a side with `TopToolStripPanelVisible` and its kin.
 Pictures and icons — `Image`, `BackgroundImage`, a form's `Icon`, a menu item's `Image` — are picked from a file with
 **…** in the property grid (**✕** clears one; the grid shows a thumbnail) and kept in the form's `.resx`, as Visual
 Studio keeps them: `button1.Image = (Image)resources.GetObject("button1.Image")`. An **ImageList**'s *Images* (**…**)
-are added from files, named, reordered and removed; the list's `ImageStream` goes to the `.resx` too. A localizable
-form (`Localizable = true`) is still shown but not written (its properties live in the `.resx` per culture).
+are added from files, named, reordered and removed. The list's `ImageStream` goes to the `.resx` too.
+
+In the **Cursor** row, choose a system cursor or click **…** to load a `.cur` file. The designer
+embeds the image and hot spot in the form's `.resx`, so the original file can be moved afterwards.
+
+Add **WebBrowser** from Common Controls and set its `Url` offline. The designer does not request the page.
+At run time NetForms displays basic HTML and forms without executing JavaScript.
+
+To reuse a picture, assign the control’s `ImageList` and open `ImageKey` or `ImageIndex` with **▾**, F4 or
+Alt+Down. Choose a thumbnail with the mouse or use the arrow keys and Enter. Escape cancels the choice.
+The generated code stores the key or index. Clearing `Image` removes the reference and keeps the list.
+
+**Translate a form.** Select the form and set `Localizable` to `True` in the **Design** category. The designer
+moves localizable properties to `MainForm.resx` and adds `ApplyResources` calls to `InitializeComponent`.
+The language picker appears automatically for forms that already use these calls.
+
+1. Choose **Default language** to add controls, change shared properties or attach event handlers.
+2. Choose a language on the toolbar or in the form's `Language` property. Edit captions, sizes and positions.
+   Only changed values go into the selected file, for example `MainForm.fr.resx`.
+3. Use **↺** next to a property to restore its inherited value. For `fr-CA`, the designer checks
+   `MainForm.fr.resx` first and then `MainForm.resx`.
+
+Switching languages leaves files untouched. Undo and redo return to the language of the edit.
+Renaming a control keeps its resource key so existing translations still apply.
 
 Menus open on the canvas, as in Visual Studio: a click on a menu item shows its drop-down under it (a sub-menu opens to
 the right), and a **ContextMenuStrip** selected in the tray opens at the top left of the form. Every item in them can be
 selected — double-click one to write its `Click` handler, or set `ShortcutKeys`, `Checked`, `Image` and its own
 `DropDownItems` in the property grid. Selecting anything else closes the menus.
+
+For a menu shortcut, select **⌨** beside `ShortcutKeys` and press the keys together. Esc cancels recording and
+Backspace clears the shortcut. You can also type a value such as `Ctrl+Shift+S` if VS Code intercepts the keys.
 
 A **ToolTip**, **HelpProvider**, **ErrorProvider** or **FlowLayoutPanel** gives the controls properties of its own, listed
 in the grid by its name — *ToolTip on toolTip1*, *HelpString on helpProvider1*, *Error on errorProvider1*, *FlowBreak on
@@ -215,7 +245,6 @@ nothing of it is lost. The assemblies are loaded from a copy, so the next build 
 
 ## Not yet
 
-- Editing a `Localizable = true` form (such forms open read-only with an explanation).
 - Design-time extras of third-party libraries: their own designers (`[Designer]`, smart tags) and `UITypeEditor`s.
   Their `TypeConverter`s work. How the libraries are loaded (in Russian): [designer-control-libraries.md](designer-control-libraries.md).
 

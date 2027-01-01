@@ -4,6 +4,7 @@ namespace System.Windows.Forms;
 
 /// <summary>Win32 virtual-key codes plus modifier flags, exactly as WinForms defines them.</summary>
 [Flags]
+[System.ComponentModel.TypeConverter(typeof(KeysConverter))]
 public enum Keys
 {
     KeyCode = 0x0000FFFF,
@@ -181,11 +182,11 @@ public enum Keys
     Oem5 = OemPipe,
     OemCloseBrackets = 0xDD,
     Oem6 = OemCloseBrackets,
-    OemQuotes = 0xDE,
-    Oem7 = OemQuotes,
+    Oem7 = 0xDE,
+    OemQuotes = Oem7,
     Oem8 = 0xDF,
-    OemBackslash = 0xE2,
-    Oem102 = OemBackslash,
+    Oem102 = 0xE2,
+    OemBackslash = Oem102,
     ProcessKey = 0xE5,
     Packet = 0xE7,
     Attn = 0xF6,

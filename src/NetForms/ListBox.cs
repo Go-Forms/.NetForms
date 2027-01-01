@@ -22,7 +22,7 @@ public enum SelectionMode
 /// </summary>
 [DefaultEvent("SelectedIndexChanged")]
 [DefaultProperty("Items")]
-public class ListBox : ListControl
+public partial class ListBox : ListControl
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -71,11 +71,14 @@ public class ListBox : ListControl
     private int _anchorIndex = -1;
     private int _topIndex;
     private int _itemHeight;
+    private MeasuredItemHeights? _heights;
     private SelectionMode _selectionMode = SelectionMode.One;
     private BorderStyle _borderStyle = BorderStyle.Fixed3D;
     private DrawMode _drawMode = DrawMode.Normal;
     private bool _sorted;
     private bool _integralHeight = true;
+    private int _requestedHeight = 96;
+    private int? _naturalItemHeight;
     private bool _scrollAlwaysVisible;
     private int _updateCount;
 
@@ -199,11 +202,21 @@ public class ListBox : ListControl
     {
         // A normally drawn list box measures its items by the font, whatever was set (WinForms asks the
         // native list box, which does the same); an owner-drawn one uses the value it was given.
-        get => _itemHeight > 0 && _drawMode != DrawMode.Normal ? _itemHeight : Font.Height;
+        get
+        {
+            if (_drawMode != DrawMode.Normal || (!IsHandleCreated && !IsPrinting)) return _itemHeight > 0 ? _itemHeight : Font.Height;
+            return _naturalItemHeight ??= TextRenderer.CellHeight(Font);
+        }
         set
         {
             if (value <= 0 || value > 255) throw new ArgumentOutOfRangeException(nameof(value));
             _itemHeight = value;
+            if (_drawMode == DrawMode.OwnerDrawFixed && IsHandleCreated)
+            {
+                _requestedHeight = Height;
+                ApplyRequestedHeight();
+            }
+            _heights?.Invalidate();
             UpdateScroll();
             Invalidate();
         }
@@ -220,8 +233,7 @@ public class ListBox : ListControl
         get => _topIndex;
         set
         {
-            int max = Math.Max(0, _items.Count - VisibleRows());
-            value = Math.Clamp(value, 0, max);
+            value = Math.Clamp(value, 0, MaxTopIndex);
             if (_topIndex == value) return;
             _topIndex = value;
             _vscroll.Value = value;
@@ -239,7 +251,7 @@ public class ListBox : ListControl
         {
             if (_sorted == value) return;
             _sorted = value;
-            if (value) _items.SortInternal();
+            if (value && _items.Count > 0) Sort();
             Invalidate();
         }
     }
@@ -252,8 +264,10 @@ public class ListBox : ListControl
         get => _borderStyle;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(BorderStyle));
             if (_borderStyle == value) return;
             _borderStyle = value;
+            ApplyRequestedHeight();
             UpdateScroll();
             Invalidate();
         }
@@ -267,7 +281,15 @@ public class ListBox : ListControl
         get => _drawMode;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DrawMode));
+            if (_drawMode == value) return;
+            if (value == DrawMode.OwnerDrawVariable && MultiColumn)
+                throw new ArgumentException("Multiple columns require fixed-height items.", nameof(value));
             _drawMode = value;
+            _heights = value == DrawMode.OwnerDrawVariable ? new MeasuredItemHeights() : null;
+            _requestedHeight = Height;
+            ApplyRequestedHeight();
+            UpdateScroll();
             Invalidate();
         }
     }
@@ -279,7 +301,12 @@ public class ListBox : ListControl
     public bool IntegralHeight
     {
         get => _integralHeight;
-        set => _integralHeight = value;
+        set
+        {
+            if (_integralHeight == value) return;
+            _integralHeight = value;
+            ApplyRequestedHeight();
+        }
     }
 
     [Category("Behavior")]
@@ -323,12 +350,21 @@ public class ListBox : ListControl
     [Category("Behavior")]
     [Description("Indicates if TAB characters should be expanded into full spacing.")]
     [DefaultValue(true)]
-    public bool UseTabStops { get; set; } = true;
+    public bool UseTabStops
+    {
+        get => _useTabStops;
+        set
+        {
+            if (_useTabStops == value) return;
+            _useTabStops = value;
+            Invalidate();
+        }
+    }
 
     [Description("The preferred height of this control.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int PreferredHeight => _items.Count * ItemHeight + 2 * BorderSize;
+    public int PreferredHeight => (int)Math.Min(int.MaxValue, ContentHeight + 2 * BorderSize);
 
     [Category("Appearance")]
     [Description("The text associated with the control.")]
@@ -338,7 +374,7 @@ public class ListBox : ListControl
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public override string Text
     {
-        get => SelectedItem != null ? GetItemText(SelectedItem) : string.Empty;
+        get => SelectedItem != null ? GetItemText(SelectedItem) ?? string.Empty : string.Empty;
         set
         {
             if (value == null) return;
@@ -351,7 +387,56 @@ public class ListBox : ListControl
 
     private int BorderSize => _borderStyle == BorderStyle.None ? 0 : _borderStyle == BorderStyle.FixedSingle ? 1 : 2;
 
-    private bool ScrollVisible => _scrollAlwaysVisible || _items.Count > VisibleRows();
+    // The list box may trim a partial last row. Keep the requested height separately
+    // so disabling IntegralHeight or changing the font can restore that space.
+    private int IntegralSize(int height)
+    {
+        if (!_integralHeight || !IsHandleCreated || _drawMode == DrawMode.OwnerDrawVariable) return height;
+        int inset = 2 * BorderSize;
+        if (height <= inset) return inset;
+        int itemHeight = Math.Max(1, ItemHeight);
+        return height - (height - inset) % itemHeight;
+    }
+
+    protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
+    {
+        if ((specified & BoundsSpecified.Height) != 0 || height != Height) _requestedHeight = height;
+        base.SetBoundsCore(x, y, width, IntegralSize(height), specified);
+    }
+
+    private void ApplyRequestedHeight()
+    {
+        if (IsHandleCreated)
+            base.SetBoundsCore(Left, Top, Width, IntegralSize(_requestedHeight), BoundsSpecified.None);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        ApplyRequestedHeight();
+        base.OnHandleCreated(e);
+    }
+
+    private int ViewportHeight => Math.Max(0, Height - 2 * BorderSize);
+    private long ContentHeight => Measured?.Top(_items.Count) ?? (long)_items.Count * ItemHeight;
+    private bool ScrollVisible => _scrollAlwaysVisible || ContentHeight > ViewportHeight;
+    private int MaxTopIndex => Measured?.FirstRowEndingAt(_items.Count - 1, ViewportHeight)
+        ?? Math.Max(0, _items.Count - VisibleRows());
+
+    private MeasuredItemHeights? Measured
+    {
+        get
+        {
+            if (_heights == null || (!Created && !IsPrinting)) return null;
+            if (!_heights.Complete(_items.Count)) _heights.Measure(_items.Count, ItemHeight, OnMeasureItem);
+            return _heights?.Complete(_items.Count) == true ? _heights : null;
+        }
+    }
+
+    public int GetItemHeight(int index)
+    {
+        if (index < 0 || (index != 0 && index >= _items.Count)) throw new ArgumentOutOfRangeException(nameof(index));
+        return _items.Count == 0 ? ItemHeight : Measured?.Height(index) ?? ItemHeight;
+    }
 
     private Rectangle ItemsArea
     {
@@ -375,15 +460,19 @@ public class ListBox : ListControl
 
     private int VisibleRows()
     {
-        int h = Math.Max(0, Height - 2 * BorderSize);
-        return Math.Max(1, h / Math.Max(1, ItemHeight));
+        if (Measured is { } rows && _topIndex < _items.Count)
+            return Math.Max(1, rows.RowAt(rows.Top(_topIndex) + ViewportHeight) - _topIndex);
+        return Math.Max(1, ViewportHeight / Math.Max(1, ItemHeight));
     }
 
     public Rectangle GetItemRectangle(int index)
     {
         if (index < 0 || index >= _items.Count) throw new ArgumentOutOfRangeException(nameof(index));
         var area = ItemsArea;
-        return new Rectangle(area.X, area.Y + (index - _topIndex) * ItemHeight, area.Width, ItemHeight);
+        var rows = Measured;
+        long offset = rows == null ? (long)(index - _topIndex) * ItemHeight : rows.Top(index) - rows.Top(_topIndex);
+        int y = (int)Math.Clamp(area.Y + offset, int.MinValue, int.MaxValue);
+        return new Rectangle(area.X, y, area.Width, rows?.Height(index) ?? ItemHeight);
     }
 
     public int IndexFromPoint(Point p) => IndexFromPoint(p.X, p.Y);
@@ -392,7 +481,9 @@ public class ListBox : ListControl
     {
         var area = ItemsArea;
         if (!area.Contains(x, y)) return NoMatches;
-        int index = _topIndex + (y - area.Y) / Math.Max(1, ItemHeight);
+        int index = Measured is { } rows
+            ? rows.RowAt(rows.Top(_topIndex) + y - area.Y)
+            : _topIndex + (y - area.Y) / Math.Max(1, ItemHeight);
         return index < _items.Count ? index : NoMatches;
     }
 
@@ -401,19 +492,19 @@ public class ListBox : ListControl
         if (index < 0) return;
         int rows = VisibleRows();
         if (index < _topIndex) TopIndex = index;
-        else if (index >= _topIndex + rows) TopIndex = index - rows + 1;
+        else if (index >= _topIndex + rows)
+            TopIndex = Measured?.FirstRowEndingAt(index, ViewportHeight) ?? index - rows + 1;
     }
 
     private void UpdateScroll()
     {
-        int rows = VisibleRows();
+        int max = MaxTopIndex;
         _vscroll.Minimum = 0;
         _vscroll.Maximum = Math.Max(0, _items.Count - 1);
-        _vscroll.LargeChange = rows;
+        _vscroll.LargeChange = Math.Max(1, _items.Count - max);
         _vscroll.SmallChange = 1;
         _vscroll.Bounds = ScrollArea;
         _vscroll.Enabled = Enabled;
-        int max = Math.Max(0, _items.Count - rows);
         if (_topIndex > max) _topIndex = max;
         _vscroll.Value = _topIndex;
     }
@@ -449,8 +540,21 @@ public class ListBox : ListControl
             if (_selection[i] >= index) _selection[i]++;
     }
 
-    internal void ItemsChanged()
+    protected virtual void AddItemsCore(object[]? value)
     {
+        if (value != null) _items.AddRange(value);
+    }
+
+    protected virtual void Sort()
+    {
+        if (!_sorted || _items.Count < 2) return;
+        _items.SortInternal();
+        ItemsChanged();
+    }
+
+    internal void ItemsChanged(int first = 0)
+    {
+        _heights?.Invalidate(first);
         _selection.RemoveAll(i => i >= _items.Count);
         if (_focusedIndex >= _items.Count) _focusedIndex = _items.Count - 1;
         if (_updateCount == 0)
@@ -461,10 +565,10 @@ public class ListBox : ListControl
     }
 
     /// <summary>The items of the data source (ListControl calls it; the selection follows DataManager.Position).</summary>
-    protected override void SetItemsCore(IList items)
+    protected override void SetItemsCore(IList value)
     {
-        ArgumentNullException.ThrowIfNull(items);
-        _items.SetFromDataSource(items);
+        ArgumentNullException.ThrowIfNull(value);
+        _items.SetFromDataSource(value);
     }
 
     protected override void SetItemCore(int index, object value) => _items.SetItemInternal(index, value);
@@ -483,7 +587,38 @@ public class ListBox : ListControl
         }
     }
 
-    protected override void RefreshItem(int index) => Invalidate();
+    protected override void RefreshItem(int index)
+    {
+        if ((uint)index >= (uint)_items.Count) throw new ArgumentOutOfRangeException(nameof(index));
+        ItemsChanged(index);
+    }
+
+    public override void Refresh()
+    {
+        if (_heights != null)
+        {
+            _heights.Invalidate();
+            UpdateScroll();
+        }
+        base.Refresh();
+    }
+
+    protected override void OnCreateControl()
+    {
+        base.OnCreateControl();
+        UpdateScroll();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x2111) WmReflectCommand(ref m); // WM_REFLECT + WM_COMMAND
+        else base.WndProc(ref m);
+    }
+
+    protected virtual void WmReflectCommand(ref Message m)
+    {
+        if ((int)(m.WParam.ToInt64() >> 16 & 0xffff) == 1) OnSelectedIndexChanged(EventArgs.Empty); // LBN_SELCHANGE
+    }
 
     protected override void OnDataSourceChanged(EventArgs e)
     {
@@ -516,7 +651,7 @@ public class ListBox : ListControl
         for (int n = 0; n < _items.Count; n++)
         {
             int i = (startIndex + 1 + n) % _items.Count;
-            if (GetItemText(_items[i]).StartsWith(s, StringComparison.CurrentCultureIgnoreCase)) return i;
+            if ((GetItemText(_items[i]) ?? string.Empty).StartsWith(s, StringComparison.CurrentCultureIgnoreCase)) return i;
         }
         return NoMatches;
     }
@@ -757,7 +892,10 @@ public class ListBox : ListControl
 
     protected override void OnFontChanged(EventArgs e)
     {
+        _naturalItemHeight = null;
+        ApplyRequestedHeight();
         base.OnFontChanged(e);
+        _heights?.Invalidate();
         UpdateScroll();
     }
 
@@ -786,7 +924,7 @@ public class ListBox : ListControl
         if (e.Index >= 0 && e.Index < _items.Count)
         {
             var color = Enabled ? e.ForeColor : Theme.DisabledText;
-            TextRenderer.DrawText(e.Graphics, GetItemText(_items[e.Index]), e.Font, e.Bounds, color, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            DrawItemText(e.Graphics, GetItemText(_items[e.Index]), e.Font, e.Bounds, color);
         }
         e.DrawFocusRectangle();
     }
@@ -803,12 +941,11 @@ public class ListBox : ListControl
         {
             var state = g.Save();
             g.IntersectClip(area);
-            int rows = VisibleRows() + 1;
-            for (int row = 0; row < rows; row++)
+            int y = area.Y;
+            for (int index = _topIndex; index < _items.Count && y < area.Bottom; index++)
             {
-                int index = _topIndex + row;
-                if (index >= _items.Count) break;
-                var rect = new Rectangle(area.X, area.Y + row * ItemHeight, area.Width, ItemHeight);
+                var rect = new Rectangle(area.X, y, area.Width, GetItemHeight(index));
+                y = (int)Math.Min(int.MaxValue, (long)y + rect.Height);
                 if (!rect.IntersectsWith(e.ClipRectangle)) continue;
                 var itemState = DrawItemState.None;
                 if (_selection.Contains(index)) itemState |= DrawItemState.Selected;
@@ -816,7 +953,8 @@ public class ListBox : ListControl
                 if (!Enabled) itemState |= DrawItemState.Disabled;
                 var back = (itemState & DrawItemState.Selected) != 0 ? (focused ? Theme.Highlight : Theme.HighlightInactive) : BackColor;
                 var fore = (itemState & DrawItemState.Selected) != 0 ? (focused ? Theme.HighlightText : ForeColor) : ForeColor;
-                OnDrawItem(new DrawItemEventArgs(g, Font, rect, index, itemState & ~DrawItemState.Selected, fore, back));
+                if (_drawMode == DrawMode.Normal) itemState &= ~DrawItemState.Selected;
+                OnDrawItem(new DrawItemEventArgs(g, Font, rect, index, itemState, fore, back));
             }
             g.Restore(state);
         }
@@ -869,7 +1007,7 @@ public class ListBox : ListControl
         {
             ArgumentNullException.ThrowIfNull(value);
             _items[index] = value;
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
         }
 
         public int Add(object item)
@@ -891,18 +1029,18 @@ public class ListBox : ListControl
                 index = _items.Count - 1;
             }
             _owner.ItemInserted(index);
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
             return index;
         }
 
         void ICollection<object>.Add(object item) => Add(item);
 
-        public void AddRange(object[] items)
+        public void AddRange(params object[] items)
         {
             ArgumentNullException.ThrowIfNull(items);
             _owner.BeginUpdate();
-            foreach (var i in items) Add(i);
-            _owner.EndUpdate();
+            try { foreach (var i in items) Add(i); }
+            finally { _owner.EndUpdate(); }
         }
 
         public void AddRange(ObjectCollection value)
@@ -915,8 +1053,8 @@ public class ListBox : ListControl
         {
             ArgumentNullException.ThrowIfNull(items);
             _owner.BeginUpdate();
-            foreach (var i in items) Add(i);
-            _owner.EndUpdate();
+            try { foreach (var i in items) Add(i); }
+            finally { _owner.EndUpdate(); }
         }
 
         public void Insert(int index, object item)
@@ -927,10 +1065,10 @@ public class ListBox : ListControl
             _items.Insert(index, item);
             _owner.ShiftSelectionForInsert(index);
             _owner.ItemInserted(index);
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
         }
 
-        public void Clear()
+        public virtual void Clear()
         {
             _owner.CheckNoDataSource();
             _items.Clear();
@@ -944,7 +1082,10 @@ public class ListBox : ListControl
         public bool Contains(object value) => _items.Contains(value);
         public int IndexOf(object value) => _items.IndexOf(value);
 
-        public bool Remove(object value)
+        public void Remove(object value) => RemoveCore(value);
+        bool ICollection<object>.Remove(object value) => RemoveCore(value);
+
+        private bool RemoveCore(object value)
         {
             int i = _items.IndexOf(value);
             if (i < 0) return false;
@@ -962,12 +1103,12 @@ public class ListBox : ListControl
                 if (_owner._selection[i] > index) _owner._selection[i]--;
             }
             _owner.ItemRemoved(index);
-            _owner.ItemsChanged();
+            _owner.ItemsChanged(index);
         }
 
         public void CopyTo(object[] destination, int arrayIndex) => _items.CopyTo(destination, arrayIndex);
-        public IEnumerator<object> GetEnumerator() => _items.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _items.GetEnumerator();
+        public IEnumerator GetEnumerator() => ((IEnumerable<object>)this).GetEnumerator();
+        IEnumerator<object> IEnumerable<object>.GetEnumerator() => _items.GetEnumerator();
 
         internal void SortInternal()
         {
@@ -978,6 +1119,13 @@ public class ListBox : ListControl
             var sorted = order.Select(i => _items[i]).ToList();
             _items.Clear();
             _items.AddRange(sorted);
+            var positions = new int[order.Length];
+            for (int i = 0; i < order.Length; i++) positions[order[i]] = i;
+            for (int i = 0; i < _owner._selection.Count; i++)
+                _owner._selection[i] = positions[_owner._selection[i]];
+            _owner._selection.Sort();
+            if ((uint)_owner._focusedIndex < (uint)positions.Length) _owner._focusedIndex = positions[_owner._focusedIndex];
+            if ((uint)_owner._anchorIndex < (uint)positions.Length) _owner._anchorIndex = positions[_owner._anchorIndex];
             _owner.ItemsReordered(order);
         }
 
@@ -1019,10 +1167,10 @@ public class ListBox : ListControl
         public void Remove(int index) => _owner.SetSelected(index, false);
         public void Clear() => _owner.ClearSelected();
         public void CopyTo(Array destination, int index) => ((ICollection)_owner._selection).CopyTo(destination, index);
-        public IEnumerator<int> GetEnumerator() => _owner._selection.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _owner._selection.GetEnumerator();
+        public IEnumerator GetEnumerator() => ((IEnumerable<int>)this).GetEnumerator();
+        IEnumerator<int> IEnumerable<int>.GetEnumerator() => _owner._selection.GetEnumerator();
 
-        bool IList.IsReadOnly => true;
+        public bool IsReadOnly => true;
         bool IList.IsFixedSize => true;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
@@ -1043,7 +1191,11 @@ public class ListBox : ListControl
         public SelectedObjectCollection(ListBox owner) => _owner = owner;
 
         public int Count => _owner._selection.Count;
-        public object this[int index] => _owner._items[_owner._selection[index]];
+        public object this[int index]
+        {
+            get => _owner._items[_owner._selection[index]];
+            set => throw new NotSupportedException();
+        }
         public bool Contains(object? selectedObject) => selectedObject != null && IndexOf(selectedObject) >= 0;
 
         public int IndexOf(object? selectedObject)
@@ -1057,10 +1209,10 @@ public class ListBox : ListControl
         public void Remove(object value) { int i = _owner._items.IndexOf(value); if (i >= 0) _owner.SetSelected(i, false); }
         public void Clear() => _owner.ClearSelected();
         public void CopyTo(Array destination, int index) { for (int i = 0; i < Count; i++) destination.SetValue(this[i], index + i); }
-        public IEnumerator<object> GetEnumerator() { for (int i = 0; i < Count; i++) yield return this[i]; }
-        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        public IEnumerator GetEnumerator() => ((IEnumerable<object>)this).GetEnumerator();
+        IEnumerator<object> IEnumerable<object>.GetEnumerator() { for (int i = 0; i < Count; i++) yield return this[i]; }
 
-        bool IList.IsReadOnly => true;
+        public bool IsReadOnly => true;
         bool IList.IsFixedSize => true;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;

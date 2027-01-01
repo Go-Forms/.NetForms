@@ -158,7 +158,17 @@ public class MaskedTextBox : TextBoxBase
         {
             value = string.IsNullOrEmpty(value) ? "<>" : value;
             if (value == _provider.Mask) return;
-            string current = HasMask ? _provider.ToString(false, true) : base.Text;
+            int start = SelectionStart, length = SelectionLength;
+            // Changing the mask is one atomic transfer. Only assigned positions
+            // migrate, and a single invalid input rejects the whole old value.
+            string current = base.Text;
+            if (HasMask)
+            {
+                var assigned = new System.Text.StringBuilder(_provider.AssignedEditPositionCount);
+                for (int i = 0; i < _provider.Length; i++)
+                    if (_provider.IsEditPosition(i) && !_provider.IsAvailablePosition(i)) assigned.Append(_provider[i]);
+                current = assigned.ToString();
+            }
             var next = new MaskedTextProvider(value, _provider.Culture, _provider.AllowPromptAsInput, _provider.PromptChar, _provider.PasswordChar, _provider.AsciiOnly)
             {
                 ResetOnPrompt = _provider.ResetOnPrompt,
@@ -167,10 +177,13 @@ public class MaskedTextBox : TextBoxBase
                 IncludePrompt = _provider.IncludePrompt,
                 IncludeLiterals = _provider.IncludeLiterals,
             };
+            if (value != "<>" && !next.Set(current, out int position, out var hint))
+                OnMaskInputRejected(new MaskInputRejectedEventArgs(position, hint));
             _provider = next;
-            if (HasMask) SetProviderText(current); // the old text, through the new mask
-            Show(userEdit: false, caret: 0);
             OnMaskChanged(EventArgs.Empty);
+            if (HasMask) Show(userEdit: false, caret: start);
+            else base.Text = current;
+            Select(start, length);
         }
     }
 
@@ -356,7 +369,10 @@ public class MaskedTextBox : TextBoxBase
         set
         {
             if (value == _provider.PasswordChar) return;
+            var mode = ImeModeBase;
             _provider.PasswordChar = value;
+            UpdateImeRestriction(mode);
+            NotifyAutomation(NetForms.Platform.AccessibilityChange.State);
             Show(userEdit: false, caret: CaretIndex);
         }
     }
@@ -371,7 +387,10 @@ public class MaskedTextBox : TextBoxBase
         set
         {
             if (_useSystemPasswordChar == value) return;
+            var mode = ImeModeBase;
             _useSystemPasswordChar = value;
+            UpdateImeRestriction(mode);
+            NotifyAutomation(NetForms.Platform.AccessibilityChange.State);
             Show(userEdit: false, caret: CaretIndex);
         }
     }
@@ -444,7 +463,7 @@ public class MaskedTextBox : TextBoxBase
         {
             if (!HasMask)
             {
-                base.Text = value;
+                base.Text = value ?? string.Empty;
                 return;
             }
             SetProviderText(value ?? string.Empty);
@@ -453,6 +472,20 @@ public class MaskedTextBox : TextBoxBase
     }
 
     public override int TextLength => Text.Length;
+
+    public override string SelectedText
+    {
+        get => HasMask ? _provider.ToString(true, (_cutCopyMaskFormat & MaskFormat.IncludePrompt) != 0,
+            (_cutCopyMaskFormat & MaskFormat.IncludeLiterals) != 0, SelectionStart, SelectionLength) : base.SelectedText;
+        set
+        {
+            if (HasMask) EditCore(SelectionStart, SelectionLength, value ?? string.Empty);
+            else base.SelectedText = value;
+        }
+    }
+
+    internal override string DisplayText(ReadOnlySpan<char> text) =>
+        !HasMask && PasswordProtected ? new string(UseSystemPasswordChar ? '●' : PasswordChar, text.Length) : text.ToString();
 
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Never)]
@@ -499,7 +532,11 @@ public class MaskedTextBox : TextBoxBase
 
     private void Show(bool userEdit, int caret)
     {
-        if (!HasMask) return;
+        if (!HasMask)
+        {
+            Invalidate();
+            return;
+        }
         SetEditedText(Display(), caret, userEdit);
     }
 

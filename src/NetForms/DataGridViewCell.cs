@@ -12,13 +12,24 @@ public class DataGridViewElement
 {
     public DataGridView? DataGridView { get; internal set; }
 
-    public virtual DataGridViewElementStates State { get; internal set; } = DataGridViewElementStates.Visible;
+    internal DataGridViewElementStates LocalState { get; set; }
+
+    public virtual DataGridViewElementStates State => LocalState;
 
     protected virtual void OnDataGridViewChanged() { }
+
+    protected void RaiseCellClick(DataGridViewCellEventArgs e) => DataGridView?.RaiseCellClick(e);
+    protected void RaiseCellContentClick(DataGridViewCellEventArgs e) => DataGridView?.RaiseCellContentClick(e);
+    protected void RaiseCellContentDoubleClick(DataGridViewCellEventArgs e) => DataGridView?.RaiseCellContentDoubleClick(e);
+    protected void RaiseCellValueChanged(DataGridViewCellEventArgs e) => DataGridView?.RaiseCellValueChanged(e);
+    protected void RaiseDataError(DataGridViewDataErrorEventArgs e) => DataGridView?.RaiseDataError(e);
+    protected void RaiseMouseWheel(MouseEventArgs e) => DataGridView?.OnMouseWheelInternal(e);
 
     internal void SetDataGridView(DataGridView? grid)
     {
         if (ReferenceEquals(DataGridView, grid)) return;
+        if (this is DataGridViewCell cell) cell.ChangeStyleOwner(DataGridView, grid);
+        else if (this is DataGridViewBand band) band.ChangeStyleOwner(DataGridView, grid);
         DataGridView = grid;
         OnDataGridViewChanged();
     }
@@ -29,12 +40,38 @@ public class DataGridViewElement
 /// <see cref="DataGridView.DataSource"/> the cell reads and writes the bound object's property,
 /// so the grid and the data stay in step without a second copy of the values.
 /// </summary>
-public abstract class DataGridViewCell : DataGridViewElement, ICloneable
+public abstract partial class DataGridViewCell : DataGridViewElement, ICloneable, IDisposable
 {
     private object? _value;
+    internal bool CanShare => _value == null && _menu == null && _toolTipText.Length == 0;
     private DataGridViewCellStyle? _style;
 
     protected DataGridViewCell() { }
+
+    public void Dispose()
+    {
+        Dispose(true);
+        GC.SuppressFinalize(this);
+    }
+
+    protected virtual void Dispose(bool disposing) { }
+
+    private ContextMenuStrip? _menu;
+    private string _toolTipText = string.Empty, _errorText = string.Empty;
+
+    public virtual ContextMenuStrip? ContextMenuStrip
+    {
+        get => DataGridView is { } grid ? grid.GetCellMenu(ColumnIndex, RowIndex, _menu) : _menu;
+        set
+        {
+            if (_menu == value) return;
+            _menu = value;
+            DataGridView?.NotifyCellContextMenuChanged(this);
+        }
+    }
+
+    public virtual ContextMenuStrip? GetInheritedContextMenuStrip(int rowIndex) =>
+        ContextMenuStrip ?? OwningRow?.ContextMenuStrip ?? OwningColumn?.ContextMenuStrip ?? DataGridView?.ContextMenuStrip;
 
     public DataGridViewColumn? OwningColumn { get; internal set; }
 
@@ -46,17 +83,75 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
 
     public object? Tag { get; set; }
 
-    public string ToolTipText { get; set; } = string.Empty;
+    internal string ToolTipAt(int rowIndex) => DataGridView?.GetCellToolTip(ColumnIndex, rowIndex, _toolTipText) ?? _toolTipText;
 
-    public string ErrorText { get; set; } = string.Empty;
+    public string ToolTipText
+    {
+        get => ToolTipAt(RowIndex);
+        set
+        {
+            value ??= string.Empty;
+            if (_toolTipText == value) return;
+            _toolTipText = value;
+            DataGridView?.NotifyCellToolTipChanged(this);
+        }
+    }
+
+    public string ErrorText
+    {
+        get => GetErrorText(RowIndex);
+        set
+        {
+            value ??= string.Empty;
+            if (_errorText == value) return;
+            _errorText = value;
+            DataGridView?.NotifyCellErrorChanged(this);
+        }
+    }
+
+    protected internal virtual string GetErrorText(int rowIndex) =>
+        DataGridView?.GetCellError(ColumnIndex, rowIndex, _errorText) ?? _errorText;
+
+    public Rectangle ErrorIconBounds => DataGridView is { ShowCellErrors: true } grid
+        ? GetErrorIconBounds(grid.MeasurementGraphics, InheritedStyle, RowIndex) : Rectangle.Empty;
+
+    internal Rectangle ErrorBoundsAt(int rowIndex) => DataGridView is { } grid
+        ? GetErrorIconBounds(grid.MeasurementGraphics, GetInheritedStyle(null, rowIndex, false), rowIndex) : Rectangle.Empty;
+
+    private static Rectangle ErrorBounds(Rectangle bounds) =>
+        bounds.Width < 20 || bounds.Height < 15 ? Rectangle.Empty :
+        new Rectangle(bounds.Right - 17, bounds.Top + (bounds.Height - 12) / 2, 12, 11);
+
+    protected virtual Rectangle GetErrorIconBounds(Graphics graphics, DataGridViewCellStyle cellStyle, int rowIndex)
+    {
+        if (DataGridView?.ShowCellErrors != true || string.IsNullOrEmpty(GetErrorText(rowIndex))) return Rectangle.Empty;
+        return ErrorBounds(new Rectangle(Point.Empty, GetSize(rowIndex)));
+    }
+
+    protected virtual void PaintErrorIcon(Graphics graphics, Rectangle clipBounds, Rectangle cellValueBounds, string errorText)
+    {
+        var icon = ErrorBounds(cellValueBounds);
+        if (!icon.IsEmpty && icon.IntersectsWith(clipBounds))
+            DataGridView.PaintErrorGlyph(graphics, new Point(icon.Left + 6, icon.Top + 5));
+    }
 
     /// <summary>The type a cell of this kind holds when its column does not say (WinForms: the column's ValueType is null until set).</summary>
     internal virtual Type DefaultValueType => typeof(object);
 
+    private protected void SetAppearance<T>(ref T storage, T value) where T : struct, Enum
+    {
+        if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), Convert.ToInt32(value), typeof(T));
+        if (EqualityComparer<T>.Default.Equals(storage, value)) return;
+        storage = value;
+        DataGridView?.Invalidate();
+    }
+
+    private Type? _cellValueType;
+
     public virtual Type ValueType
     {
-        get => OwningColumn?.ValueType ?? DefaultValueType;
-        set { if (OwningColumn != null) OwningColumn.ValueType = value; }
+        get => _cellValueType ?? OwningColumn?.ValueType ?? DefaultValueType;
+        set => _cellValueType = value;
     }
 
     public virtual Type FormattedValueType => typeof(string);
@@ -73,10 +168,21 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
 
     public virtual object? Value
     {
-        get => DataGridView != null && DataGridView.IsBound && RowIndex >= 0
-            ? DataGridView.GetBoundValue(RowIndex, ColumnIndex)
-            : _value;
+        get => GetValue(RowIndex);
         set => SetValue(RowIndex, value);
+    }
+
+    internal object? GetValueAt(int rowIndex) => OwningRow?.IsShared == true ? GetValue(rowIndex) : Value;
+
+    protected virtual object? GetValue(int rowIndex)
+    {
+        if (OwningRow?.IsShared == true) OwningRow.ValidateRowIndex(rowIndex);
+        if (DataGridView is { } grid && rowIndex >= 0 && ColumnIndex >= 0)
+        {
+            if (grid.IsBoundColumn(ColumnIndex)) return grid.HasBoundRecord(rowIndex) ? grid.GetBoundValue(rowIndex, ColumnIndex) : _value;
+            if (grid.VirtualMode) return grid.RequestCellValue(ColumnIndex, rowIndex);
+        }
+        return _value;
     }
 
     /// <summary>
@@ -85,8 +191,9 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
     /// </summary>
     protected virtual bool SetValue(int rowIndex, object? value)
     {
+        if (OwningRow?.IsShared == true) OwningRow.ValidateRowIndex(rowIndex);
         var grid = DataGridView;
-        if (grid != null && grid.IsBound && rowIndex >= 0)
+        if (grid != null && grid.IsBoundColumn(ColumnIndex) && grid.HasBoundRecord(rowIndex))
         {
             if (!grid.SetBoundValue(rowIndex, ColumnIndex, value)) return false;
         }
@@ -104,6 +211,8 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
     }
 
     internal bool SetValueInternal(int rowIndex, object? value) => SetValue(rowIndex, value);
+
+    internal void ClearPlaceholderValue() => _value = null;
 
     /// <summary>The value as the cell shows it: <see cref="Value"/> through CellFormatting and the style's format.</summary>
     [Browsable(false)]
@@ -170,7 +279,7 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
             if (grid.EditingControl is IDataGridViewEditingControl editing) return editing.GetEditingControlFormattedValue(context);
             if (this is IDataGridViewEditingCell editingCell && grid.IsCurrentCellInEditMode) return editingCell.GetEditingCellFormattedValue(context);
         }
-        var style = InheritedStyle;
+        var style = GetInheritedStyle(null, rowIndex, true);
         return grid.FormattedValueOf(this, rowIndex, ref style, context);
     }
 
@@ -263,65 +372,240 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
         return new Rectangle(inner.X - panel.X, inner.Y - panel.Y, inner.Width, inner.Height);
     }
 
-    public DataGridViewCellStyle Style => _style ??= new DataGridViewCellStyle();
+    public DataGridViewCellStyle Style
+    {
+        get
+        {
+            if (_style == null)
+            {
+                _style = new DataGridViewCellStyle();
+                _style.Attach(DataGridView, DataGridViewCellStyleScopes.Cell);
+            }
+            return _style;
+        }
+        set
+        {
+            if (ReferenceEquals(_style, value)) return;
+            _style?.Detach(DataGridView, DataGridViewCellStyleScopes.Cell);
+            _style = value;
+            _style?.Attach(DataGridView, DataGridViewCellStyleScopes.Cell);
+            DataGridView?.NotifyCellStyleChanged(this);
+        }
+    }
+
+    internal void ChangeStyleOwner(DataGridView? previous, DataGridView? next)
+    {
+        _style?.Detach(previous, DataGridViewCellStyleScopes.Cell);
+        _style?.Attach(next, DataGridViewCellStyleScopes.Cell);
+    }
 
     public bool HasStyle => _style != null;
 
     /// <summary>Grid default → column → row (or alternating row) → cell, each overriding the last.</summary>
-    public virtual DataGridViewCellStyle InheritedStyle
+    public virtual DataGridViewCellStyle InheritedStyle => GetInheritedStyle(null, RowIndex, true);
+
+    public virtual DataGridViewCellStyle GetInheritedStyle(DataGridViewCellStyle? inheritedCellStyle, int rowIndex, bool includeColors)
     {
-        get
+        if (OwningRow?.IsShared == true) OwningRow.ValidateRowIndex(rowIndex);
+        var style = inheritedCellStyle ?? new DataGridViewCellStyle();
+        var grid = DataGridView;
+        if (grid != null)
         {
-            var style = new DataGridViewCellStyle();
-            var grid = DataGridView;
-            if (grid != null)
+            style.ApplyStyle(grid.DefaultCellStyle);
+            if (this is DataGridViewHeaderCell)
+                style.ApplyStyle(OwningRow == null ? grid.ColumnHeadersDefaultCellStyle : grid.RowHeadersDefaultCellStyle);
+            else
             {
-                style.ApplyStyle(grid.DefaultCellStyle);
+                if (OwningColumn?.HasDefaultCellStyle == true) style.ApplyStyle(OwningColumn.DefaultCellStyle);
                 style.ApplyStyle(grid.RowsDefaultCellStyle);
-                if (RowIndex >= 0 && RowIndex % 2 == 1) style.ApplyStyle(grid.AlternatingRowsDefaultCellStyle);
+                if (rowIndex >= 0 && rowIndex % 2 == 1) style.ApplyStyle(grid.AlternatingRowsDefaultCellStyle);
+                if (OwningRow?.HasDefaultCellStyle == true) style.ApplyStyle(OwningRow.DefaultCellStyle);
             }
-            if (OwningColumn?.HasDefaultCellStyle == true) style.ApplyStyle(OwningColumn.DefaultCellStyle);
-            if (OwningRow?.HasDefaultCellStyle == true) style.ApplyStyle(OwningRow.DefaultCellStyle);
-            if (_style != null) style.ApplyStyle(_style);
-            return style;
         }
+        if (_style != null) style.ApplyStyle(_style);
+        if (!includeColors)
+        {
+            style.BackColor = style.ForeColor = Color.Empty;
+            style.SelectionBackColor = style.SelectionForeColor = Color.Empty;
+        }
+        return style;
+    }
+
+    public override DataGridViewElementStates State => LocalState
+        | (DataGridView?.IsExplicitlySelected(ColumnIndex, RowIndex) == true ? DataGridViewElementStates.Selected : 0);
+
+    public DataGridViewElementStates InheritedState => GetInheritedState(RowIndex);
+
+    public virtual DataGridViewElementStates GetInheritedState(int rowIndex)
+    {
+        var state = DataGridViewElementStates.ResizableSet;
+        if (OwningRow is { IsShared: true } shared && OwningColumn is { } column)
+        {
+            if ((uint)rowIndex >= (uint)DataGridView!.RowCount) throw new ArgumentOutOfRangeException(nameof(rowIndex));
+            if (!ReferenceEquals(DataGridView.Rows.SharedRow(rowIndex), shared))
+                throw new ArgumentException("This cell does not belong to the requested row.");
+            var row = shared.GetState(rowIndex);
+            if ((row & DataGridViewElementStates.Visible) != 0 && column.Visible) state |= DataGridViewElementStates.Visible;
+            if ((row & DataGridViewElementStates.Displayed) != 0 && column.Displayed) state |= DataGridViewElementStates.Displayed;
+            if ((row & DataGridViewElementStates.Frozen) != 0 && column.Frozen) state |= DataGridViewElementStates.Frozen;
+            if (((row | LocalState | column.LocalState) & DataGridViewElementStates.ReadOnly) != 0)
+                state |= DataGridViewElementStates.ReadOnly;
+            if (column.Resizable == DataGridViewTriState.True || shared.ResizableCore == DataGridViewTriState.True)
+                state |= DataGridViewElementStates.Resizable;
+            if (DataGridView!.IsCellSelected(ColumnIndex, rowIndex)) state |= DataGridViewElementStates.Selected;
+            return state;
+        }
+        if (Visible) state |= DataGridViewElementStates.Visible;
+        if (Displayed) state |= DataGridViewElementStates.Displayed;
+        if (((LocalState | (OwningColumn?.LocalState ?? 0) | (OwningRow?.LocalState ?? 0)) & DataGridViewElementStates.ReadOnly) != 0)
+            state |= DataGridViewElementStates.ReadOnly;
+        if (Resizable) state |= DataGridViewElementStates.Resizable;
+        if (Selected) state |= DataGridViewElementStates.Selected;
+        if (Frozen) state |= DataGridViewElementStates.Frozen;
+        return state;
     }
 
     public virtual bool ReadOnly
     {
-        get => (State & DataGridViewElementStates.ReadOnly) != 0
-            || OwningColumn?.ReadOnly == true || OwningRow?.ReadOnly == true || DataGridView?.ReadOnly == true;
-        set => State = value ? State | DataGridViewElementStates.ReadOnly : State & ~DataGridViewElementStates.ReadOnly;
+        get => (LocalState & DataGridViewElementStates.ReadOnly) != 0
+            || (OwningRow?.IsShared != true && (OwningColumn?.ReadOnly == true || OwningRow?.ReadOnly == true || DataGridView?.ReadOnly == true));
+        set
+        {
+            if (value == ((LocalState & DataGridViewElementStates.ReadOnly) != 0)) return;
+            LocalState = value ? LocalState | DataGridViewElementStates.ReadOnly : LocalState & ~DataGridViewElementStates.ReadOnly;
+            DataGridView?.NotifyStateChanged(this, DataGridViewElementStates.ReadOnly);
+        }
     }
 
     public virtual bool Selected
     {
         get => DataGridView != null && DataGridView.IsCellSelected(ColumnIndex, RowIndex);
-        set => DataGridView?.SetCellSelected(ColumnIndex, RowIndex, value);
+        set
+        {
+            if (DataGridView != null) DataGridView.SetCellSelected(ColumnIndex, RowIndex, value);
+            else if (value) throw new InvalidOperationException("The cell does not belong to a grid.");
+        }
     }
 
-    public virtual bool Visible => OwningColumn?.Visible != false && OwningRow?.Visible != false;
+    public virtual bool Visible => OwningRow?.IsShared != true && OwningColumn?.Visible != false && OwningRow?.Visible == true;
 
-    public virtual bool Displayed => Visible;
+    public virtual bool Displayed => Visible && OwningColumn?.Displayed == true && OwningRow?.Displayed == true;
 
-    public virtual bool Frozen => OwningColumn?.Frozen == true || OwningRow?.Frozen == true;
+    public virtual bool Frozen => OwningRow?.IsShared != true && OwningColumn?.Frozen == true && OwningRow?.Frozen == true;
 
-    public virtual bool Resizable => OwningColumn?.Resizable == DataGridViewTriState.True;
+    public virtual bool Resizable => OwningRow?.IsShared != true &&
+        (OwningColumn?.Resizable == DataGridViewTriState.True || OwningRow?.Resizable == DataGridViewTriState.True);
 
-    public virtual Size Size => DataGridView?.GetCellSize(ColumnIndex, RowIndex) ?? Size.Empty;
+    public virtual Size Size => GetSize(RowIndex);
 
-    public Rectangle ContentBounds => DataGridView?.GetCellDisplayRectangle(ColumnIndex, RowIndex, false) ?? Rectangle.Empty;
-
-    public bool IsInEditMode => DataGridView?.IsCellInEditMode(ColumnIndex, RowIndex) == true;
-
-    /// <summary>Width the cell would like: its text plus the style's padding and the grid's margins.</summary>
-    public virtual Size GetPreferredSize(Graphics? graphics, DataGridViewCellStyle cellStyle, int rowIndex, Size constraintSize)
+    protected virtual Size GetSize(int rowIndex)
     {
-        var style = cellStyle ?? InheritedStyle;
-        var text = (DataGridView != null ? DataGridView.FormattedValueOf(this, rowIndex, ref style, DataGridViewDataErrorContexts.PreferredSize) : Value?.ToString()) as string ?? string.Empty;
-        var font = style.Font ?? DataGridView?.Font ?? Control.DefaultFont;
-        var size = TextRenderer.MeasureText(text, font);
-        return new Size(size.Width + style.Padding.Horizontal + 9, size.Height + style.Padding.Vertical + 5);
+        if (DataGridView == null || OwningColumn == null || OwningRow == null) return new Size(-1, -1);
+        if (rowIndex == -1) throw new InvalidOperationException("The size of a shared cell is not defined.");
+        return new Size(OwningColumn.Width, OwningRow.HeightAt(rowIndex));
+    }
+
+    internal object? ClipboardValue(int rowIndex, bool firstCell, bool lastCell, bool inFirstRow, bool inLastRow, string format) =>
+        GetClipboardContent(rowIndex, firstCell, lastCell, inFirstRow, inLastRow, format);
+
+    protected virtual object? GetClipboardContent(int rowIndex, bool firstCell, bool lastCell, bool inFirstRow, bool inLastRow, string format)
+    {
+        if (DataGridView == null) return null;
+        bool header = this is DataGridViewHeaderCell;
+        var value = header ? Value : DataGridView.IsCellSelected(ColumnIndex, rowIndex)
+            ? GetEditedFormattedValue(rowIndex, DataGridViewDataErrorContexts.ClipboardContent) : null;
+        string text = value?.ToString() ?? string.Empty;
+        if (format == DataFormats.Html)
+        {
+            string content = text.Length == 0 ? "&nbsp;" : System.Net.WebUtility.HtmlEncode(text).ReplaceLineEndings("<br>");
+            bool heading = rowIndex < 0;
+            string start = firstCell ? (inFirstRow ? "<TABLE>" : "") + (heading ? "<THEAD>" : "<TR>") : "";
+            string end = lastCell ? (heading ? "</THEAD>" : "</TR>") + (inLastRow ? "</TABLE>" : "") : "";
+            string field = heading ? $"<TH>{content}</TH>" : header
+                ? $"<TD ALIGN=\"center\"><B>{content}</B></TD>" : $"<TD>{content}</TD>";
+            return start + field + end;
+        }
+        bool csv = format == DataFormats.CommaSeparatedValue;
+        if (!csv && format != DataFormats.Text && format != DataFormats.UnicodeText) return null;
+        if (csv && (text.Contains(',') || text.Contains('"'))) text = "\"" + text.Replace("\"", "\"\"") + "\"";
+        if (!csv) text = text.Replace('\t', ' ');
+        return text + (lastCell ? inLastRow ? "" : "\r\n" : csv ? "," : "\t");
+    }
+
+    public Rectangle ContentBounds => GetContentBounds(RowIndex);
+
+    public Rectangle GetContentBounds(int rowIndex)
+    {
+        if (DataGridView == null) return Rectangle.Empty;
+        return GetContentBounds(DataGridView.MeasurementGraphics, GetInheritedStyle(null, rowIndex, false), rowIndex);
+    }
+
+    protected virtual Rectangle GetContentBounds(Graphics graphics, DataGridViewCellStyle cellStyle, int rowIndex)
+    {
+        if (DataGridView == null) return Rectangle.Empty;
+        var flags = DataGridView.TranslateAlignment(cellStyle) | TextFormatFlags.NoPrefix |
+            (cellStyle.WrapMode == DataGridViewTriState.True ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine);
+        var bounds = TextArea(new Rectangle(Point.Empty, GetSize(rowIndex)), cellStyle, flags);
+        if (bounds.Width <= 0 || bounds.Height <= 0) return Rectangle.Empty;
+        var text = this is DataGridViewHeaderCell ? Value?.ToString() :
+            GetEditedFormattedValue(rowIndex, DataGridViewDataErrorContexts.Formatting)?.ToString();
+        var size = TextRenderer.MeasureText(graphics, text, cellStyle.Font, bounds.Size, flags);
+        return Place(bounds, new Size(Math.Min(size.Width, bounds.Width), Math.Min(size.Height, bounds.Height)), flags);
+    }
+
+    public bool IsInEditMode => OwningRow?.IsShared == true
+        ? throw new InvalidOperationException("The edit state of a shared cell is not defined.")
+        : DataGridView?.IsCellInEditMode(ColumnIndex, RowIndex) == true;
+
+    public Size PreferredSize
+    {
+        get
+        {
+            if (DataGridView == null) return new Size(-1, -1);
+            using var bitmap = new Bitmap(1, 1);
+            using var graphics = Graphics.FromImage(bitmap);
+            return MeasurePreferredSize(graphics, Size.Empty);
+        }
+    }
+
+    internal Size MeasurePreferredSize(Graphics graphics, Size constraintSize) =>
+        MeasurePreferredSize(graphics, constraintSize, RowIndex);
+
+    internal Size MeasurePreferredSize(Graphics graphics, Size constraintSize, int rowIndex) =>
+        GetPreferredSize(graphics, GetInheritedStyle(null, rowIndex, false), rowIndex, constraintSize);
+
+    protected virtual Size GetPreferredSize(Graphics graphics, DataGridViewCellStyle cellStyle, int rowIndex, Size constraintSize)
+    {
+        var grid = DataGridView;
+        if (grid == null) return new Size(-1, -1);
+        object? formatted = this is DataGridViewHeaderCell ? Value :
+            grid.FormattedValueOf(this, rowIndex, ref cellStyle, DataGridViewDataErrorContexts.PreferredSize);
+        var padding = cellStyle.Padding;
+        if (this is not DataGridViewHeaderCell) return PreferredDataSize(graphics, cellStyle, constraintSize, formatted);
+        var text = formatted?.ToString() ?? string.Empty;
+        var font = cellStyle.Font ?? grid.Font;
+        int horizontal = 8, vertical = 5, minimumWidth = 21;
+        if (this is DataGridViewColumnHeaderCell)
+        {
+            horizontal = 13 + (OwningColumn?.SortMode != DataGridViewColumnSortMode.NotSortable ? 19 : 0);
+            vertical = 8;
+            minimumWidth = 19;
+        }
+        else if (this is DataGridViewRowHeaderCell)
+        {
+            horizontal = 58;
+            vertical = 4;
+            minimumWidth = 42;
+        }
+        bool wrap = cellStyle.WrapMode == DataGridViewTriState.True && constraintSize.Width > 0;
+        // A single word in a heading is ellipsized, not split across two lines.
+        if (this is DataGridViewHeaderCell && text.AsSpan().IndexOfAny(' ', '\n', '\t') < 0) wrap = false;
+        var flags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | (wrap ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine);
+        int width = wrap ? Math.Max(1, constraintSize.Width - horizontal - padding.Horizontal) : int.MaxValue;
+        var size = TextRenderer.MeasureText(graphics, text.Length == 0 ? " " : text, font, new Size(width, int.MaxValue), flags);
+        if (text.Length == 0 && this is DataGridViewHeaderCell)
+            return new Size(minimumWidth + padding.Horizontal, padding.Vertical + (this is DataGridViewRowHeaderCell ? 17 : 15));
+        return new Size(Math.Max(minimumWidth, size.Width + horizontal) + padding.Horizontal, size.Height + vertical + padding.Vertical);
     }
 
     /// <summary>How the grid calls <see cref="Paint"/>, which is protected in WinForms (and so overridable as protected from any assembly).</summary>
@@ -341,7 +625,8 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
 
         if ((paintParts & DataGridViewPaintParts.Background) != 0)
         {
-            var back = selected ? cellStyle.SelectionBackColor : cellStyle.BackColor;
+            var back = selected && (paintParts & DataGridViewPaintParts.SelectionBackground) != 0
+                ? cellStyle.SelectionBackColor : cellStyle.BackColor;
             if (!back.IsEmpty)
             {
                 using var brush = new SolidBrush(back);
@@ -354,12 +639,11 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
             PaintContentForeground(graphics, cellBounds, rowIndex, selected, formattedValue, cellStyle);
         }
 
+        if (grid.ShowCellErrors && (paintParts & DataGridViewPaintParts.ErrorIcon) != 0 && !string.IsNullOrEmpty(errorText))
+            PaintErrorIcon(graphics, clipBounds, cellBounds, errorText);
+
         if ((paintParts & DataGridViewPaintParts.Border) != 0)
-        {
-            using var pen = new Pen(grid.GridColor);
-            graphics.DrawLine(pen, cellBounds.Right - 1, cellBounds.Top, cellBounds.Right - 1, cellBounds.Bottom - 1);
-            graphics.DrawLine(pen, cellBounds.Left, cellBounds.Bottom - 1, cellBounds.Right - 1, cellBounds.Bottom - 1);
-        }
+            PaintBorder(graphics, clipBounds, cellBounds, cellStyle, advancedBorderStyle);
     }
 
     private protected virtual void PaintContentForeground(Graphics graphics, Rectangle cellBounds, int rowIndex, bool selected,
@@ -388,15 +672,15 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
     /// <summary>Called for a click inside the cell's content area (a button's face, a check box).</summary>
     protected virtual void OnContentClick(DataGridViewCellEventArgs e) { }
 
-    internal void OnClickInternal(DataGridViewCellEventArgs e) => OnClick(e);
-
-    internal void OnContentClickInternal(DataGridViewCellEventArgs e) => OnContentClick(e);
-
     public virtual object Clone()
     {
         var copy = (DataGridViewCell)Activator.CreateInstance(GetType())!;
         if (_style != null) copy._style = (DataGridViewCellStyle)_style.Clone();
-        copy.ToolTipText = ToolTipText;
+        copy._menu = _menu;
+        copy._cellValueType = _cellValueType;
+        copy.LocalState = LocalState;
+        copy._toolTipText = _toolTipText;
+        copy._errorText = _errorText;
         copy.Tag = Tag;
         return copy;
     }
@@ -405,9 +689,9 @@ public abstract class DataGridViewCell : DataGridViewElement, ICloneable
 }
 
 /// <summary>A plain text cell, edited with a text box; the grid's default.</summary>
-public class DataGridViewTextBoxCell : DataGridViewCell
+public partial class DataGridViewTextBoxCell : DataGridViewCell
 {
-    internal override Type DefaultValueType => typeof(string);
+    public override Type ValueType => base.ValueType;
 
     private const int HorizontalTextOffsetLeft = 3;
     private const int HorizontalTextOffsetRight = 4;
@@ -518,8 +802,14 @@ public class DataGridViewTextBoxCell : DataGridViewCell
 /// value and makes the cell dirty; the value is committed when the cell is left (or on EndEdit/CommitEdit), as in
 /// WinForms - handle CurrentCellDirtyStateChanged and call CommitEdit to take it at once.
 /// </summary>
-public class DataGridViewCheckBoxCell : DataGridViewCell, IDataGridViewEditingCell
+public partial class DataGridViewCheckBoxCell : DataGridViewCell, IDataGridViewEditingCell
 {
+    public FlatStyle FlatStyle
+    {
+        get;
+        set => SetAppearance(ref field, value);
+    } = FlatStyle.Standard;
+
     private CheckState _editingState;
     private bool _editingValueChanged;
 
@@ -567,8 +857,18 @@ public class DataGridViewCheckBoxCell : DataGridViewCell, IDataGridViewEditingCe
     private protected override object? FormatValue(object? value, int rowIndex, DataGridViewCellStyle cellStyle,
         TypeConverter? valueTypeConverter, TypeConverter? formattedValueTypeConverter, DataGridViewDataErrorContexts context)
     {
-        var state = ToCheckState(value);
-        return FormattedValueType == typeof(CheckState) ? state : state == CheckState.Checked;
+        if (value is not (null or DBNull))
+        {
+            if (Equals(value, TrueValue)) return ThreeState ? CheckState.Checked : true;
+            if (Equals(value, FalseValue)) return ThreeState ? CheckState.Unchecked : false;
+            if (ThreeState && Equals(value, IndeterminateValue)) return CheckState.Indeterminate;
+            if (value is int n)
+            {
+                if (!ThreeState) return n != 0;
+                if ((uint)n <= 2) return (CheckState)n;
+            }
+        }
+        return base.FormatValue(value, rowIndex, cellStyle, valueTypeConverter, formattedValueTypeConverter, context);
     }
 
     /// <summary>The edited check state back to a value: TrueValue/FalseValue/IndeterminateValue when set.</summary>
@@ -605,24 +905,10 @@ public class DataGridViewCheckBoxCell : DataGridViewCell, IDataGridViewEditingCe
         return base.ParseFormattedValue(formattedValue, cellStyle, formattedValueTypeConverter, valueTypeConverter);
     }
 
-    internal CheckState ToCheckState(object? value) => value switch
-    {
-        null => CheckState.Unchecked,
-        bool b => b ? CheckState.Checked : CheckState.Unchecked,
-        CheckState s => s,
-        _ when Equals(value, TrueValue) => CheckState.Checked,
-        _ when Equals(value, FalseValue) => CheckState.Unchecked,
-        _ when Equals(value, IndeterminateValue) => CheckState.Indeterminate,
-        _ => Convert.ToBoolean(value, CultureInfo.CurrentCulture) ? CheckState.Checked : CheckState.Unchecked,
-    };
-
-    /// <summary>The 13x13 box, centred in the cell - the only part a click toggles.</summary>
-    internal Rectangle BoxBounds(Rectangle cellBounds) =>
-        new Rectangle(cellBounds.X + (cellBounds.Width - 13) / 2, cellBounds.Y + (cellBounds.Height - 13) / 2, 13, 13);
-
     public override object Clone()
     {
         var copy = (DataGridViewCheckBoxCell)base.Clone();
+        copy.FlatStyle = FlatStyle;
         copy.ThreeState = ThreeState;
         copy.TrueValue = TrueValue;
         copy.FalseValue = FalseValue;
@@ -630,12 +916,20 @@ public class DataGridViewCheckBoxCell : DataGridViewCell, IDataGridViewEditingCe
         return copy;
     }
 
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates elementState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+        base.Paint(graphics, clipBounds, cellBounds, rowIndex, elementState, value, formattedValue, errorText,
+            cellStyle, advancedBorderStyle, paintParts);
+
     private protected override void PaintContentForeground(Graphics graphics, Rectangle cellBounds, int rowIndex, bool selected,
         object? formattedValue, DataGridViewCellStyle cellStyle)
     {
-        var state = formattedValue is CheckState s ? s : ToCheckState(formattedValue);
-        CheckBox.PaintBox(graphics, BoxBounds(cellBounds), state, DataGridView?.Enabled ?? true,
-            hot: false, pressed: false, flat: false, cellStyle.ForeColor);
+        // A non-throwing DataError can leave the unformatted input in place.
+        var state = formattedValue switch { CheckState s => s, true => CheckState.Checked, _ => CheckState.Unchecked };
+        CheckBox.PaintBox(graphics, BoxBounds(cellBounds, cellStyle), state, DataGridView?.Enabled ?? true,
+            hot: DataGridView?.IsCellHot(this, rowIndex) == true, pressed: DataGridView?.IsCellPressed(this) == true,
+            flat: FlatStyle is FlatStyle.Flat or FlatStyle.Popup, cellStyle.ForeColor);
     }
 
     /// <summary>A click on the box of the cell being edited toggles the edited value (WinForms' OnCommonContentClick).</summary>
@@ -658,68 +952,144 @@ public class DataGridViewCheckBoxCell : DataGridViewCell, IDataGridViewEditingCe
 }
 
 /// <summary>A push button inside a cell; clicking it raises CellContentClick on the grid.</summary>
-public class DataGridViewButtonCell : DataGridViewCell
+public partial class DataGridViewButtonCell : DataGridViewCell
 {
-    internal override Type DefaultValueType => typeof(string);
+    public FlatStyle FlatStyle
+    {
+        get;
+        set => SetAppearance(ref field, value);
+    } = FlatStyle.Standard;
+
+    public override Type ValueType => base.ValueType;
 
     public bool UseColumnTextForButtonValue { get; set; }
 
     public override Type? EditType => null;
 
-    protected override object? GetFormattedValue(object? value, int rowIndex, ref DataGridViewCellStyle cellStyle,
-        TypeConverter? valueTypeConverter, TypeConverter? formattedValueTypeConverter, DataGridViewDataErrorContexts context)
-    {
-        if (UseColumnTextForButtonValue && OwningColumn is DataGridViewButtonColumn column) value = column.Text;
-        return base.GetFormattedValue(value, rowIndex, ref cellStyle, valueTypeConverter, formattedValueTypeConverter, context);
-    }
+    protected override object? GetValue(int rowIndex) =>
+        UseColumnTextForButtonValue && OwningColumn is DataGridViewButtonColumn column && (DataGridView == null || rowIndex != DataGridView.NewRowIndex)
+            ? column.Text : base.GetValue(rowIndex);
 
     public override object Clone()
     {
         var copy = (DataGridViewButtonCell)base.Clone();
+        copy.FlatStyle = FlatStyle;
         copy.UseColumnTextForButtonValue = UseColumnTextForButtonValue;
         return copy;
     }
 
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates elementState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+        base.Paint(graphics, clipBounds, cellBounds, rowIndex, elementState, value, formattedValue, errorText,
+            cellStyle, advancedBorderStyle, paintParts);
+
     private protected override void PaintContentForeground(Graphics graphics, Rectangle cellBounds, int rowIndex, bool selected,
         object? formattedValue, DataGridViewCellStyle cellStyle)
     {
-        var face = Rectangle.Inflate(cellBounds, -3, -3);
+        var face = ButtonBounds(cellBounds, cellStyle);
         if (face.Width <= 0 || face.Height <= 0) return;
-        using (var brush = new SolidBrush(Theme.ButtonFace))
+        bool pressed = DataGridView?.IsCellPressed(this) == true;
+        bool hot = DataGridView?.IsCellHot(this, rowIndex) == true;
+        bool flat = FlatStyle == FlatStyle.Flat || FlatStyle == FlatStyle.Popup && !hot;
+        var back = pressed ? Theme.ButtonFacePressed : hot ? Theme.ButtonFaceHot : flat ? cellStyle.BackColor : Theme.ButtonFace;
+        using (var brush = new SolidBrush(back))
         {
             graphics.FillRectangle(brush, face);
         }
-        using (var pen = new Pen(Theme.ButtonBorder))
+        using (var pen = new Pen(flat ? cellStyle.ForeColor : Theme.ButtonBorder))
         {
             graphics.DrawRectangle(pen, face.X, face.Y, face.Width - 1, face.Height - 1);
         }
         var text = formattedValue as string ?? formattedValue?.ToString();
         if (string.IsNullOrEmpty(text)) return;
         TextRenderer.DrawText(graphics, text, cellStyle.Font ?? DataGridView?.Font ?? Control.DefaultFont, face,
-            DataGridView?.ForeColor ?? Control.DefaultForeColor,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
+            cellStyle.ForeColor.IsEmpty ? Control.DefaultForeColor : cellStyle.ForeColor,
+            DataGridView!.TranslateAlignment(cellStyle) | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
     }
 }
 
 /// <summary>A cell that picks from a list; the drop-down is a real ComboBox hosted over the cell.</summary>
-public class DataGridViewComboBoxCell : DataGridViewCell
+public partial class DataGridViewComboBoxCell : DataGridViewCell
 {
+    public FlatStyle FlatStyle
+    {
+        get;
+        set => SetAppearance(ref field, value);
+    } = FlatStyle.Standard;
+
+    public override Type ValueType => base.ValueType;
+
+    internal DataGridViewComboBoxColumn? TemplateOwner { get; set; }
     private ObjectCollection? _items;
 
-    public ObjectCollection Items => _items ??= new ObjectCollection(this);
+    public virtual ObjectCollection Items => _items ??= new ObjectCollection(this);
 
-    public object? DataSource { get; set; }
-    public string DisplayMember { get; set; } = string.Empty;
-    public string ValueMember { get; set; } = string.Empty;
-    public int MaxDropDownItems { get; set; } = 8;
-    public bool DisplayStyleForCurrentCellOnly { get; set; }
+    public virtual object? DataSource
+    {
+        get;
+        set
+        {
+            if (ReferenceEquals(value, field)) return;
+            if (value is not (null or IList or IListSource))
+                throw new ArgumentException("Expected an IList or IListSource.", nameof(value));
+            field = value;
+            _items?.Reset(null);
+            DataGridView?.InvalidateGridLayout();
+        }
+    }
+
+    public virtual string DisplayMember { get; set; } = string.Empty;
+    public virtual string ValueMember { get; set; } = string.Empty;
+    public virtual bool AutoComplete { get; set; } = true;
+
+    public virtual int DropDownWidth
+    {
+        get;
+        set => field = value > 0 ? value : throw new ArgumentOutOfRangeException(nameof(DropDownWidth));
+    } = 1;
+
+    public virtual int MaxDropDownItems
+    {
+        get;
+        set => field = value is >= 1 and <= 100 ? value : throw new ArgumentOutOfRangeException(nameof(MaxDropDownItems));
+    } = 8;
+
+    public bool DisplayStyleForCurrentCellOnly
+    {
+        get;
+        set { field = value; DataGridView?.Invalidate(); }
+    }
+
+    public DataGridViewComboBoxDisplayStyle DisplayStyle
+    {
+        get;
+        set => SetAppearance(ref field, value);
+    } = DataGridViewComboBoxDisplayStyle.DropDownButton;
+
+    public virtual bool Sorted
+    {
+        get;
+        set
+        {
+            if (value && DataSource != null)
+                throw new ArgumentException("Sorting is controlled by the bound data source.");
+            if (field == value) return;
+            if (value) _items?.Sort();
+            field = value;
+            DataGridView?.Invalidate();
+        }
+    }
 
     public override Type? EditType => typeof(DataGridViewComboBoxEditingControl);
 
-    /// <summary>The list the editor shows: the cell's own items, or the column's when it has none.</summary>
-    internal IList EditItems => _items is { Count: > 0 } ? _items.Inner
-        : OwningColumn is DataGridViewComboBoxColumn column ? column.Items.Inner
-        : Array.Empty<object>();
+    internal IList EditItems => _items?.Inner ?? Array.Empty<object>();
+
+    internal void CopyItemsFrom(DataGridViewComboBoxCell source)
+    {
+        if (source._items == null && _items == null) return;
+        Items.Reset(source._items);
+    }
 
     /// <summary>The items to pick from: the data source's list, or the items.</summary>
     private IList PickList
@@ -797,6 +1167,11 @@ public class DataGridViewComboBoxCell : DataGridViewCell
         comboBox.FormattingEnabled = true;
         comboBox.MaxDropDownItems = MaxDropDownItems;
         comboBox.DataSource = null;
+        comboBox.Sorted = DataSource == null && Sorted;
+        comboBox.DropDownWidth = DropDownWidth == 1 ? Math.Max(1, OwningColumn?.Width ?? comboBox.Width) : DropDownWidth;
+        comboBox.FlatStyle = FlatStyle;
+        comboBox.AutoCompleteMode = AutoComplete ? AutoCompleteMode.Append : AutoCompleteMode.None;
+        comboBox.AutoCompleteSource = AutoComplete ? AutoCompleteSource.ListItems : AutoCompleteSource.None;
         comboBox.ValueMember = string.Empty;
         comboBox.DisplayMember = string.Empty;
         comboBox.Items.Clear();
@@ -838,6 +1213,12 @@ public class DataGridViewComboBoxCell : DataGridViewCell
     public override object Clone()
     {
         var copy = (DataGridViewComboBoxCell)base.Clone();
+        copy.AutoComplete = AutoComplete;
+        copy.DisplayStyle = DisplayStyle;
+        copy.DropDownWidth = DropDownWidth;
+        copy.FlatStyle = FlatStyle;
+        copy.Sorted = Sorted;
+        copy.CopyItemsFrom(this);
         copy.DataSource = DataSource;
         copy.DisplayMember = DisplayMember;
         copy.ValueMember = ValueMember;
@@ -846,27 +1227,53 @@ public class DataGridViewComboBoxCell : DataGridViewCell
         return copy;
     }
 
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates elementState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+        base.Paint(graphics, clipBounds, cellBounds, rowIndex, elementState, value, formattedValue, errorText,
+            cellStyle, advancedBorderStyle, paintParts);
+
     private protected override void PaintContentForeground(Graphics graphics, Rectangle cellBounds, int rowIndex, bool selected,
         object? formattedValue, DataGridViewCellStyle cellStyle)
     {
-        base.PaintContentForeground(graphics, cellBounds, rowIndex, selected, formattedValue, cellStyle);
-        // The drop-down arrow, drawn on the right of the cell as WinForms does for the current cell.
-        var arrow = new Rectangle(cellBounds.Right - 17, cellBounds.Y, 16, cellBounds.Height);
-        var color = selected ? cellStyle.SelectionForeColor : cellStyle.ForeColor;
-        if (color.IsEmpty) color = DataGridView?.ForeColor ?? Control.DefaultForeColor;
-        var middle = new Point(arrow.Left + arrow.Width / 2, arrow.Top + arrow.Height / 2);
-        using var brush = new SolidBrush(color);
-        graphics.FillPolygon(brush, new[]
+        var display = DisplayStyleForCurrentCellOnly && DataGridView?.CurrentCell != this
+            ? DataGridViewComboBoxDisplayStyle.Nothing : DisplayStyle;
+        var textBounds = cellBounds;
+        if (display != DataGridViewComboBoxDisplayStyle.Nothing)
         {
-            new Point(middle.X - 3, middle.Y - 2), new Point(middle.X + 3, middle.Y - 2), new Point(middle.X, middle.Y + 2),
-        });
+            bool rtl = DataGridView?.RightToLeft == RightToLeft.Yes;
+            var arrow = new Rectangle(rtl ? cellBounds.X + 1 : cellBounds.Right - 18, cellBounds.Y + 1,
+                16, Math.Max(0, cellBounds.Height - 3));
+            bool hot = DataGridView?.IsCellHot(this, rowIndex) == true;
+            bool flat = FlatStyle == FlatStyle.Flat || (FlatStyle == FlatStyle.Popup && !hot);
+            using var pen = new Pen(Theme.ButtonBorder);
+            if (display == DataGridViewComboBoxDisplayStyle.ComboBox)
+                graphics.DrawRectangle(pen, cellBounds.X, cellBounds.Y, cellBounds.Width - 2, cellBounds.Height - 2);
+            if (!flat)
+            {
+                using var background = new SolidBrush(hot ? Theme.ButtonFaceHot : Theme.ButtonFace);
+                graphics.FillRectangle(background, arrow);
+                graphics.DrawRectangle(pen, arrow.X, arrow.Y, arrow.Width - 1, Math.Max(0, arrow.Height - 1));
+            }
+            var middle = new Point(arrow.Left + arrow.Width / 2, arrow.Top + arrow.Height / 2);
+            using var brush = new SolidBrush(flat && selected ? cellStyle.SelectionForeColor : SystemColors.ControlText);
+            graphics.FillPolygon(brush, new[]
+            {
+                new Point(middle.X - 3, middle.Y - 2), new Point(middle.X + 3, middle.Y - 2), new Point(middle.X, middle.Y + 2),
+            });
+            textBounds.Width = Math.Max(0, textBounds.Width - 18);
+            if (rtl) textBounds.X += 18;
+        }
+        if (textBounds.Width > 4)
+            base.PaintContentForeground(graphics, textBounds, rowIndex, selected, formattedValue, cellStyle);
     }
 
     public class ObjectCollection : IList
     {
         private readonly List<object> _items = new();
+        private readonly DataGridViewComboBoxCell _owner;
 
-        internal ObjectCollection(DataGridViewComboBoxCell owner) { }
+        public ObjectCollection(DataGridViewComboBoxCell owner) => _owner = owner ?? throw new ArgumentNullException(nameof(owner));
 
         internal IList Inner => _items;
 
@@ -876,46 +1283,154 @@ public class DataGridViewComboBoxCell : DataGridViewCell
         public bool IsSynchronized => false;
         public object SyncRoot => this;
 
-        public object? this[int index] { get => _items[index]; set => _items[index] = value!; }
+        private void CheckMutable()
+        {
+            if (_owner.DataSource != null) throw new ArgumentException("Cannot modify items while a data source is assigned.");
+        }
+
+        private void Changed()
+        {
+            _owner.TemplateOwner?.ReplicateItems();
+            _owner.DataGridView?.InvalidateGridLayout();
+        }
+
+        internal void Sort() => _items.Sort((x, y) => string.Compare(_owner.ItemText(x), _owner.ItemText(y), StringComparison.CurrentCulture));
+
+        internal void Reset(ObjectCollection? source)
+        {
+            if (ReferenceEquals(this, source)) return;
+            _items.Clear();
+            if (source != null) _items.AddRange(source._items);
+        }
+
+        public virtual object? this[int index]
+        {
+            get => _items[index];
+            set
+            {
+                CheckMutable();
+                ArgumentNullException.ThrowIfNull(value);
+                _items[index] = value;
+                Changed();
+            }
+        }
 
         public int Add(object? item)
         {
+            CheckMutable();
             ArgumentNullException.ThrowIfNull(item);
-            _items.Add(item);
-            return _items.Count - 1;
+            int index = _items.Count;
+            if (_owner.Sorted)
+            {
+                var text = _owner.ItemText(item);
+                int low = 0;
+                while (low < index)
+                {
+                    int mid = low + (index - low) / 2;
+                    if (string.Compare(_owner.ItemText(_items[mid]), text, StringComparison.CurrentCulture) <= 0) low = mid + 1;
+                    else index = mid;
+                }
+            }
+            _items.Insert(index, item);
+            Changed();
+            return index;
+        }
+
+        public void AddRange(ObjectCollection value)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            AddRange(value._items.ToArray());
         }
 
         public void AddRange(params object[] items)
         {
+            CheckMutable();
             ArgumentNullException.ThrowIfNull(items);
+            foreach (var item in items) ArgumentNullException.ThrowIfNull(item);
             _items.AddRange(items);
+            if (_owner.Sorted) Sort();
+            Changed();
         }
 
-        public void Clear() => _items.Clear();
-        public bool Contains(object? item) => item != null && _items.Contains(item);
+        public void Clear()
+        {
+            CheckMutable();
+            _items.Clear();
+            Changed();
+        }
+
+        public bool Contains(object? value) => value != null && _items.Contains(value);
+        public void CopyTo(object[] destination, int arrayIndex) => _items.CopyTo(destination, arrayIndex);
         public void CopyTo(Array array, int index) => ((ICollection)_items).CopyTo(array, index);
         public IEnumerator GetEnumerator() => _items.GetEnumerator();
-        public int IndexOf(object? item) => item == null ? -1 : _items.IndexOf(item);
-        public void Insert(int index, object? item) => _items.Insert(index, item!);
-        public void Remove(object? item) { if (item != null) _items.Remove(item); }
-        public void RemoveAt(int index) => _items.RemoveAt(index);
+        public int IndexOf(object? value) => value == null ? -1 : _items.IndexOf(value);
+
+        public void Insert(int index, object? item)
+        {
+            CheckMutable();
+            ArgumentNullException.ThrowIfNull(item);
+            if (_owner.Sorted) { Add(item); return; }
+            _items.Insert(index, item);
+            Changed();
+        }
+
+        public void Remove(object? value)
+        {
+            CheckMutable();
+            if (value != null && _items.Remove(value)) Changed();
+        }
+
+        public void RemoveAt(int index)
+        {
+            CheckMutable();
+            _items.RemoveAt(index);
+            Changed();
+        }
     }
 }
 
 /// <summary>A cell that shows an image scaled into its bounds.</summary>
-public class DataGridViewImageCell : DataGridViewCell
+public partial class DataGridViewImageCell : DataGridViewCell
 {
+    private static readonly Lazy<Icon> s_missingIcon = new(() => new Icon(SystemIcons.Error, 16, 16));
+    private static readonly Lazy<Bitmap> s_missingImage = new(() => s_missingIcon.Value.ToBitmap());
+    internal static object DefaultImage(bool icon) => icon ? s_missingIcon.Value : s_missingImage.Value;
+
     public DataGridViewImageCell() { }
 
     public DataGridViewImageCell(bool valueIsIcon) => ValueIsIcon = valueIsIcon;
 
-    public bool ValueIsIcon { get; set; }
+    public bool ValueIsIcon
+    {
+        get;
+        set { field = value; DataGridView?.InvalidateGridLayout(); }
+    }
+
+    public DataGridViewImageCellLayout ImageLayout
+    {
+        get;
+        set => SetAppearance(ref field, value);
+    } = DataGridViewImageCellLayout.Normal;
+
+    protected override object? GetValue(int rowIndex)
+    {
+        var value = base.GetValue(rowIndex);
+        if (value != null || OwningColumn is not DataGridViewImageColumn column) return value;
+        return ValueIsIcon ? column.Icon : column.Image;
+    }
 
     public string Description { get; set; } = string.Empty;
 
-    internal override Type DefaultValueType => typeof(Image);
+    internal override Type DefaultValueType => ValueIsIcon ? typeof(Icon) : typeof(Image);
 
-    public override Type FormattedValueType => typeof(Image);
+    public override Type FormattedValueType => DefaultValueType;
+
+    protected override object? GetFormattedValue(object? value, int rowIndex, ref DataGridViewCellStyle cellStyle,
+        TypeConverter? valueTypeConverter, TypeConverter? formattedValueTypeConverter, DataGridViewDataErrorContexts context)
+    {
+        var result = base.GetFormattedValue(value, rowIndex, ref cellStyle, valueTypeConverter, formattedValueTypeConverter, context);
+        return result == null || FormattedValueType.IsInstanceOfType(result) ? result : DefaultImage(ValueIsIcon);
+    }
 
     public override Type? EditType => null;
 
@@ -924,9 +1439,11 @@ public class DataGridViewImageCell : DataGridViewCell
         value switch
         {
             Image image => image,
+            Icon icon when ValueIsIcon => icon,
             Icon icon => icon.ToBitmap(),
             byte[] bytes => ImageFromBytes(bytes),
-            _ => null,
+            null or DBNull => cellStyle.NullValue is Image or Icon ? cellStyle.NullValue : null,
+            _ => throw new FormatException("The cell value cannot be displayed as an image."),
         };
 
     private static Image? ImageFromBytes(byte[] bytes)
@@ -946,43 +1463,71 @@ public class DataGridViewImageCell : DataGridViewCell
     {
         var copy = (DataGridViewImageCell)base.Clone();
         copy.ValueIsIcon = ValueIsIcon;
+        copy.ImageLayout = ImageLayout;
         copy.Description = Description;
         return copy;
     }
 
+    protected override Rectangle GetContentBounds(Graphics graphics, DataGridViewCellStyle cellStyle, int rowIndex) =>
+        DataGridView == null ? Rectangle.Empty : ImageBounds(new Rectangle(Point.Empty, GetSize(rowIndex)),
+            GetEditedFormattedValue(rowIndex, DataGridViewDataErrorContexts.Formatting), cellStyle);
+
+    private Rectangle ImageBounds(Rectangle cellBounds, object? value, DataGridViewCellStyle style)
+    {
+        var size = value switch { Image image => image.Size, Icon icon => icon.Size, _ => Size.Empty };
+        if (size.Width <= 0 || size.Height <= 0) return Rectangle.Empty;
+        var area = InnerBounds(cellBounds, style);
+        if (area.Width <= 0 || area.Height <= 0) return Rectangle.Empty;
+        var layout = ImageLayout == DataGridViewImageCellLayout.NotSet && OwningColumn is DataGridViewImageColumn column
+            ? column.ImageLayout : ImageLayout;
+        if (layout == DataGridViewImageCellLayout.Stretch) return area;
+        if (layout == DataGridViewImageCellLayout.Zoom)
+        {
+            double ratio = Math.Min((double)area.Width / size.Width, (double)area.Height / size.Height);
+            size = new Size(Math.Max(1, (int)(ratio * size.Width)), Math.Max(1, (int)(ratio * size.Height)));
+        }
+        var flags = DataGridView?.TranslateAlignment(style) ?? (TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        return Place(area, size, flags);
+    }
+
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates elementState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+        base.Paint(graphics, clipBounds, cellBounds, rowIndex, elementState, value, formattedValue, errorText,
+            cellStyle, advancedBorderStyle, paintParts);
+
     private protected override void PaintContentForeground(Graphics graphics, Rectangle cellBounds, int rowIndex, bool selected,
         object? formattedValue, DataGridViewCellStyle cellStyle)
     {
-        if (formattedValue is not Image image) return;
-        var area = Rectangle.Inflate(cellBounds, -2, -2);
-        if (area.Width <= 0 || area.Height <= 0) return;
-        int width = Math.Min(image.Width, area.Width);
-        int height = Math.Min(image.Height, area.Height);
-        graphics.DrawImage(image, new Rectangle(area.X + (area.Width - width) / 2, area.Y + (area.Height - height) / 2, width, height));
+        var destination = ImageBounds(cellBounds, formattedValue, cellStyle);
+        if (destination.IsEmpty) return;
+        if (formattedValue is Image image) graphics.DrawImage(image, destination);
+        else if (formattedValue is Icon icon) graphics.DrawIcon(icon, destination);
     }
 }
 
 /// <summary>A cell whose text is a link; clicking it raises CellContentClick.</summary>
-public class DataGridViewLinkCell : DataGridViewCell
+public partial class DataGridViewLinkCell : DataGridViewCell
 {
-    internal override Type DefaultValueType => typeof(string);
+    public override Type ValueType => base.ValueType;
 
-    public Color LinkColor { get; set; } = Theme.LinkText;
-    public Color ActiveLinkColor { get; set; } = Theme.LinkActive;
+    protected override bool MouseMoveUnsharesRow(DataGridViewCellMouseEventArgs e) =>
+        GetContentBounds(e.RowIndex).Contains(e.Location);
+
+    internal static Color DefaultLinkColor => Color.FromArgb(0, 0, 255);
+    public Color LinkColor { get; set; } = DefaultLinkColor;
+    public Color ActiveLinkColor { get; set; } = Color.Red;
     public Color VisitedLinkColor { get; set; } = Theme.LinkVisited;
     public bool LinkVisited { get; set; }
     public bool TrackVisitedState { get; set; } = true;
-    public LinkBehavior LinkBehavior { get; set; } = LinkBehavior.SystemDefault;
+    public LinkBehavior LinkBehavior { get; set => SetAppearance(ref field, value); } = LinkBehavior.SystemDefault;
     public bool UseColumnTextForLinkValue { get; set; }
 
     public override Type? EditType => null;
 
-    protected override object? GetFormattedValue(object? value, int rowIndex, ref DataGridViewCellStyle cellStyle,
-        TypeConverter? valueTypeConverter, TypeConverter? formattedValueTypeConverter, DataGridViewDataErrorContexts context)
-    {
-        if (UseColumnTextForLinkValue && OwningColumn is DataGridViewLinkColumn column) value = column.Text;
-        return base.GetFormattedValue(value, rowIndex, ref cellStyle, valueTypeConverter, formattedValueTypeConverter, context);
-    }
+    protected override object? GetValue(int rowIndex) =>
+        UseColumnTextForLinkValue && OwningColumn is DataGridViewLinkColumn column && (DataGridView == null || rowIndex != DataGridView.NewRowIndex)
+            ? column.Text : base.GetValue(rowIndex);
 
     public override object Clone()
     {
@@ -1002,9 +1547,12 @@ public class DataGridViewLinkCell : DataGridViewCell
         var text = formattedValue as string ?? formattedValue?.ToString();
         if (string.IsNullOrEmpty(text)) return;
         var baseFont = cellStyle.Font ?? DataGridView?.Font ?? Control.DefaultFont;
-        using var font = new Font(baseFont, baseFont.Style | FontStyle.Underline);
-        TextRenderer.DrawText(graphics, text, font, ContentRectangle(cellBounds, cellStyle),
-            LinkVisited ? VisitedLinkColor : LinkColor,
+        bool hot = DataGridView?.IsCellHot(this, rowIndex) == true;
+        bool underline = LinkBehavior is LinkBehavior.SystemDefault or LinkBehavior.AlwaysUnderline ||
+            LinkBehavior == LinkBehavior.HoverUnderline && hot;
+        using var decorated = underline && !baseFont.Underline ? new Font(baseFont, baseFont.Style | FontStyle.Underline) : null;
+        TextRenderer.DrawText(graphics, text, decorated ?? baseFont, ContentRectangle(cellBounds, cellStyle),
+            DataGridView?.IsCellPressed(this) == true ? ActiveLinkColor : LinkVisited ? VisitedLinkColor : LinkColor,
             DataGridView!.TranslateAlignment(cellStyle) | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
     }
 
@@ -1014,33 +1562,98 @@ public class DataGridViewLinkCell : DataGridViewCell
     }
 }
 
-/// <summary>The cell of a column header; it draws the header text and the sort glyph.</summary>
-public class DataGridViewColumnHeaderCell : DataGridViewCell
+/// <summary>A header has its own value, independent of the bound or virtual cells of its row.</summary>
+public partial class DataGridViewHeaderCell : DataGridViewCell
+{
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates dataGridViewElementState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts)
+    {
+        DataGridView?.PaintHeaderContents(graphics, this, rowIndex, cellBounds, dataGridViewElementState, formattedValue, errorText, cellStyle, paintParts);
+        if ((paintParts & DataGridViewPaintParts.Border) != 0)
+            PaintBorder(graphics, clipBounds, cellBounds, cellStyle, advancedBorderStyle);
+    }
+
+    protected override Size GetSize(int rowIndex) => DataGridView is { } grid
+        ? new Size(OwningColumn?.Width ?? grid.RowHeadersWidth, OwningRow?.HeightAt(rowIndex) ?? grid.ColumnHeadersHeight)
+        : new Size(-1, -1);
+
+    protected ButtonState ButtonState => DataGridView?.IsCellPressed(this) == true ? ButtonState.Pushed : ButtonState.Normal;
+
+    private object? _headerValue;
+    private Type _valueType = typeof(object);
+
+    public override object? Value
+    {
+        get => _headerValue;
+        set
+        {
+            if (Equals(_headerValue, value)) return;
+            _headerValue = value;
+            DataGridView?.NotifyCellValueChanged(ColumnIndex, RowIndex);
+        }
+    }
+
+    public override bool Displayed => Visible && DataGridView?.Created == true &&
+        (OwningColumn?.Displayed ?? OwningRow?.Displayed ?? true);
+    public override bool Visible => OwningColumn is { } column
+        ? column.Visible && DataGridView?.ColumnHeadersVisible == true
+        : OwningRow is { } row ? row.Visible && DataGridView?.RowHeadersVisible == true
+        : DataGridView is { ColumnHeadersVisible: true, RowHeadersVisible: true };
+    public override bool Frozen => OwningColumn?.Frozen ?? OwningRow?.Frozen ?? (DataGridView != null);
+    public override bool Resizable => OwningColumn?.Resizable == DataGridViewTriState.True ||
+        OwningRow?.Resizable == DataGridViewTriState.True || (OwningRow == null && OwningColumn == null && DataGridView != null);
+    public override bool ReadOnly
+    {
+        get => true;
+        set => throw new InvalidOperationException("The read-only state of a header cell cannot be changed.");
+    }
+    public override bool Selected
+    {
+        get => OwningColumn?.Selected ?? OwningRow?.Selected ?? false;
+        set => throw new InvalidOperationException("The selected state of a header cell cannot be changed.");
+    }
+    public override Type ValueType { get => _valueType; set => _valueType = value ?? typeof(object); }
+    public override Type FormattedValueType => typeof(string);
+
+    public override object Clone()
+    {
+        var copy = (DataGridViewHeaderCell)base.Clone();
+        copy._headerValue = _headerValue;
+        copy._valueType = _valueType;
+        return copy;
+    }
+
+    public override string ToString() => $"DataGridViewHeaderCell {{ ColumnIndex={ColumnIndex}, RowIndex={RowIndex} }}";
+}
+
+public partial class DataGridViewColumnHeaderCell : DataGridViewHeaderCell
 {
     public SortOrder SortGlyphDirection { get; set; } = SortOrder.None;
 
-    public override Type? EditType => null;
+    internal string HeaderText => base.Value as string ?? string.Empty;
 
     public override object? Value
     {
-        get => OwningColumn?.HeaderText ?? string.Empty;
-        set { if (OwningColumn != null) OwningColumn.HeaderText = value?.ToString() ?? string.Empty; }
+        get => base.Value ?? OwningColumn?.Name;
+        set => base.Value = value;
     }
 }
 
-/// <summary>The cell of a row header; it draws the current-row arrow.</summary>
-public class DataGridViewRowHeaderCell : DataGridViewCell
+public partial class DataGridViewRowHeaderCell : DataGridViewHeaderCell
 {
-    public override Type? EditType => null;
-
-    public override object? Value
-    {
-        get => OwningRow?.HeaderCellValue;
-        set { if (OwningRow != null) OwningRow.HeaderCellValue = value; }
-    }
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates cellState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+        base.Paint(graphics, clipBounds, cellBounds, rowIndex, cellState, value, formattedValue, errorText,
+            cellStyle, advancedBorderStyle, paintParts);
 }
 
-/// <summary>The top-left corner cell of the grid.</summary>
-public class DataGridViewTopLeftHeaderCell : DataGridViewColumnHeaderCell
+public partial class DataGridViewTopLeftHeaderCell : DataGridViewColumnHeaderCell
 {
+    protected override void Paint(Graphics graphics, Rectangle clipBounds, Rectangle cellBounds, int rowIndex,
+        DataGridViewElementStates cellState, object? value, object? formattedValue, string? errorText,
+        DataGridViewCellStyle cellStyle, DataGridViewAdvancedBorderStyle advancedBorderStyle, DataGridViewPaintParts paintParts) =>
+        base.Paint(graphics, clipBounds, cellBounds, rowIndex, cellState, value, formattedValue, errorText,
+            cellStyle, advancedBorderStyle, paintParts);
 }

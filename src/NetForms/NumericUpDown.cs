@@ -12,7 +12,7 @@ public enum LeftRightAlignment
 }
 
 /// <summary>Text box plus spin buttons; the base of NumericUpDown and DomainUpDown.</summary>
-public abstract class UpDownBase : Control
+public abstract class UpDownBase : ContainerControl
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -63,12 +63,13 @@ public abstract class UpDownBase : Control
     private int _pressedButton = -1;
     private Timer? _repeat;
 
-    protected UpDownBase()
+    public UpDownBase()
     {
         SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, false);
         SetStyle(ControlStyles.ResizeRedraw, true);
         _edit = new TextBox { BorderStyle = BorderStyle.None, TabStop = false, Name = "upDownEdit" };
         _edit.KeyDown += (s, e) => OnTextBoxKeyDown(s, e);
+        _edit.KeyUp += (_, e) => OnKeyUp(e);
         _edit.KeyPress += (s, e) => OnTextBoxKeyPress(s, e);
         _edit.LostFocus += (s, e) => { OnTextBoxLostFocus(s, e); Invalidate(); };
         _edit.GotFocus += (_, _) => Invalidate();
@@ -76,6 +77,38 @@ public abstract class UpDownBase : Control
         _edit.TextChanged += (s, e) => OnTextBoxTextChanged(s, e);
         Controls.Add(_edit);
         LayoutEdit();
+    }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public override bool AutoScroll { get => false; set { } }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public new Size AutoScrollMargin { get => base.AutoScrollMargin; set => base.AutoScrollMargin = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public new Size AutoScrollMinSize { get => base.AutoScrollMinSize; set => base.AutoScrollMinSize = value; }
+
+    [Browsable(false)]
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public new DockPaddingEdges DockPadding => base.DockPadding;
+
+    public override Size MinimumSize
+    {
+        get => base.MinimumSize;
+        set => base.MinimumSize = new Size(value.Width, 0);
+    }
+
+    public override Size MaximumSize
+    {
+        get => base.MaximumSize;
+        set => base.MaximumSize = new Size(value.Width, 0);
     }
 
     protected override Size DefaultSize => new Size(120, PreferredHeight);
@@ -96,7 +129,7 @@ public abstract class UpDownBase : Control
     [Description("The preferred height of this control.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int PreferredHeight => Font.Height + 7;
+    public int PreferredHeight => Font.Height + (_borderStyle == BorderStyle.None ? 3 : 7);
 
     protected TextBox TextBoxControl => _edit;
 
@@ -114,7 +147,10 @@ public abstract class UpDownBase : Control
         get => _borderStyle;
         set
         {
+            if (_borderStyle == value) return;
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(BorderStyle));
             _borderStyle = value;
+            if (Created) Height = PreferredHeight;
             LayoutEdit();
             Invalidate();
         }
@@ -226,7 +262,11 @@ public abstract class UpDownBase : Control
 
     protected virtual void OnTextBoxKeyPress(object? source, KeyPressEventArgs e) => OnKeyPress(e);
 
-    protected virtual void OnTextBoxLostFocus(object? source, EventArgs e) => ValidateEditText();
+    protected virtual void OnTextBoxLostFocus(object? source, EventArgs e)
+    {
+        StopRepeat();
+        ValidateEditText();
+    }
 
     protected virtual void OnTextBoxResize(object? source, EventArgs e) { }
 
@@ -303,9 +343,14 @@ public abstract class UpDownBase : Control
     {
         if (e.Button == MouseButtonsLeft)
         {
-            if (UpRectangle.Contains(e.Location)) { _pressedButton = 0; Spin(); StartRepeat(); }
-            else if (DownRectangle.Contains(e.Location)) { _pressedButton = 1; Spin(); StartRepeat(); }
             if (_edit.CanFocus) _edit.Focus();
+            _pressedButton = UpRectangle.Contains(e.Location) ? 0 : DownRectangle.Contains(e.Location) ? 1 : -1;
+            if (_pressedButton >= 0)
+            {
+                BeginSpin(_pressedButton == 0 ? Keys.Up : Keys.Down);
+                Spin();
+                if (Enabled && !IsDisposed && _pressedButton >= 0) StartRepeat();
+            }
             Invalidate();
         }
         base.OnMouseDown(e);
@@ -318,6 +363,9 @@ public abstract class UpDownBase : Control
         if (_pressedButton == 0) UpButton();
         else if (_pressedButton == 1) DownButton();
     }
+
+    internal virtual void BeginSpin(Keys direction) { }
+    internal virtual void EndSpin() { }
 
     private void StartRepeat()
     {
@@ -334,12 +382,24 @@ public abstract class UpDownBase : Control
         Spin();
     }
 
-    protected override void OnMouseUp(MouseEventArgs e)
+    private void StopRepeat()
     {
         _repeat?.Stop();
         _pressedButton = -1;
+        EndSpin();
         Invalidate();
-        base.OnMouseUp(e);
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        if (!Capture && _pressedButton >= 0) StopRepeat();
+        base.OnMouseCaptureChanged(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs mevent)
+    {
+        if (_pressedButton >= 0) StopRepeat();
+        base.OnMouseUp(mevent);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -368,14 +428,15 @@ public abstract class UpDownBase : Control
 
     protected override void OnEnabledChanged(EventArgs e)
     {
+        if (!Enabled) StopRepeat();
         _edit.Enabled = Enabled;
         base.OnEnabledChanged(e);
     }
 
-    protected override void OnPaintBackground(PaintEventArgs pevent)
+    protected override void OnPaintBackground(PaintEventArgs e)
     {
         using var brush = new SolidBrush(Enabled ? BackColor : SystemColors.Control);
-        pevent.Graphics.FillRectangle(brush, pevent.ClipRectangle);
+        e.Graphics.FillRectangle(brush, e.ClipRectangle);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -489,6 +550,10 @@ public class NumericUpDown : UpDownBase, ISupportInitialize
     private decimal _minimum;
     private decimal _maximum = 100m;
     private decimal _increment = 1m;
+    private NumericUpDownAccelerationCollection? _accelerations;
+    private Keys _spinDirection;
+    private long _spinStart;
+    private int _accelerationIndex = -1;
     private int _decimalPlaces;
     private bool _thousandsSeparator;
     private bool _hexadecimal;
@@ -554,11 +619,16 @@ public class NumericUpDown : UpDownBase, ISupportInitialize
         }
     }
 
+    [Browsable(false)]
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public NumericUpDownAccelerationCollection Accelerations => _accelerations ??= new();
+
     [Category("Data")]
     [Description("Indicates the amount to increment or decrement on each button click.")]
     public decimal Increment
     {
-        get => _increment;
+        get => _accelerationIndex >= 0 && _accelerations != null && _accelerationIndex < _accelerations.Count
+            ? _accelerations[_accelerationIndex].Increment : _increment;
         set
         {
             if (value < 0) throw new ArgumentOutOfRangeException(nameof(value));
@@ -634,24 +704,93 @@ public class NumericUpDown : UpDownBase, ISupportInitialize
 
     protected virtual void OnValueChanged(EventArgs e) => ValueChanged?.Invoke(this, e);
 
-    public override void UpButton()
+    internal override void BeginSpin(Keys direction)
     {
-        if (ReadOnly) return;
-        if (UserEdit) ValidateEditText();
-        var next = _value + _increment;
-        if (next > _maximum) next = _maximum;
-        if (next != _value) Value = next;
+        if (_spinDirection == direction) return;
+        _spinDirection = direction;
+        _spinStart = Environment.TickCount64;
+        _accelerationIndex = -1;
+    }
+
+    internal override void EndSpin()
+    {
+        _spinDirection = Keys.None;
+        _accelerationIndex = -1;
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (!e.Handled && InterceptArrowKeys && e.KeyData is Keys.Up or Keys.Down)
+            BeginSpin(e.KeyData);
+    }
+
+    protected override void OnKeyUp(KeyEventArgs e)
+    {
+        if (e.KeyCode == _spinDirection) EndSpin();
+        base.OnKeyUp(e);
+    }
+
+    public override void UpButton() => StepValue(true);
+
+    public override void DownButton() => StepValue(false);
+
+    private void StepValue(bool up)
+    {
+        if (UserEdit) ParseEditText();
+        if (_spinDirection != Keys.None && _accelerations != null && _accelerationIndex + 1 < _accelerations.Count)
+        {
+            long now = Environment.TickCount64;
+            if (now - _spinStart >= _accelerations[_accelerationIndex + 1].Seconds * 1000L)
+            {
+                _spinStart = now;
+                _accelerationIndex++;
+            }
+        }
+
+        decimal next;
+        try { next = up ? _value + Increment : _value - Increment; }
+        catch (OverflowException) { next = up ? _maximum : _minimum; }
+        if (next > _maximum || next < _minimum) EndSpin();
+        Value = Math.Clamp(next, _minimum, _maximum);
         Select(0, Text.Length);
     }
 
-    public override void DownButton()
+    public override Size GetPreferredSize(Size proposedSize)
     {
-        if (ReadOnly) return;
-        if (UserEdit) ValidateEditText();
-        var next = _value - _increment;
-        if (next < _minimum) next = _minimum;
-        if (next != _value) Value = next;
-        Select(0, Text.Length);
+        // Reserve enough digits for either limit. Use a string instead of
+        // assembling the largest value, which could exceed decimal.MaxValue.
+        decimal limit = Math.Max(Math.Abs(_minimum), Math.Abs(_maximum));
+        int radix = _hexadecimal ? 16 : 10;
+        int count = limit <= 1 ? 1 : (int)Math.Log((double)limit, radix) + 1;
+        string symbols = _hexadecimal ? "0123456789ABCDEF" : "0123456789";
+        char widest = '0';
+        int widestWidth = 0;
+        foreach (char c in symbols)
+        {
+            int w = TextRenderer.MeasureText(c.ToString(), Font).Width;
+            if (w > widestWidth) { widestWidth = w; widest = c; }
+        }
+        var format = CultureInfo.CurrentCulture.NumberFormat;
+        string caption = new string(widest, count);
+        if (!_hexadecimal)
+        {
+            if (_thousandsSeparator)
+            {
+                var groups = format.NumberGroupSizes;
+                int index = 0;
+                for (int end = count; groups.Length != 0 && groups[index] > 0;)
+                {
+                    end -= groups[index];
+                    if (end <= 0) break;
+                    caption = caption.Insert(end, format.NumberGroupSeparator);
+                    if (index + 1 < groups.Length) index++;
+                }
+            }
+            if (_decimalPlaces > 0) caption += format.NumberDecimalSeparator + new string(widest, _decimalPlaces);
+        }
+        int width = TextRenderer.MeasureText(caption, Font).Width + ButtonsWidth + Padding.Horizontal;
+        return new Size(ConstrainPreferredSize(new Size(width, 0)).Width, PreferredHeight);
     }
 
     protected override void UpdateEditText()
@@ -669,27 +808,24 @@ public class NumericUpDown : UpDownBase, ISupportInitialize
         SetEditText(text);
     }
 
+    protected void ParseEditText()
+    {
+        UserEdit = false;
+        string text = Text.Trim();
+        decimal parsed;
+        if (_hexadecimal)
+        {
+            if (!long.TryParse(text, NumberStyles.HexNumber, CultureInfo.CurrentCulture, out long hex)) return;
+            parsed = hex;
+        }
+        else if (!decimal.TryParse(text, NumberStyles.Number, CultureInfo.CurrentCulture, out parsed)) return;
+        Value = Math.Clamp(parsed, _minimum, _maximum);
+    }
+
     protected override void ValidateEditText()
     {
         if (!UserEdit) return;
-        UserEdit = false;
-        decimal parsed;
-        var text = Text.Trim();
-        bool ok = _hexadecimal
-            ? long.TryParse(text, NumberStyles.HexNumber, CultureInfo.CurrentCulture, out var hex) && (parsed = hex) == hex
-            : decimal.TryParse(text, NumberStyles.Number, CultureInfo.CurrentCulture, out parsed);
-        if (!ok)
-        {
-            UpdateEditText();
-            return;
-        }
-        parsed = _hexadecimal ? long.Parse(text, NumberStyles.HexNumber, CultureInfo.CurrentCulture) : decimal.Parse(text, NumberStyles.Number, CultureInfo.CurrentCulture);
-        parsed = Math.Clamp(parsed, _minimum, _maximum);
-        if (parsed != _value)
-        {
-            _value = parsed;
-            OnValueChanged(EventArgs.Empty);
-        }
+        ParseEditText();
         UpdateEditText();
     }
 

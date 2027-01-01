@@ -26,8 +26,8 @@ public class TaskDialog : IWin32Window
 
     private TaskDialog(TaskDialogPage page) => _page = page;
 
-    /// <summary>There is no native window behind a NetForms task dialog.</summary>
-    public IntPtr Handle => IntPtr.Zero;
+    /// <summary>The native handle of the dialog while it is open, on hosts that expose one.</summary>
+    public IntPtr Handle => _form?.PlatformWindow?.NativeHandle ?? IntPtr.Zero;
 
     public static TaskDialogButton ShowDialog(TaskDialogPage page, TaskDialogStartupLocation startupLocation = TaskDialogStartupLocation.CenterOwner) =>
         ShowDialogCore(Form.ActiveForm, page, startupLocation);
@@ -38,11 +38,10 @@ public class TaskDialog : IWin32Window
         return ShowDialogCore(owner, page, startupLocation);
     }
 
-    /// <summary>A native owner handle: NetForms has none, so the active form owns the dialog.</summary>
     public static TaskDialogButton ShowDialog(IntPtr hwndOwner, TaskDialogPage page, TaskDialogStartupLocation startupLocation = TaskDialogStartupLocation.CenterOwner) =>
-        ShowDialogCore(Form.ActiveForm, page, startupLocation);
+        ShowDialogCore(Control.FromHandle(hwndOwner) ?? Form.ActiveForm, page, startupLocation);
 
-    public static Task<TaskDialogButton> ShowDialogAsync(TaskDialogPage page, TaskDialogStartupLocation startupLocation = TaskDialogStartupLocation.CenterOwner) =>
+    public static Task<TaskDialogButton> ShowDialogAsync(TaskDialogPage page, TaskDialogStartupLocation startupLocation = TaskDialogStartupLocation.CenterScreen) =>
         ShowDialogAsyncCore(Form.ActiveForm, page, startupLocation);
 
     public static Task<TaskDialogButton> ShowDialogAsync(IWin32Window owner, TaskDialogPage page, TaskDialogStartupLocation startupLocation = TaskDialogStartupLocation.CenterOwner)
@@ -52,7 +51,7 @@ public class TaskDialog : IWin32Window
     }
 
     public static Task<TaskDialogButton> ShowDialogAsync(IntPtr hwndOwner, TaskDialogPage page, TaskDialogStartupLocation startupLocation = TaskDialogStartupLocation.CenterOwner) =>
-        ShowDialogAsyncCore(Form.ActiveForm, page, startupLocation);
+        ShowDialogAsyncCore(Control.FromHandle(hwndOwner) ?? Form.ActiveForm, page, startupLocation);
 
     /// <summary>Closes the shown dialog with <see cref="TaskDialogButton.Cancel"/> as the result, without raising a Click.</summary>
     public void Close()
@@ -65,46 +64,86 @@ public class TaskDialog : IWin32Window
     private static Task<TaskDialogButton> ShowDialogAsyncCore(IWin32Window? owner, TaskDialogPage page, TaskDialogStartupLocation startupLocation)
     {
         ArgumentNullException.ThrowIfNull(page);
-        // As in WinForms: the dialog is shown from the message loop, the task completes when it closes.
-        var tcs = new TaskCompletionSource<TaskDialogButton>();
+        var completion = new TaskCompletionSource<TaskDialogButton>(TaskCreationOptions.RunContinuationsAsynchronously);
         Application.Post(() =>
         {
+            TaskDialog? dialog = null;
             try
             {
-                tcs.SetResult(ShowDialogCore(owner, page, startupLocation));
+                dialog = Prepare(owner, page, startupLocation, out var ownerForm);
+                // Browser and mobile hosts cannot pump a second message loop. Even on
+                // desktop, ShowDialogAsync must return control to the caller immediately.
+                var shown = dialog._form!.ShowDialogAsync(ownerForm);
+                if (shown.IsCompleted) Finish(shown);
+                else shown.ConfigureAwait(false).GetAwaiter().OnCompleted(() => Application.Post(() => Finish(shown)));
             }
             catch (Exception ex)
             {
-                tcs.SetException(ex);
+                dialog?.ReleaseForm();
+                completion.TrySetException(ex);
+            }
+
+            void Finish(Task<DialogResult> shown)
+            {
+                try
+                {
+                    shown.GetAwaiter().GetResult();
+                    var result = dialog!.ResultOrCancel();
+                    dialog.ReleaseForm();
+                    completion.TrySetResult(result);
+                }
+                catch (Exception ex)
+                {
+                    dialog?.ReleaseForm();
+                    completion.TrySetException(ex);
+                }
             }
         });
-        return tcs.Task;
+        return completion.Task;
     }
 
     private static TaskDialogButton ShowDialogCore(IWin32Window? owner, TaskDialogPage page, TaskDialogStartupLocation startupLocation)
+    {
+        var dialog = Prepare(owner, page, startupLocation, out var ownerForm);
+        try
+        {
+            dialog._form!.ShowDialog(ownerForm);
+            return dialog.ResultOrCancel();
+        }
+        finally { dialog.ReleaseForm(); }
+    }
+
+    private static TaskDialog Prepare(IWin32Window? owner, TaskDialogPage page, TaskDialogStartupLocation startupLocation, out Form? ownerForm)
     {
         ArgumentNullException.ThrowIfNull(page);
         page.Validate();
         var dialog = new TaskDialog(page);
         page.Bind(dialog);
-        var ownerForm = owner as Form ?? (owner as Control)?.FindForm();
-        using var form = new TaskDialogForm(dialog, ownerForm == null);
-        dialog._form = form;
         try
         {
+            ownerForm = owner as Form ?? (owner as Control)?.FindForm();
+            var form = dialog._form = new TaskDialogForm(dialog, ownerForm == null);
             form.StartPosition = startupLocation == TaskDialogStartupLocation.CenterOwner && ownerForm != null
                 ? FormStartPosition.CenterParent
                 : FormStartPosition.CenterScreen;
             form.Build(page);
-            form.ShowDialog(ownerForm);
+            return dialog;
         }
-        finally
+        catch
         {
-            dialog._form = null;
-            dialog._page.Unbind();
+            dialog.ReleaseForm();
+            throw;
         }
-        // Closed some other way (the owner went away): Cancel, as TaskDialogIndirect returns IDCANCEL.
-        return dialog._result ?? Placeholder(TaskDialogResult.Cancel);
+    }
+
+    private TaskDialogButton ResultOrCancel() => _result ?? Placeholder(TaskDialogResult.Cancel);
+
+    private void ReleaseForm()
+    {
+        var form = _form;
+        _form = null;
+        _page.Unbind();
+        form?.Dispose();
     }
 
     /// <summary>A result that is no button of the page (Cancel from the close box, OK of a page without buttons).</summary>
@@ -265,7 +304,7 @@ public class TaskDialog : IWin32Window
             Controls.Add(_progress);
             foreach (var radio in page.RadioButtons)
             {
-                var control = new RadioButton { AutoSize = true, Text = radio.Text, UseMnemonic = false };
+                var control = new RadioButton { AutoSize = true, Text = radio.Text ?? string.Empty, UseMnemonic = false };
                 control.CheckedChanged += (_, _) =>
                 {
                     if (control.Checked && !radio.Checked) page.CheckRadioButton(radio);
@@ -308,6 +347,7 @@ public class TaskDialog : IWin32Window
             Controls.Add(_footer);
             Controls.Add(_footnotePanel);
 
+            if (visible.Count == 0 && AcceptButton is Control implicitOk) ActiveControl = implicitOk;
             if (visible.Count > 0)
             {
                 var def = page.DefaultButton is { } d ? _buttons.FirstOrDefault(x => x.Button.Equals(d)).Control : null;
@@ -347,7 +387,6 @@ public class TaskDialog : IWin32Window
             if (page == null) return;
             Text = page.Caption ?? Application.ProductName;
 
-            var flags = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix;
             var icon = page.Icon;
             var bar = icon?.BarColor;
             var image = icon?.GetImage();
@@ -534,7 +573,7 @@ public class TaskDialog : IWin32Window
             _verification.Visible = verification != null;
             if (verification != null)
             {
-                _verification.Text = verification.Text;
+                _verification.Text = verification.Text ?? string.Empty;
                 if (_verification.Checked != verification.Checked) _verification.Checked = verification.Checked;
                 var size = _verification.PreferredSize;
                 // Beside the buttons when the row has room, else on a row of its own below.
@@ -603,7 +642,23 @@ public class TaskDialog : IWin32Window
                 last = m.Index + m.Length;
             }
             sb.Append(markup, last, markup.Length - last);
-            return (sb.ToString(), links);
+            string text = sb.ToString();
+            var elements = System.Globalization.StringInfo.ParseCombiningCharacters(text);
+            if (text.Length != elements.Length)
+            {
+                int Position(int offset)
+                {
+                    int index = Array.BinarySearch(elements, offset);
+                    return index < 0 ? ~index : index;
+                }
+                for (int i = 0; i < links.Count; i++)
+                {
+                    var (start, length, href) = links[i];
+                    int first = Position(start);
+                    links[i] = (first, Position(start + length) - first, href);
+                }
+            }
+            return (text, links);
         }
 
         private static readonly Regex s_anchor = new(@"<a(?:\s+href\s*=\s*""(?<href>[^""]*)"")?\s*>(?<text>.*?)</a>", RegexOptions.IgnoreCase | RegexOptions.Singleline);

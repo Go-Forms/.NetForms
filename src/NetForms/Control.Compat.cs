@@ -2,17 +2,13 @@ using System;
 using System.ComponentModel;
 using System.Drawing;
 using System.Reflection;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace System.Windows.Forms;
 
 /// <summary>
 /// The rest of Control's WinForms surface that real projects reach for (Ф6.К, decision 114): the
 /// background image, PreviewKeyDown, the drag-and-drop and help events, scaling, the typed Invoke
-/// overloads - and the Win32 hooks (<see cref="WndProc"/>, <see cref="CreateParams"/>, handles), which
-/// exist so that code overriding them compiles: a NetForms control has no window procedure, so they are
-/// not called by the platform.
+/// overloads and the native Windows message hooks (<see cref="WndProc"/>, <see cref="CreateParams"/>).
 /// </summary>
 public partial class Control
 {
@@ -65,7 +61,7 @@ public partial class Control
         Invalidate();
         BackgroundImageChanged?.Invoke(this, e);
         if (_controls != null)
-            foreach (var c in _controls) c.OnParentBackgroundImageChanged(e);
+            foreach (Control c in _controls) c.OnParentBackgroundImageChanged(e);
     }
 
     protected virtual void OnBackgroundImageLayoutChanged(EventArgs e)
@@ -81,10 +77,14 @@ public partial class Control
     /// scrolls with an AutoScroll form); None, Center, Stretch and Zoom fill the back color first - the
     /// image may be transparent or not cover the control.
     /// </summary>
-    internal void PaintBackgroundImage(Graphics g, Image image, Color backColor, Rectangle clip)
+    internal void PaintBackgroundImage(Graphics g, Image image, Color backColor, Rectangle clip) =>
+        PaintBackgroundImage(g, image, backColor, clip, ClientRectangle, _backgroundImageLayout, RightToLeft == RightToLeft.Yes,
+            this is ScrollableControl scrollable ? scrollable.AutoScrollPosition : Point.Empty);
+
+    internal static void PaintBackgroundImage(Graphics g, Image image, Color backColor, Rectangle clip,
+        Rectangle bounds, ImageLayout layout, bool rightToLeft, Point origin)
     {
-        var bounds = ClientRectangle;
-        if (_backgroundImageLayout != ImageLayout.Tile || image.Width <= 0 || image.Height <= 0)
+        if (layout != ImageLayout.Tile || image.Width <= 0 || image.Height <= 0)
         {
             if (backColor.A != 0)
             {
@@ -92,8 +92,8 @@ public partial class Control
                 g.FillRectangle(brush, clip);
             }
             if (image.Width <= 0 || image.Height <= 0) return;
-            var target = CalculateBackgroundImageRectangle(bounds, image.Size, _backgroundImageLayout);
-            if (RightToLeft == RightToLeft.Yes && _backgroundImageLayout == ImageLayout.None) target.X += clip.Width - target.Width;
+            var target = CalculateBackgroundImageRectangle(bounds, image.Size, layout);
+            if (rightToLeft && layout == ImageLayout.None) target.X += clip.Width - target.Width;
             g.DrawImage(image, target);
             return;
         }
@@ -103,7 +103,6 @@ public partial class Control
             using var brush = new SolidBrush(backColor);
             g.FillRectangle(brush, clip);
         }
-        var origin = this is ScrollableControl scrollable ? scrollable.AutoScrollPosition : Point.Empty;
         int startX = origin.X + (int)Math.Floor((clip.Left - origin.X) / (double)image.Width) * image.Width;
         int startY = origin.Y + (int)Math.Floor((clip.Top - origin.Y) / (double)image.Height) * image.Height;
         var state = g.Save();
@@ -178,10 +177,33 @@ public partial class Control
     protected internal virtual bool ProcessKeyMessage(ref Message m) =>
         (_parent != null && _parent.ProcessKeyPreview(ref m)) || ProcessKeyEventArgs(ref m);
 
-    /// <summary>Win32 message pre-processing; NetForms routes keys itself (Form), so this is not called.</summary>
-    public virtual bool PreProcessMessage(ref Message msg) => false;
+    public virtual bool PreProcessMessage(ref Message msg)
+    {
+        switch (msg.Msg)
+        {
+            case Message.WM_KEYDOWN:
+            case 0x0104: // WM_SYSKEYDOWN
+                var key = (Keys)msg.WParam | ModifierKeys;
+                return ProcessCmdKey(ref msg, key) || ProcessDialogKeyInternal(key);
+            case Message.WM_CHAR:
+            case 0x0106: // WM_SYSCHAR
+                var ch = (char)msg.WParam;
+                return (msg.Msg == 0x0106 || !IsInputChar(ch)) && ProcessDialogChar(ch);
+            default:
+                return false;
+        }
+    }
 
-    public PreProcessControlState PreProcessControlMessage(ref Message msg) => PreProcessControlState.MessageNotNeeded;
+    public PreProcessControlState PreProcessControlMessage(ref Message msg)
+    {
+        bool down = msg.Msg is Message.WM_KEYDOWN or 0x0104;
+        var key = (Keys)msg.WParam | ModifierKeys;
+        if (down && RaisePreviewKeyDown(key)) return PreProcessControlState.MessageNeeded;
+        if (PreProcessMessage(ref msg)) return PreProcessControlState.MessageProcessed;
+        if ((down && IsInputKey(key)) || (msg.Msg is Message.WM_CHAR or 0x0106 && IsInputChar((char)msg.WParam)))
+            return PreProcessControlState.MessageNeeded;
+        return PreProcessControlState.MessageNotNeeded;
+    }
 
     /// <summary>Whether <paramref name="charCode"/> is the mnemonic of <paramref name="text"/> ("&amp;File" and 'f').</summary>
     public static bool IsMnemonic(char charCode, string? text)
@@ -201,15 +223,15 @@ public partial class Control
         return false;
     }
 
-    /// <summary>The lock keys' state. The platform layer does not report it yet, so this is false (decision 114).</summary>
+    /// <summary>The toggle state of the keyboard's lock keys on Windows.</summary>
     public static bool IsKeyLocked(Keys keyVal)
     {
         if (keyVal is not (Keys.Insert or Keys.NumLock or Keys.CapsLock or Keys.Scroll))
             throw new NotSupportedException("Specified key is not supported.");
-        return false;
+        return NativeWindow.IsKeyLocked(keyVal);
     }
 
-    // --- the native window, which NetForms controls do not have ------------------------------------------
+    // --- native window messages -------------------------------------------------------------------------
 
     protected virtual CreateParams CreateParams => new()
     {
@@ -220,26 +242,51 @@ public partial class Control
         Height = _height,
     };
 
-    protected virtual void CreateHandle() { }
+    protected virtual void CreateHandle() => CreateControlWindow();
 
-    protected virtual void DestroyHandle() { }
+    protected virtual void DestroyHandle() => DestroyControlWindow();
 
-    protected void RecreateHandle() { }
+    protected void RecreateHandle() => RecreateControlWindow();
 
     protected void UpdateStyles() => OnStyleChanged(EventArgs.Empty);
 
-    /// <summary>The window procedure of a Win32 control. NetForms controls receive no window messages; overrides are not called.</summary>
-    protected virtual void WndProc(ref Message m) => DefWndProc(ref m);
+    /// <summary>Handles native messages directed to a Windows handle.</summary>
+    protected virtual void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x003D && ProcessAccessibleObject(ref m)) return; // WM_GETOBJECT
+        DefWndProc(ref m);
+    }
 
-    protected virtual void DefWndProc(ref Message m) { }
+    protected virtual void DefWndProc(ref Message m) => _nativeWindow?.DefWndProc(ref m);
 
     protected virtual void OnNotifyMessage(Message m) { }
 
-    protected static bool ReflectMessage(IntPtr hWnd, ref Message m) => false;
+    protected static bool ReflectMessage(IntPtr hWnd, ref Message m)
+    {
+        if (FromHandle(hWnd) is not { } target) return false;
+        var reflected = Message.Create(hWnd, m.Msg + 0x2000, m.WParam, m.LParam);
+        target.WindowTarget.OnMessage(ref reflected);
+        m.Result = reflected.Result;
+        return true;
+    }
 
-    public static Control? FromHandle(IntPtr handle) => null;
+    public static Control? FromHandle(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return null;
+        if (NativeWindow.Find<ControlNativeWindow>(handle) is { } window) return window.Owner;
+        foreach (Form form in Application.OpenForms)
+            if (form.PlatformWindow?.NativeHandle == handle) return form;
+        return null;
+    }
 
-    public static Control? FromChildHandle(IntPtr handle) => null;
+    public static Control? FromChildHandle(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return null;
+        if (FromHandle(handle) is { } control) return control;
+        foreach (Form form in Application.OpenForms)
+            if (form.PlatformWindow?.ContainsNativeChild(handle) == true) return form;
+        return null;
+    }
 
     // --- layout and painting helpers ---------------------------------------------------------------------
 
@@ -276,7 +323,7 @@ public partial class Control
     {
         if (((int)skipValue & ~0x7) != 0) throw new InvalidEnumArgumentException(nameof(skipValue), (int)skipValue, typeof(GetChildAtPointSkip));
         if (_controls == null) return null;
-        foreach (var c in _controls)
+        foreach (Control c in _controls)
         {
             if ((skipValue & GetChildAtPointSkip.Invisible) != 0 && !c.Visible) continue;
             if ((skipValue & GetChildAtPointSkip.Disabled) != 0 && !c.Enabled) continue;
@@ -340,18 +387,27 @@ public partial class Control
         RegionChanged?.Invoke(this, e);
     }
 
-    // --- scaling and DPI (NetForms works in device-independent pixels: 96 DPI) -------------------------
+    // Layout stays in device-independent pixels. DeviceDpi and conversions expose the
+    // resolution of the actual surface for bitmaps and custom drawing.
 
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Always)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public int DeviceDpi => 96;
+    public int DeviceDpi => Parent?.DeviceDpi ?? (this as Form)?.SurfaceDpi ?? 96;
 
-    public int LogicalToDeviceUnits(int value) => value;
+    public int LogicalToDeviceUnits(int value) => (int)Math.Round(value * (DeviceDpi / 96d));
 
-    public Size LogicalToDeviceUnits(Size value) => value;
+    public Size LogicalToDeviceUnits(Size value) =>
+        new(LogicalToDeviceUnits(value.Width), LogicalToDeviceUnits(value.Height));
 
-    public void ScaleBitmapLogicalToDevice(ref Bitmap logicalBitmap) { }
+    public void ScaleBitmapLogicalToDevice(ref Bitmap logicalBitmap)
+    {
+        if (logicalBitmap == null || DeviceDpi == 96) return;
+        var old = logicalBitmap;
+        var size = LogicalToDeviceUnits(old.Size);
+        logicalBitmap = new Bitmap(old, Math.Max(1, size.Width), Math.Max(1, size.Height));
+        old.Dispose();
+    }
 
     protected virtual void RescaleConstantsForDpi(int deviceDpiOld, int deviceDpiNew) { }
 
@@ -367,17 +423,48 @@ public partial class Control
 
     protected virtual void OnDpiChangedBeforeParent(EventArgs e) => DpiChangedBeforeParent?.Invoke(this, e);
 
+    internal void InitializeDpiTree(int oldDpi, int newDpi)
+    {
+        if (this is ContainerControl container) container.SyncSurfaceDpi(oldDpi, newDpi);
+        RescaleConstantsForDpi(oldDpi, newDpi);
+        if (_controls != null)
+            foreach (var child in _controls.ToArray()) child.InitializeDpiTree(oldDpi, newDpi);
+    }
+
+    internal void UpdateDpiBeforeParent(int oldDpi, int newDpi, bool root)
+    {
+        if (_controls != null)
+            foreach (var child in _controls.ToArray()) child.UpdateDpiBeforeParent(oldDpi, newDpi, false);
+        if (this is ContainerControl container) container.SyncSurfaceDpi(oldDpi, newDpi);
+        RescaleConstantsForDpi(oldDpi, newDpi);
+        if (!root) OnDpiChangedBeforeParent(EventArgs.Empty);
+    }
+
+    internal void UpdateDpiAfterParent(bool root)
+    {
+        if (!root) OnDpiChangedAfterParent(EventArgs.Empty);
+        if (_controls != null)
+            foreach (var child in _controls.ToArray()) child.UpdateDpiAfterParent(false);
+    }
+
     protected virtual bool ScaleChildren => true;
 
     /// <summary>Scales the control and its children (location of a top-level control excepted), as WinForms.</summary>
-    public void Scale(SizeF factor)
+    public void Scale(SizeF factor) => ScaleHierarchy(factor, automatic: false);
+
+    internal void ScaleHierarchy(SizeF factor, bool automatic)
     {
         SuspendLayout();
         try
         {
             ScaleControl(factor, BoundsSpecified.All);
-            if (ScaleChildren && _controls != null)
-                foreach (var c in _controls.ToArray()) c.Scale(factor);
+            if (ScaleChildren && _controls != null &&
+                (!automatic || this is not ContainerControl { AutoScaleMode: AutoScaleMode.None }))
+            {
+                foreach (var c in _controls.ToArray()) c.ScaleHierarchy(factor, automatic);
+                // Recompute anchor offsets relative to the resized client, before the next layout.
+                foreach (var c in _controls.ToArray()) LayoutEngine.InitLayout(c, BoundsSpecified.All);
+            }
         }
         finally
         {
@@ -404,7 +491,30 @@ public partial class Control
     protected virtual void ScaleControl(SizeF factor, BoundsSpecified specified)
     {
         var scaled = GetScaledBounds(Bounds, factor, specified);
-        SetBounds(scaled.X, scaled.Y, scaled.Width, scaled.Height, BoundsSpecified.All);
+        float dx = (specified & BoundsSpecified.Width) != 0 ? factor.Width : 1f;
+        float dy = (specified & BoundsSpecified.Height) != 0 ? factor.Height : 1f;
+        if (dx != 1f || dy != 1f)
+        {
+            ScaleSizeLimits(dx, dy);
+            Padding = ScalePadding(Padding, dx, dy);
+            Margin = ScalePadding(Margin, dx, dy);
+        }
+        SetBounds(scaled.X, scaled.Y, scaled.Width, scaled.Height, specified);
+        // Preferred sizes come from the runtime font already. Scaling that
+        // measurement a second time would enlarge auto-sized labels and checks.
+        if (AutoSize && AutoSizeModeCore == AutoSizeMode.GrowAndShrink) AdjustSizeToPreferred();
+    }
+
+    internal static Padding ScalePadding(Padding padding, float dx, float dy) =>
+        new((int)Math.Round(padding.Left * dx), (int)Math.Round(padding.Top * dy),
+            (int)Math.Round(padding.Right * dx), (int)Math.Round(padding.Bottom * dy));
+
+    internal void ScaleSizeLimits(float dx, float dy)
+    {
+        var minimum = MinimumSize;
+        var maximum = MaximumSize;
+        if (!maximum.IsEmpty) MaximumSize = new Size((int)Math.Round(maximum.Width * dx), (int)Math.Round(maximum.Height * dy));
+        if (!minimum.IsEmpty) MinimumSize = new Size((int)Math.Round(minimum.Width * dx), (int)Math.Round(minimum.Height * dy));
     }
 
     /// <summary>Control.GetScaledBounds of WinForms: a top-level control keeps its location; fixed sizes keep theirs.</summary>
@@ -412,7 +522,7 @@ public partial class Control
     {
         float dx = factor.Width, dy = factor.Height;
         int sx = bounds.X, sy = bounds.Y;
-        bool scaleLoc = _parent != null && this is not Form { TopLevel: true };
+        bool scaleLoc = !GetTopLevel();
         if (scaleLoc)
         {
             if ((specified & BoundsSpecified.X) != 0) sx = (int)Math.Round(bounds.X * dx);
@@ -420,55 +530,22 @@ public partial class Control
         }
         int sw = bounds.Width, sh = bounds.Height;
         if (!GetStyle(ControlStyles.FixedWidth) && (specified & BoundsSpecified.Width) != 0)
-            sw = (int)Math.Round((bounds.X + bounds.Width) * dx) - (scaleLoc ? sx : (int)Math.Round(bounds.X * dx));
+            sw = (int)Math.Round(bounds.Width * dx);
         if (!GetStyle(ControlStyles.FixedHeight) && (specified & BoundsSpecified.Height) != 0)
-            sh = (int)Math.Round((bounds.Y + bounds.Height) * dy) - (scaleLoc ? sy : (int)Math.Round(bounds.Y * dy));
+            sh = (int)Math.Round(bounds.Height * dy);
         return new Rectangle(sx, sy, sw, sh);
     }
 
+    internal Rectangle ScaleDesignBounds(Rectangle bounds, SizeF factor) =>
+        GetScaledBounds(bounds, factor, BoundsSpecified.All);
+
     // --- threading --------------------------------------------------------------------------------------
 
-    /// <summary>Kept for code that sets it; NetForms marshals nothing implicitly and checks nothing.</summary>
+    /// <summary>Enables thread affinity checks when accessing a control handle.</summary>
     [Browsable(false)]
     [EditorBrowsable(EditorBrowsableState.Advanced)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public static bool CheckForIllegalCrossThreadCalls { get; set; } = System.Diagnostics.Debugger.IsAttached;
-
-    public T Invoke<T>(Func<T> method) => (T)Invoke((Delegate)method)!;
-
-    public IAsyncResult BeginInvoke(Action method) => BeginInvoke((Delegate)method, null);
-
-    public Task InvokeAsync(Action callback, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(callback);
-        return InvokeAsync<object?>(() => { callback(); return null; }, cancellationToken);
-    }
-
-    public Task<T> InvokeAsync<T>(Func<T> callback, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(callback);
-        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (cancellationToken.IsCancellationRequested) { tcs.SetCanceled(cancellationToken); return tcs.Task; }
-        Application.Post(() =>
-        {
-            if (cancellationToken.IsCancellationRequested) { tcs.TrySetCanceled(cancellationToken); return; }
-            try { tcs.TrySetResult(callback()); }
-            catch (Exception ex) { tcs.TrySetException(ex); }
-        });
-        return tcs.Task;
-    }
-
-    public Task InvokeAsync(Func<CancellationToken, ValueTask> callback, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(callback);
-        return InvokeAsync(() => callback(cancellationToken).AsTask(), cancellationToken).Unwrap();
-    }
-
-    public Task<T> InvokeAsync<T>(Func<CancellationToken, ValueTask<T>> callback, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(callback);
-        return InvokeAsync(() => callback(cancellationToken).AsTask(), cancellationToken).Unwrap();
-    }
 
     // --- product information (from the assembly that declares the control's type) -----------------------
 
@@ -534,6 +611,11 @@ public partial class Control
         else if (ReferenceEquals(key, s_dragEnterEvent)) DragEnter?.Invoke(this, e);
         else if (ReferenceEquals(key, s_dragOverEvent)) DragOver?.Invoke(this, e);
     }
+
+    void IDropTarget.OnDragEnter(DragEventArgs drgEvent) => OnDragEnter(drgEvent);
+    void IDropTarget.OnDragOver(DragEventArgs drgEvent) => OnDragOver(drgEvent);
+    void IDropTarget.OnDragLeave(EventArgs e) => OnDragLeave(e);
+    void IDropTarget.OnDragDrop(DragEventArgs drgEvent) => OnDragDrop(drgEvent);
 
     internal void RaiseDragEnter(DragEventArgs e) => OnDragEnter(e);
 
@@ -617,7 +699,7 @@ public partial class Control
     protected virtual void OnSystemColorsChanged(EventArgs e)
     {
         if (_controls != null)
-            foreach (var c in _controls) c.OnSystemColorsChanged(EventArgs.Empty);
+            foreach (Control c in _controls) c.OnSystemColorsChanged(EventArgs.Empty);
         Invalidate();
         SystemColorsChanged?.Invoke(this, e);
     }
@@ -629,17 +711,26 @@ public partial class Control
     protected virtual void OnRightToLeftChanged(EventArgs e)
     {
         RightToLeftChanged?.Invoke(this, e);
+        Invalidate();
         if (_controls != null)
-            foreach (var c in _controls) c.OnParentRightToLeftChanged(e);
+            foreach (var c in _controls.ToArray())
+                if (c._parent == this) c.OnParentRightToLeftChanged(e);
     }
 
-    protected virtual void OnParentRightToLeftChanged(EventArgs e) => OnRightToLeftChanged(e);
+    protected virtual void OnParentRightToLeftChanged(EventArgs e)
+    {
+        if (_rightToLeft == RightToLeft.Inherit) OnRightToLeftChanged(e);
+    }
 
     [Category("Behavior")]
     [Description("Occurs when the control's input method editor (IME) mode changes.")]
     public event EventHandler? ImeModeChanged;
 
-    protected virtual void OnImeModeChanged(EventArgs e) => ImeModeChanged?.Invoke(this, e);
+    protected virtual void OnImeModeChanged(EventArgs e)
+    {
+        if (ContainsFocus) TopLevelForm?.ApplyFocusedImeMode();
+        ImeModeChanged?.Invoke(this, e);
+    }
 
     [Category("Property Changed")]
     [Description("Event raised when the value of the CausesValidation property is changed on Control.")]

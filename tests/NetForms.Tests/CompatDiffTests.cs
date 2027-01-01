@@ -22,17 +22,6 @@ public class CompatDiffTests
 
     private const int TextTolerance = 3;
 
-    /// <summary>
-    /// Differences kept on purpose, each with the decision (docs/PLAN.md) that explains it. Anything else
-    /// that differs fails the test.
-    /// </summary>
-    private static readonly Dictionary<string, string> KnownDifferences = new(StringComparer.Ordinal)
-    {
-        // A WinForms control without a window keeps the negative width SetBounds gave it; once the
-        // window exists Win32 clamps it to 0 - which is what NetForms always does (decision 110).
-        ["exact/dock/huge-left/body"] = "negative size before the handle exists",
-    };
-
     [Fact]
     public void ScenariosMatchRealWinForms()
     {
@@ -78,11 +67,6 @@ public class CompatDiffTests
             if (SameRtfDocument(expected, actual))
             {
                 _output.WriteLine($"rtf equal up to the font table: {key}");
-                continue;
-            }
-            if (KnownDifferences.TryGetValue(key, out var why))
-            {
-                _output.WriteLine($"known difference: {key}: WinForms={expected} NetForms={actual} ({why})");
                 continue;
             }
             failures.Add($"{key}: WinForms={expected} NetForms={actual}");

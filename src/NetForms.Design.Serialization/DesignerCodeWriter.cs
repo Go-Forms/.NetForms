@@ -39,7 +39,7 @@ namespace NetForms.Design.Serialization;
 /// interpret is lost.
 /// </para>
 /// </remarks>
-public sealed class DesignerCodeWriter
+public sealed partial class DesignerCodeWriter
 {
     /// <summary>
     /// A property an extender provider gives the object ("ToolTip on toolTip1"): on a component of the design
@@ -76,7 +76,24 @@ public sealed class DesignerCodeWriter
         var path = model.FilePath ?? throw new InvalidOperationException("The model was not read from a file; use Write(model, source).");
         var source = File.ReadAllText(path);
         var written = Write(model, source);
+        if (ResxResources.ResxPathOf(path) is { } resourcePath)
+        {
+            string? before = File.Exists(resourcePath) ? File.ReadAllText(resourcePath) : null;
+            string? after = UpdateResources(before, source, written);
+            if (after != null && after != before)
+                File.WriteAllText(resourcePath, after, new UTF8Encoding(before == null || HasBom(resourcePath)));
+        }
         if (written != source) File.WriteAllText(path, written, new UTF8Encoding(encoderShouldEmitUTF8Identifier: HasBom(path)));
+    }
+
+    /// <summary>Updates the neutral .resx together with the last change to InitializeComponent.</summary>
+    public string? UpdateResources(string? resx, string previous, string current)
+    {
+        var gone = ResxWriter.ReferencedNames(previous);
+        gone.ExceptWith(ResxWriter.ReferencedNames(current));
+        gone.UnionWith(RemovedResources);
+        var result = ResxWriter.Update(resx, Resources, gone);
+        return _localizationChange is bool enabled ? ResxWriter.SetLocalizable(result, enabled) : result;
     }
 
     private static bool HasBom(string path)
@@ -86,17 +103,18 @@ public sealed class DesignerCodeWriter
         return stream.Read(head, 0, 3) == 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF;
     }
 
-    /// <summary>
-    /// <paramref name="designerSource"/> with <c>InitializeComponent</c> and the component fields
-    /// rewritten from <paramref name="model"/>. Inline objects of the model get field names first
-    /// (<see cref="DesignerModel.NameInlineComponents"/>): the designer format has no other kind.
-    /// </summary>
-    /// <summary>
-    /// What the last <see cref="Write"/> keeps in the form's .resx: the pictures, icons and image streams the code now
-    /// gets with <c>resources.GetObject(name)</c> that the file did not have (a picture set in the designer).
-    /// </summary>
+    /// <summary>New binary resources and edited neutral property values from the last <see cref="Write"/>.</summary>
     public IReadOnlyDictionary<string, object> Resources { get; private set; } = new Dictionary<string, object>();
 
+    /// <summary>Resource values explicitly reset to null in the last <see cref="Write"/>.</summary>
+    public IReadOnlyCollection<string> RemovedResources { get; private set; } = Array.Empty<string>();
+
+    private bool? _localizationChange;
+
+    /// <summary>
+    /// Rewrites InitializeComponent and the fields. Apply <see cref="Resources"/> and
+    /// <see cref="RemovedResources"/> to the matching .resx as part of the same edit.
+    /// </summary>
     public string Write(DesignerModel model, string designerSource)
     {
         ArgumentNullException.ThrowIfNull(model);
@@ -110,20 +128,14 @@ public sealed class DesignerCodeWriter
             ?? throw new DesignerCodeException("The file has no InitializeComponent() method.", model.FilePath, 1, 1);
         var cls = (ClassDeclarationSyntax)method.Parent!;
 
-        // A localizable form keeps its properties in the .resx, one per culture, set by ApplyResources;
-        // writing it means writing .resx files, which the writer does not do (yet). Refuse rather than
-        // turn the form into a non-localizable one by dropping the calls.
-        var localized = model.Statements.FirstOrDefault(s => s.Kind == DesignerStatementKind.Call && s.Source.Contains(".ApplyResources(", StringComparison.Ordinal));
-        if (localized != null)
-            throw new NotSupportedException("This is a localizable form (Localizable = true): its properties live in the .resx, set by " +
-                "resources.ApplyResources(...), and the designer does not write .resx files yet. It can be viewed here; edit it as text or in Visual Studio.");
-
         model.NameInlineComponents();
         var style = DesignerCodeStyle.Detect(designerSource, method);
         var namer = new TypeNamer(_types, style.Classic, VisibleNamespaces(cls));
         var builder = new InitializeComponentBuilder(model, style, namer);
         var body = builder.Build();
         Resources = builder.Resources;
+        RemovedResources = builder.RemovedResources;
+        _localizationChange = model.LocalizationChange;
 
         var edits = new List<(TextSpan Span, string Text)>();
 
@@ -308,7 +320,7 @@ public sealed class DesignerCodeWriter
     }
 
     /// <summary>Generates the statements of <c>InitializeComponent</c>, in the order the VS designer writes them.</summary>
-    private sealed class InitializeComponentBuilder
+    private sealed partial class InitializeComponentBuilder
     {
         private readonly DesignerModel _model;
         private readonly DesignerCodeStyle _style;
@@ -317,6 +329,7 @@ public sealed class DesignerCodeWriter
         private readonly Dictionary<object, Nested> _nested = new(ReferenceEqualityComparer.Instance);
         private readonly List<IExtenderProvider> _providers = new();
         private readonly List<DesignerComponent> _ordered;
+        private readonly Dictionary<object, LocalizedTarget> _localized;
 
         // Objects VS writes as local variables (TreeNode treeNode1 = new TreeNode("Node1");).
         private readonly Dictionary<object, string> _objectLocals = new(ReferenceEqualityComparer.Instance);
@@ -329,6 +342,19 @@ public sealed class DesignerCodeWriter
             _model = model;
             _style = style;
             _namer = namer;
+            _localized = new(model.Localized, ReferenceEqualityComparer.Instance);
+            if (model.IsLocalizable && model.LocalizationChange == null
+                && model.Root.Instance is ContainerControl { AutoScaleMode: AutoScaleMode.Font or AutoScaleMode.Dpi } root)
+            {
+                var basis = model.Root.Assignments.LastOrDefault(a => a.Path == "AutoScaleDimensions")?.Value
+                    is SizeF original ? original : model.ResourceDesignDimensions;
+                var current = root.AutoScaleDimensions;
+                if (basis.Width > 0 && basis.Height > 0 && current.Width > 0 && current.Height > 0)
+                {
+                    _designDimensions = basis;
+                    _toDesignGrid = new SizeF(basis.Width / current.Width, basis.Height / current.Height);
+                }
+            }
             // The container (components = new Container()) is written by its own rule, not as a component.
             _ordered = model.Components.Where(c => c.Name != null && c.Instance is IComponent).ToList();
             foreach (var c in _ordered) _components[c.Instance] = c;
@@ -338,12 +364,30 @@ public sealed class DesignerCodeWriter
                 FindNested(c.Instance, c.Name!);
                 if (c.Instance is IExtenderProvider p) _providers.Add(p);
             }
+            if (model.IsLocalizable)
+            {
+                var reserved = new HashSet<string>(_localized.Values.Select(t => t.Prefix), StringComparer.Ordinal);
+                foreach (var (instance, target) in _localized)
+                {
+                    if (target.MultipleApplications || (!IsKnown(instance) && model.FindByInstance(instance) != null))
+                        throw new NotSupportedException($"Cannot preserve the ApplyResources calls for '{target.Prefix}'.");
+                }
+                foreach (var c in _ordered.Where(c => c.OriginalName == null && c.Instance is Control or ToolStripItem))
+                {
+                    if (_localized.ContainsKey(c.Instance)) continue;
+                    string prefix = c.Name!;
+                    for (int i = 1; reserved.Contains(prefix) || model.ResourceNames.Any(k => k.StartsWith(prefix + ".", StringComparison.Ordinal)); i++)
+                        prefix = c.Name + "_" + i.ToString(CultureInfo.InvariantCulture);
+                    reserved.Add(prefix);
+                    _localized.Add(c.Instance, new LocalizedTarget(prefix));
+                }
+            }
         }
 
         private bool Classic => _style.Classic;
 
-        /// <summary>The pictures and icons the code gets from the .resx that the file did not have: name → value.</summary>
         public Dictionary<string, object> Resources { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> RemovedResources { get; } = new(StringComparer.Ordinal);
 
         /// <summary>
         /// A picture, icon or image stream the file did not have (set in the designer), as VS writes it: kept in the
@@ -527,6 +571,12 @@ public sealed class DesignerCodeWriter
             if (c.Instance is Control or ToolStripItem)
                 Add(items, 1, "Name", $"{Member(c.Instance, "Name")} = {Literal(c.Name!)};");
 
+            // An explicit selection in hand-written designer code must follow Items. It
+            // also works when the item text has a translation in the selected culture.
+            if (c.Instance is ListControl listControl && c.Instance is ComboBox or ListBox &&
+                c.Assignments.Any(a => a.Path == "SelectedIndex"))
+                Add(items, 2, "SelectedIndex", $"{Member(c.Instance, "SelectedIndex")} = {listControl.SelectedIndex.ToString(CultureInfo.InvariantCulture)};");
+
             if (c.IsPlaceholder)
             {
                 foreach (var a in c.Assignments.Where(a => !a.Applied))
@@ -573,6 +623,12 @@ public sealed class DesignerCodeWriter
         {
             bool isRoot = ReferenceEquals(instance, _model.Root.Instance);
             bool isControl = instance is Control;
+            bool isNew = _model.LocalizationChange == true || !_model.Localized.ContainsKey(instance);
+            if (_localized.TryGetValue(instance, out var localized))
+            {
+                string receiver = isRoot ? "this" : Target(instance);
+                Add(items, -1, "", $"{ResourceLocal()}.ApplyResources({receiver}, {Literal(localized.Prefix)});");
+            }
 
             // In name order, as the VS serializer visits them: that order also numbers the locals
             // (the groups of a ListView exist before the items that refer to them).
@@ -582,7 +638,9 @@ public sealed class DesignerCodeWriter
                 // "ToolTip on toolTip1": the provider's SetToolTip(control, ...), written by Extenders.
                 if (IsExtenderProperty(pd)) continue;
                 var visibility = pd.SerializationVisibility;
-                if (visibility == DesignerSerializationVisibility.Hidden) continue;
+                // WinForms hides these retired references even on forms that still use them.
+                bool legacyMenu = instance is Form && pd.Name == "Menu" || instance is Control && pd.Name == "ContextMenu";
+                if (visibility == DesignerSerializationVisibility.Hidden && !legacyMenu) continue;
 
                 object? value;
                 try { value = pd.GetValue(instance); }
@@ -593,12 +651,42 @@ public sealed class DesignerCodeWriter
                     Content(instance, component, pd, value, items);
                     continue;
                 }
-                if (pd.IsReadOnly) continue;
+                if (pd.IsReadOnly || legacyMenu && value == null) continue;
+                // The managed bar painted for a legacy Menu is internal to the Form.
+                if (instance is Form && pd.Name == "MainMenuStrip" && value is MenuStrip strip && !IsKnown(strip)) continue;
+
+                if (_model.LocalizationChange != false && value is string text && _model.ResourceStrings.Count != 0
+                    && component?.Assignments.LastOrDefault(a => a.Path == pd.Name) is { } assignment
+                    && ExplicitStringKey(assignment.Source) is string directKey)
+                {
+                    if (text != _model.ResourceStrings[directKey]) Resources[directKey] = text;
+                    Add(items, 1, pd.Name, $"{Member(instance, pd.Name)} = {assignment.Source};");
+                    continue;
+                }
+
+                if (localized != null && !isNew && localized.Initial.TryGetValue(pd.Name, out var initial))
+                {
+                    value = LocalizedTarget.DesignValue(instance, component, pd.Name, value);
+                    if (!Equals(initial, value))
+                    {
+                        string key = localized.Key(pd.Name);
+                        if (value == null) RemovedResources.Add(key);
+                        else if (_model.ResourceNames.Contains(key) || pd.Name is "Location" or "Size" || ShouldSerialize(pd, instance)
+                            || component?.ShadowProperties.ContainsKey(pd.Name) == true)
+                            Resources[key] = DesignValue(instance, pd.Name, value);
+                    }
+                    continue;
+                }
 
                 // A design-time shadow (Visible = false kept apart from the visible live control) wins.
                 if (topLevel && component != null && component.ShadowProperties.TryGetValue(pd.Name, out var shadow))
                 {
                     if (shadow is true || pd.Name == "Visible" && (isRoot || instance is TabPage or ToolStripDropDown)) continue;
+                    if (localized != null && isNew && pd.IsLocalizable && shadow != null)
+                    {
+                        Resources[localized.Key(pd.Name)] = shadow;
+                        continue;
+                    }
                     Add(items, 1, pd.Name, $"{Member(instance, pd.Name)} = {Expression(shadow, pd.PropertyType) ?? throw Unwritable(instance, pd.Name, shadow)};");
                     continue;
                 }
@@ -610,6 +698,7 @@ public sealed class DesignerCodeWriter
                 bool force = false;
                 if (isControl && topLevel && !isRoot && instance is not ToolStripDropDown && pd.Name is "Location" or "Size") force = true;
                 if (pd.Name == "Visible" && (isRoot || instance is TabPage or ToolStripDropDown)) continue;
+                if (instance is TabPage && pd.Name == "Enabled" && value is true) continue;
                 // The root's Location is the DocumentDesigner's shadow, whose default is (0, 0): a new
                 // UserControl has none written, as a Form has none. Nor has a root a TabIndex: the root
                 // is nobody's tab stop while it is designed, and VS writes none for a UserControl.
@@ -627,17 +716,35 @@ public sealed class DesignerCodeWriter
                 // RichTextBoxDesigner shadows Text without a default, so VS writes it always - "" too (every
                 // RichTextBox of a VS form has its Text = ""), where the control's own Text would not be.
                 if (instance is RichTextBox && pd.Name == "Text") force = true;
+                // The normal ListBox only exposes an explicit ItemHeight before creation.
+                // Keep an existing designer assignment across a read/write round trip.
+                if (instance is ListBox { DrawMode: DrawMode.Normal } && pd.Name == "ItemHeight"
+                    && OriginalSource(component, pd.Name, value) != null) force = true;
                 // A ToolStripContainer's side panel is placed by the container and shown by its *ToolStripPanelVisible:
                 // VS writes only what is in it (and what was set on it otherwise), never where it is.
                 if (instance is ToolStripPanel { Parent: ToolStripContainer } && !topLevel
                     && (pd.Name is "Dock" or "Location" or "Size" or "Orientation" or "Visible" || pd.Name == "RowMargin" && value is Padding { Left: 3, Top: 0, Right: 0, Bottom: 0 })) continue;
-                if (!force && !ShouldSerialize(pd, instance)) continue;
+                if (!force && !legacyMenu && !ShouldSerialize(pd, instance))
+                {
+                    // Re-enabling localization must not revive values reset to the default
+                    // while the form was using ordinary C# assignments.
+                    if (_model.LocalizationChange == true && localized != null && pd.IsLocalizable)
+                        RemovedResources.Add(localized.Key(pd.Name));
+                    continue;
+                }
                 // A fresh PrintPreviewDialog asks for its Icon (VS puts it in the .resx, which the designer does not
                 // write yet): keep the line a file already has, write none for a new one.
                 if (instance is PrintPreviewDialog && pd.Name == "Icon" && OriginalSource(component, pd.Name, value) == null) continue;
                 // The pictures of a BindingNavigator's standard items: VS puts them in the .resx; the navigator puts
                 // them back itself when the code has none (decision 163).
                 if (instance is ToolStripItem && pd.Name == "Image" && BindingNavigator.IsStandardImage(value) && OriginalSource(component, pd.Name, value) == null) continue;
+
+                if (value != null) value = DesignValue(instance, pd.Name, value);
+                if (localized != null && isNew && pd.IsLocalizable && value != null && ResxWriter.CanWriteProperty(value))
+                {
+                    Resources[localized.Key(pd.Name)] = value;
+                    continue;
+                }
 
                 var prelude = new List<string>();
                 var expression = Expression(value, pd.PropertyType)
@@ -650,6 +757,29 @@ public sealed class DesignerCodeWriter
             if (isRoot && instance is ContainerControl container) AutoScale(container, items);
         }
 
+        private readonly SizeF _designDimensions;
+        private readonly SizeF _toDesignGrid = new(1f, 1f);
+
+        // The canvas uses scaled pixels. An existing resource file (including its
+        // satellites) stays on the original font/DPI grid. Convert only edited values
+        // back to that grid, using the same fixed-width and fixed-height rules as Scale.
+        private object DesignValue(object instance, string name, object value)
+        {
+            if (instance is not Control control || _toDesignGrid is { Width: 1, Height: 1 }
+                || value is not (Point or Size or Padding)) return value;
+            for (var parent = control.Parent; parent != null; parent = parent.Parent)
+                if (parent is ContainerControl { AutoScaleMode: AutoScaleMode.None }) return value;
+            var f = _toDesignGrid;
+            return (name, value) switch
+            {
+                ("Location", Point p) => control.ScaleDesignBounds(new Rectangle(p, Size.Empty), f).Location,
+                ("Size" or "ClientSize", Size s) => control.ScaleDesignBounds(new Rectangle(Point.Empty, s), f).Size,
+                ("MinimumSize" or "MaximumSize", Size s) => Size.Round(new SizeF(s.Width * f.Width, s.Height * f.Height)),
+                ("Padding" or "Margin", Padding p) => Control.ScalePadding(p, f.Width, f.Height),
+                _ => value,
+            };
+        }
+
         /// <summary>
         /// AutoScaleDimensions and AutoScaleMode are hidden from ordinary serialization in WinForms; the
         /// ContainerControl serializer writes them first in the root's block, since they must be set
@@ -658,9 +788,15 @@ public sealed class DesignerCodeWriter
         private void AutoScale(ContainerControl root, List<Item> items)
         {
             if (root.AutoScaleMode == AutoScaleMode.Inherit) return;
-            if (root.AutoScaleDimensions != SizeF.Empty)
-                Add(items, 0, "0", $"{Member(root, "AutoScaleDimensions")} = {Expression(root.AutoScaleDimensions, typeof(SizeF))};");
-            Add(items, 0, "1", $"{Member(root, "AutoScaleMode")} = {Expression(root.AutoScaleMode, typeof(AutoScaleMode))};");
+            var dimensions = _designDimensions.IsEmpty ? root.AutoScaleDimensions : _designDimensions;
+            if (_model.LocalizationChange == true && dimensions != SizeF.Empty)
+                Resources["$this.AutoScaleDimensions"] = dimensions;
+            else if (dimensions != SizeF.Empty && !HasResource("AutoScaleDimensions"))
+                Add(items, 0, "0", $"{Member(root, "AutoScaleDimensions")} = {Expression(dimensions, typeof(SizeF))};");
+            if (!HasResource("AutoScaleMode"))
+                Add(items, 0, "1", $"{Member(root, "AutoScaleMode")} = {Expression(root.AutoScaleMode, typeof(AutoScaleMode))};");
+
+            bool HasResource(string property) => _localized.TryGetValue(root, out var loc) && _model.ResourceNames.Contains(loc.Key(property));
         }
 
         private static bool ShouldSerialize(PropertyDescriptor pd, object instance)
@@ -686,7 +822,9 @@ public sealed class DesignerCodeWriter
             if (value is IEnumerable collection && value is not string)
             {
                 var text = Collection(owner, component, pd, collection);
-                if (text != null) Add(items, 1, pd.Name, text);
+                // ComboBox.Text selects by matching the items already present.
+                int group = owner is ComboBox && pd.Name == "Items" && _localized.ContainsKey(owner) ? -2 : 1;
+                if (text != null) Add(items, group, pd.Name, text);
                 return;
             }
             // An object inside the component (Button.FlatAppearance): its properties, addressed through it.
@@ -749,9 +887,11 @@ public sealed class DesignerCodeWriter
 
             var expressions = new List<string>();
             var prelude = new List<string>();
-            foreach (var element in elements)
+            var strings = StringItemExpressions(owner, component, pd, elements);
+            for (int i = 0; i < elements.Count; i++)
             {
-                var e = Expression(element, elementType) ?? LocalFor(element, prelude);
+                var element = elements[i];
+                var e = strings?[i] ?? Expression(element, elementType) ?? LocalFor(element, prelude);
                 if (e == null)
                 {
                     // Nothing we can spell (a ListViewItem, a TreeNode): keep what the file said, if it said it.
@@ -947,8 +1087,9 @@ public sealed class DesignerCodeWriter
                         : getter.GetCustomAttribute<DefaultValueAttribute>() is { } dv ? !Equals(dv.Value, value) : true;
                     if (!write) continue;
 
-                    var expression = Expression(value, getter.ReturnType) ?? throw Unwritable(instance, name, value);
-                    Add(items, 1, name, $"{Member(provider, "Set" + name)}({Target(instance)}, {expression});");
+                    var expression = value is string text ? ExtenderResource(provider, instance, name, text) : null;
+                    expression ??= Expression(value, getter.ReturnType) ?? throw Unwritable(instance, name, value);
+                    Add(items, 1, name, $"{Member(provider, "Set" + name)}({Reference(instance)}, {expression});");
                 }
             }
         }

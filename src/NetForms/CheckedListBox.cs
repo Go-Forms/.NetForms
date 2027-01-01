@@ -57,7 +57,11 @@ public class CheckedListBox : ListBox
     [Category("Behavior")]
     [Description("Specifies whether the UseCompatibleTextRendering property is used.")]
     [DefaultValue(false)]
-    public bool UseCompatibleTextRendering { get; set; }
+    public bool UseCompatibleTextRendering
+    {
+        get => CompatibleRendering;
+        set => CompatibleRendering = value;
+    }
 
     /// <summary>The items; <c>Items.Add(item, true)</c> adds one checked.</summary>
     [Category("Data")]
@@ -181,6 +185,17 @@ public class CheckedListBox : ListBox
         _lastSelected = index;
     }
 
+    protected override void WmReflectCommand(ref Message m)
+    {
+        int command = (int)(m.WParam.ToInt64() >> 16 & 0xffff);
+        if (command is 1 or 2 && SelectedIndex >= 0)
+        {
+            if (_checkOnClick || SelectedIndex == _lastSelected) Toggle(SelectedIndex);
+            _lastSelected = SelectedIndex;
+        }
+        base.WmReflectCommand(ref m);
+    }
+
     protected override void OnKeyPress(KeyPressEventArgs e)
     {
         if (e.KeyChar == ' ' && SelectedIndex >= 0 && SelectionMode != SelectionMode.None)
@@ -208,8 +223,7 @@ public class CheckedListBox : ListBox
         var text = new Rectangle(box.Right + 3, e.Bounds.Y, Math.Max(0, e.Bounds.Right - box.Right - 3), e.Bounds.Height);
         using (var back = new SolidBrush(e.BackColor)) g.FillRectangle(back, text);
         var color = Enabled ? e.ForeColor : Theme.DisabledText;
-        TextRenderer.DrawText(g, GetItemText(Items[e.Index]), e.Font, text, color,
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+        DrawItemText(g, GetItemText(Items[e.Index]), e.Font, text, color);
         if ((e.State & DrawItemState.Focus) != 0) ControlPaint.DrawFocusRectangle(g, text, e.ForeColor, e.BackColor);
     }
 

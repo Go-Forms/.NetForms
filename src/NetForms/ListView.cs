@@ -13,7 +13,8 @@ namespace System.Windows.Forms;
 /// </summary>
 [DefaultProperty(nameof(Items))]
 [DefaultEvent(nameof(SelectedIndexChanged))]
-public class ListView : Control
+[Docking(DockingBehavior.Ask)]
+public partial class ListView : Control
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
@@ -101,7 +102,9 @@ public class ListView : Control
         get => _view;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(View));
             if (_view == value) return;
+            if (value == View.Tile && VirtualMode) throw new NotSupportedException("Tile view does not support virtual mode.");
             _view = value;
             _scroll = Point.Empty;
             InvalidateLayout();
@@ -177,7 +180,7 @@ public class ListView : Control
         set
         {
             _multiSelect = value;
-            if (!value && _selection.Count > 1) SelectOnly(_selection[0]);
+            if (!value && SelectionCount > 1) SelectOnly(VirtualMode ? RetrieveItem(_virtualSelection.At(0)) : _selection[0]);
         }
     }
 
@@ -206,7 +209,15 @@ public class ListView : Control
     [Category("Behavior")]
     [Description("Allows items to be selected by hovering over them with the mouse.")]
     [DefaultValue(false)]
-    public bool HoverSelection { get; set; }
+    public bool HoverSelection
+    {
+        get => _hoverSelection;
+        set
+        {
+            if (!value && HotTracking) throw new ArgumentException("Hot tracking requires hover selection.", nameof(value));
+            _hoverSelection = value;
+        }
+    }
 
     [Category("Behavior")]
     [Description("Allows ListViewItems to display ToolTips.")]
@@ -226,7 +237,19 @@ public class ListView : Control
     [Description("Indicates how items are aligned within the ListView.")]
     [DefaultValue(ListViewAlignment.Top)]
     [Localizable(true)]
-    public ListViewAlignment Alignment { get; set; } = ListViewAlignment.Top;
+    public ListViewAlignment Alignment
+    {
+        get => _alignment;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(ListViewAlignment));
+            _alignment = value;
+            _arrangeAlignment = null;
+            InvalidateLayout();
+        }
+    }
+
+    private ListViewAlignment _alignment = ListViewAlignment.Top;
 
     [Category("Behavior")]
     [Description("Indicates whether the control will display the items in group form.")]
@@ -294,7 +317,7 @@ public class ListView : Control
         {
             if (_sorting == value) return;
             _sorting = value;
-            Sort();
+            if (!VirtualMode) Sort();
         }
     }
 
@@ -328,19 +351,19 @@ public class ListView : Control
     [Description("A collection of items that are currently selected in the ListView.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public SelectedListViewItemCollection SelectedItems => new SelectedListViewItemCollection(this);
+    public SelectedListViewItemCollection SelectedItems => field ??= new SelectedListViewItemCollection(this);
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public SelectedIndexCollection SelectedIndices => new SelectedIndexCollection(this);
+    public SelectedIndexCollection SelectedIndices => field ??= new SelectedIndexCollection(this);
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public CheckedListViewItemCollection CheckedItems => new CheckedListViewItemCollection(this);
+    public CheckedListViewItemCollection CheckedItems => field ??= new CheckedListViewItemCollection(this);
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public CheckedIndexCollection CheckedIndices => new CheckedIndexCollection(this);
+    public CheckedIndexCollection CheckedIndices => field ??= new CheckedIndexCollection(this);
 
     internal IReadOnlyList<ListViewItem> SelectionCore => _selection;
 
@@ -362,7 +385,13 @@ public class ListView : Control
     {
         get
         {
+            if (_view is not (View.Details or View.List)) throw new InvalidOperationException("TopItem requires Details or List view.");
             EnsureLayout();
+            if (VirtualMode)
+            {
+                var (first, last) = VirtualViewport();
+                return first <= last ? RetrieveItem(first) : null;
+            }
             var area = ItemsRectangle;
             foreach (int index in _order)
             {
@@ -372,7 +401,12 @@ public class ListView : Control
         }
         set
         {
-            if (value != null) EnsureVisible(value.Index);
+            if (_view is not (View.Details or View.List)) throw new InvalidOperationException("TopItem requires Details or List view.");
+            if (value?.ListView != this || (uint)value.Index >= (uint)_items.Count) return;
+            EnsureLayout();
+            var target = ItemLayout(value.Index);
+            if (_view == View.Details) ScrollTo(_scroll.X, target.Top);
+            else ScrollTo(target.Left, _scroll.Y);
         }
     }
 
@@ -448,6 +482,7 @@ public class ListView : Control
         public MouseButtons Button { get; } = button;
         public Point At { get; } = at;
         public bool SelectOnRelease { get; set; }
+        public bool WasSelected { get; } = item.Selected;
     }
 
     private DragPress? _dragPress;
@@ -505,7 +540,16 @@ public class ListView : Control
         InvalidateLayout();
     }
 
-    internal void ColumnsChanged() => InvalidateLayout();
+    internal void ColumnsChanged()
+    {
+        int x = 0;
+        foreach (var column in _columns.DisplayOrder)
+        {
+            column.DisplayOffset = x;
+            x += column.Width;
+        }
+        InvalidateLayout();
+    }
 
     private void InvalidateLayout()
     {
@@ -583,7 +627,8 @@ public class ListView : Control
     private Rectangle ContentToClient(Rectangle r)
     {
         var area = ItemsRectangle;
-        return new Rectangle(r.X + area.X - _scroll.X, r.Y + area.Y - _scroll.Y, r.Width, r.Height);
+        int x = _view == View.Details && MirroredColumns ? area.Right - r.Right + _scroll.X : r.X + area.X - _scroll.X;
+        return new Rectangle(x, r.Y + area.Y - _scroll.Y, r.Width, r.Height);
     }
 
     private Point ClientToContent(Point p)
@@ -605,7 +650,21 @@ public class ListView : Control
         _layoutDirty = false;
         _layout.Clear();
         _groupBands.Clear();
+        _groupFooters.Clear();
+        _sections.Clear();
         _order.Clear();
+        if (VirtualMode)
+        {
+            LayoutVirtualItems();
+            bool v = _vVisible, h = _hVisible;
+            UpdateScrollBars();
+            if (v != _vVisible || h != _hVisible)
+            {
+                LayoutVirtualItems();
+                UpdateScrollBars();
+            }
+            return;
+        }
         for (int i = 0; i < _items.Count; i++) _layout.Add(Rectangle.Empty);
 
         BuildDisplayOrder();
@@ -626,34 +685,6 @@ public class ListView : Control
         UpdateScrollBars();
     }
 
-    /// <summary>Items in collection order, or grouped when groups are on and used.</summary>
-    private void BuildDisplayOrder()
-    {
-        bool grouped = _showGroups && _groups.Count > 0 && _view != View.List;
-        if (!grouped)
-        {
-            for (int i = 0; i < _items.Count; i++) _order.Add(i);
-            return;
-        }
-
-        foreach (ListViewGroup group in _groups)
-        {
-            for (int i = 0; i < _items.Count; i++)
-            {
-                if (ReferenceEquals(_items[i].Group, group)) _order.Add(i);
-            }
-        }
-        // Items without a group (or in a group that is not in the collection) come last.
-        for (int i = 0; i < _items.Count; i++)
-        {
-            if (!_order.Contains(i)) _order.Add(i);
-        }
-    }
-
-    private ListViewGroup? GroupOf(int index) => _showGroups && _groups.Count > 0 && _view != View.List ? _items[index].Group : null;
-
-    private int GroupHeaderHeight => Font.Height + 6;
-
     private Size LargeCellSize()
     {
         var icon = LargeIconSize;
@@ -664,6 +695,7 @@ public class ListView : Control
 
     private Size SmallCellSize()
     {
+        if (VirtualMode) return new Size(Math.Max(100, CheckWidth + SmallIconSize.Width + Font.Height * 8), RowHeight);
         int textWidth = 0;
         foreach (ListViewItem item in _items)
         {
@@ -680,18 +712,16 @@ public class ListView : Control
 
         int rowHeight = RowHeight;
         int y = 0;
-        ListViewGroup? currentGroup = null;
-        foreach (int index in _order)
+        foreach (var (group, start, count) in _sections)
         {
-            var group = GroupOf(index);
-            if (!ReferenceEquals(group, currentGroup) && group != null)
+            int width = Math.Max(totalWidth, ItemsRectangle.Width);
+            y = AddGroupHeader(group, width, y);
+            for (int i = start; i < start + count; i++)
             {
-                currentGroup = group;
-                _groupBands.Add((group, new Rectangle(0, y, Math.Max(totalWidth, 1), GroupHeaderHeight)));
-                y += GroupHeaderHeight;
+                _layout[_order[i]] = new Rectangle(0, y, Math.Max(totalWidth, 1), rowHeight);
+                y += rowHeight;
             }
-            _layout[index] = new Rectangle(0, y, Math.Max(totalWidth, 1), rowHeight);
-            y += rowHeight;
+            y = AddGroupFooter(group, width, y);
         }
         return new Size(totalWidth, y);
     }
@@ -713,42 +743,28 @@ public class ListView : Control
 
     private Size LayoutGrid(Size cell, int usableWidth)
     {
-        int columns = Math.Max(1, usableWidth / Math.Max(1, cell.Width));
-        int x = 0, y = 0, column = 0, maxRight = 0;
-        ListViewGroup? currentGroup = null;
-
-        foreach (int index in _order)
+        bool vertical = (_arrangeAlignment ?? Alignment) == ListViewAlignment.Left && _view != View.Tile;
+        int stride = vertical ? Math.Max(1, ItemsRectangle.Height / cell.Height) : Math.Max(1, usableWidth / cell.Width);
+        int y = 0, right = 0, bottom = 0;
+        foreach (var (group, start, count) in _sections)
         {
-            var group = GroupOf(index);
-            if (!ReferenceEquals(group, currentGroup) && group != null)
+            int width = Math.Max(usableWidth, cell.Width);
+            y = AddGroupHeader(group, width, y);
+            for (int n = 0; n < count; n++)
             {
-                if (column != 0)
-                {
-                    column = 0;
-                    x = 0;
-                    y += cell.Height;
-                }
-                currentGroup = group;
-                _groupBands.Add((group, new Rectangle(0, y, Math.Max(usableWidth, cell.Width), GroupHeaderHeight)));
-                y += GroupHeaderHeight;
+                int index = _order[start + n];
+                int column = vertical ? n / stride : n % stride;
+                int row = vertical ? n % stride : n / stride;
+                var position = new Point(column * cell.Width, y + row * cell.Height);
+                if (!AutoArrange && _view != View.Tile && _items[index].CustomPosition is { } custom) position = custom;
+                var bounds = new Rectangle(position, cell);
+                _layout[index] = bounds;
+                right = Math.Max(right, bounds.Right);
+                bottom = Math.Max(bottom, bounds.Bottom);
             }
-
-            _layout[index] = new Rectangle(x, y, cell.Width, cell.Height);
-            maxRight = Math.Max(maxRight, x + cell.Width);
-            column++;
-            if (column >= columns)
-            {
-                column = 0;
-                x = 0;
-                y += cell.Height;
-            }
-            else
-            {
-                x += cell.Width;
-            }
+            y = AddGroupFooter(group, width, Math.Max(y, bottom));
         }
-        if (column != 0) y += cell.Height;
-        return new Size(maxRight, y);
+        return new Size(right, y);
     }
 
     private void UpdateScrollBars()
@@ -817,13 +833,21 @@ public class ListView : Control
 
     // --- item geometry and hit-testing ------------------------------------------------------------
 
+    internal Point GetItemPosition(int index)
+    {
+        EnsureLayout();
+        return (uint)index < (uint)_items.Count ? ItemLayout(index).Location : new Point(-1, -1);
+    }
+
     public Rectangle GetItemRect(int index) => GetItemRect(index, ItemBoundsPortion.Entire);
 
     public Rectangle GetItemRect(int index, ItemBoundsPortion portion)
     {
         if (index < 0 || index >= _items.Count) throw new ArgumentOutOfRangeException(nameof(index));
         EnsureLayout();
-        var bounds = ContentToClient(_layout[index]);
+        var layout = ItemLayout(index);
+        if (layout.IsEmpty) return Rectangle.Empty;
+        var bounds = ContentToClient(layout);
         return portion switch
         {
             ItemBoundsPortion.Icon => IconRect(bounds),
@@ -842,7 +866,9 @@ public class ListView : Control
                 : new Rectangle(bounds.X + (bounds.Width - icon.Width) / 2, bounds.Y + 4, icon.Width, icon.Height);
         }
         var small = SmallIconSize;
-        return new Rectangle(bounds.X + CheckWidth, bounds.Y + (bounds.Height - small.Height) / 2, small.Width, small.Height);
+        bounds = PrimaryBounds(bounds);
+        int x = MirroredColumns ? bounds.Right - CheckWidth - small.Width : bounds.X + CheckWidth;
+        return new Rectangle(x, bounds.Y + (bounds.Height - small.Height) / 2, small.Width, small.Height);
     }
 
     private Rectangle LabelRect(int index, Rectangle bounds)
@@ -853,11 +879,10 @@ public class ListView : Control
             return new Rectangle(bounds.X + 1, top, bounds.Width - 2, Math.Max(0, bounds.Bottom - top));
         }
         if (_view == View.Tile) return TileText(index, bounds).Block;
-        int x = bounds.X + CheckWidth + SmallIconSize.Width + (SmallIconSize.Width > 0 ? 2 : 0);
-        int width = _view == View.Details && _columns.Count > 0
-            ? Math.Max(0, bounds.X + _columns[0].Width - x)
-            : Math.Max(0, bounds.Right - x);
-        return new Rectangle(x, bounds.Y, width, bounds.Height);
+        bounds = PrimaryBounds(bounds);
+        int offset = CheckWidth + SmallIconSize.Width + (SmallIconSize.Width > 0 ? 2 : 0);
+        int x = MirroredColumns ? bounds.X : bounds.X + offset;
+        return new Rectangle(x, bounds.Y, Math.Max(0, bounds.Width - offset), bounds.Height);
     }
 
     /// <summary>
@@ -875,14 +900,22 @@ public class ListView : Control
         return (new Rectangle(left, top, Math.Max(0, bounds.Right - left - 2), lines * lineHeight), lineHeight, lines);
     }
 
-    private Rectangle CheckRect(Rectangle bounds) =>
-        new Rectangle(bounds.X + 2, bounds.Y + (bounds.Height - 13) / 2, 13, 13);
+    private Rectangle CheckRect(Rectangle bounds)
+    {
+        bounds = PrimaryBounds(bounds);
+        return new Rectangle(MirroredColumns ? bounds.Right - 15 : bounds.X + 2, bounds.Y + (bounds.Height - 13) / 2, 13, 13);
+    }
 
     public ListViewItem? GetItemAt(int x, int y)
     {
         EnsureLayout();
         if (!ItemsRectangle.Contains(x, y)) return null;
         var point = new Point(x, y);
+        if (VirtualMode)
+        {
+            int index = VirtualIndexAt(point);
+            return index < 0 ? null : RetrieveItem(index);
+        }
         foreach (int index in _order)
         {
             if (ContentToClient(_layout[index]).Contains(point)) return _items[index];
@@ -890,7 +923,7 @@ public class ListView : Control
         return null;
     }
 
-    public ListViewHitTestInfo HitTest(Point point) => HitTest(point.X, point.Y);
+    public new ListViewHitTestInfo HitTest(Point point) => HitTest(point.X, point.Y);
 
     public ListViewHitTestInfo HitTest(int x, int y)
     {
@@ -903,30 +936,24 @@ public class ListView : Control
         else if (IconRect(bounds).Contains(x, y) && IconRect(bounds).Width > 0) location = ListViewHitTestLocations.Image;
         else location = ListViewHitTestLocations.Label;
 
-        ListViewItem.ListViewSubItem? subItem = item.SubItems.Count > 0 ? item.SubItems[0] : null;
-        if (_view == View.Details)
-        {
-            int left = bounds.X;
-            for (int c = 0; c < _columns.Count; c++)
-            {
-                int right = left + _columns[c].Width;
-                if (x >= left && x < right)
-                {
-                    subItem = c < item.SubItems.Count ? item.SubItems[c] : null;
-                    break;
-                }
-                left = right;
-            }
-        }
+        int column = _view == View.Details ? ColumnAtX(x) : 0;
+        var subItem = (uint)column < (uint)item.SubItems.Count ? item.SubItems[column] : null;
+
         return new ListViewHitTestInfo(item, subItem, location);
     }
 
-    public ListViewItem? FindItemWithText(string text) => FindItemWithText(text, false, 0, true);
+    public ListViewItem? FindItemWithText(string text) => _items.Count == 0 ? null : FindItemWithText(text, true, 0, true);
+
+    public ListViewItem? FindItemWithText(string text, bool includeSubItemsInSearch, int startIndex) =>
+        FindItemWithText(text, includeSubItemsInSearch, startIndex, true);
 
     public ListViewItem? FindItemWithText(string text, bool includeSubItemsInSearch, int startIndex, bool isPrefixSearch)
     {
+        if ((uint)startIndex >= (uint)_items.Count) throw new ArgumentOutOfRangeException(nameof(startIndex));
+        if (VirtualMode) return SearchVirtual(new SearchForVirtualItemEventArgs(true, isPrefixSearch, includeSubItemsInSearch,
+            text, Point.Empty, SearchDirectionHint.Down, startIndex));
         if (string.IsNullOrEmpty(text)) return null;
-        for (int i = Math.Max(0, startIndex); i < _items.Count; i++)
+        for (int i = startIndex; i < _items.Count; i++)
         {
             var item = _items[i];
             if (Matches(item.Text)) return item;
@@ -947,7 +974,7 @@ public class ListView : Control
     {
         if (index < 0 || index >= _items.Count) return;
         EnsureLayout();
-        var target = _layout[index];
+        var target = ItemLayout(index);
         var area = ItemsRectangle;
         int x = _scroll.X, y = _scroll.Y;
         if (target.Bottom > y + area.Height) y = target.Bottom - area.Height;
@@ -975,8 +1002,15 @@ public class ListView : Control
         }
         if (style != ColumnHeaderAutoResizeStyle.HeaderSize)
         {
-            foreach (ListViewItem item in _items)
+            int start = 0, end = _items.Count - 1;
+            if (VirtualMode)
             {
+                EnsureLayout();
+                (start, end) = VirtualViewport();
+            }
+            for (int i = start; i <= end; i++)
+            {
+                var item = _items[i];
                 if (index >= item.SubItems.Count) continue;
                 int cell = TextRenderer.MeasureText(item.SubItems[index].Text, item.SubItems[index].Font).Width + 8;
                 if (index == 0) cell += CheckWidth + SmallIconSize.Width;
@@ -998,10 +1032,16 @@ public class ListView : Control
 
     // --- selection and checking ----------------------------------------------------------------
 
-    internal bool IsItemSelected(ListViewItem item) => _selection.Contains(item);
+    internal bool IsItemSelected(ListViewItem item) =>
+        VirtualMode ? _virtualSelection.Contains(item.Index) : _selection.Contains(item);
 
     internal void SetItemSelected(ListViewItem item, bool selected)
     {
+        if (VirtualMode)
+        {
+            SelectVirtualItem(item, selected, selected && !_multiSelect);
+            return;
+        }
         if (selected == _selection.Contains(item)) return;
         if (selected)
         {
@@ -1019,6 +1059,11 @@ public class ListView : Control
 
     private void SelectOnly(ListViewItem item)
     {
+        if (VirtualMode)
+        {
+            SelectVirtualItem(item, true, true);
+            return;
+        }
         bool changed = _selection.Count != 1 || _selection[0] != item;
         var previous = _selection.ToArray();
         _selection.Clear();
@@ -1038,6 +1083,11 @@ public class ListView : Control
     private void SelectRange(ListViewItem from, ListViewItem to)
     {
         EnsureLayout();
+        if (VirtualMode)
+        {
+            SelectVirtualRange(from.Index, to.Index);
+            return;
+        }
         int a = _order.IndexOf(from.Index);
         int b = _order.IndexOf(to.Index);
         if (a < 0 || b < 0) return;
@@ -1069,6 +1119,7 @@ public class ListView : Control
 
     public void Sort()
     {
+        if (VirtualMode) throw new InvalidOperationException("In virtual mode the data source determines item order.");
         if (_items.Count == 0) return;
         var comparer = ListViewItemSorter;
         if (comparer == null)
@@ -1160,6 +1211,8 @@ public class ListView : Control
             if (_vVisible && _vscroll.Bounds.Contains(e.Location)) { _vscroll.MouseDown(e.Location); base.OnMouseDown(e); return; }
             if (_hVisible && _hscroll.Bounds.Contains(e.Location)) { _hscroll.MouseDown(e.Location); base.OnMouseDown(e); return; }
 
+            if (HandleGroupClick(e.Location)) { base.OnMouseDown(e); return; }
+            if (BeginColumnResize(e.Location)) { base.OnMouseDown(e); return; }
             int column = ColumnFromPoint(e.Location);
             if (column >= 0)
             {
@@ -1187,7 +1240,7 @@ public class ListView : Control
             else if (_multiSelect && control) { SetItemSelected(item, !item.Selected); _anchor = item; }
             // A press on one of several selected items keeps them all, so they can be dragged together; the
             // release without a drag then selects just this one (the native list view does the same).
-            else if (item.Selected && _selection.Count > 1) { _dragPress.SelectOnRelease = true; _anchor = item; }
+            else if (item.Selected && SelectionCount > 1) { _dragPress.SelectOnRelease = true; _anchor = item; }
             else { SelectOnly(item); _anchor = item; }
             SetFocusedItem(item);
         }
@@ -1197,20 +1250,19 @@ public class ListView : Control
             SetFocusedItem(item);
             _dragPress = new DragPress(item, e.Button, e.Location);
         }
-        else if (item == null && e.Button == MouseButtons.Left && _selection.Count > 0)
-        {
-            var previous = _selection.ToArray();
-            _selection.Clear();
-            foreach (var old in previous) OnItemSelectionChanged(new ListViewItemSelectionChangedEventArgs(old, old.Index, false));
-            OnSelectedIndexChanged(EventArgs.Empty);
-            Invalidate();
-        }
+        else if (item == null && e.Button == MouseButtons.Left) ClearItemSelection();
         base.OnMouseDown(e);
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         bool left = (e.Button & MouseButtons.Left) != 0;
+        if (left && _resizingColumn != null)
+        {
+            ResizeColumnAt(e.X);
+            base.OnMouseMove(e);
+            return;
+        }
         if (_vVisible) _vscroll.MouseMove(e.Location, left);
         if (_hVisible) _hscroll.MouseMove(e.Location, left);
 
@@ -1254,9 +1306,17 @@ public class ListView : Control
         {
             _dragPress = null;
             if (press.SelectOnRelease && press.Item.ListView == this) SelectOnly(press.Item);
+            if (e.Button == MouseButtons.Left && (Activation == ItemActivation.OneClick ||
+                Activation == ItemActivation.TwoClick && press.WasSelected) && GetItemAt(e.X, e.Y)?.Index == press.Item.Index)
+                OnItemActivate(EventArgs.Empty);
         }
         if (e.Button == MouseButtons.Left)
         {
+            if (_resizingColumn != null)
+            {
+                _resizingColumn = null;
+                Capture = false;
+            }
             if (_vVisible) _vscroll.MouseUp(e.Location);
             if (_hVisible) _hscroll.MouseUp(e.Location);
 
@@ -1266,7 +1326,8 @@ public class ListView : Control
                 int pressed = _pressedColumn;
                 _pressedColumn = -1;
                 Invalidate(HeaderRectangle);
-                if (column == pressed && _headerStyle == ColumnHeaderStyle.Clickable)
+                if (column != pressed) ReorderColumn(pressed, column);
+                else if (_headerStyle == ColumnHeaderStyle.Clickable)
                 {
                     OnColumnClick(new ColumnClickEventArgs(pressed));
                 }
@@ -1301,7 +1362,7 @@ public class ListView : Control
 
     protected override void OnDoubleClick(EventArgs e)
     {
-        if (_focused != null) OnItemActivate(EventArgs.Empty);
+        if (_focused != null && Activation == ItemActivation.Standard) OnItemActivate(EventArgs.Empty);
         base.OnDoubleClick(e);
     }
 
@@ -1310,30 +1371,18 @@ public class ListView : Control
     {
         if (HeaderHeight == 0 || index < 0 || index >= _columns.Count) return Rectangle.Empty;
         var header = HeaderRectangle;
-        int x = header.X - _scroll.X;
-        for (int i = 0; i < index; i++) x += _columns[i].Width;
-        return Rectangle.Intersect(new Rectangle(x, header.Y, _columns[index].Width, header.Height), header);
+        return Rectangle.Intersect(ColumnBounds(_columns[index], header), header);
     }
 
-    private int ColumnFromPoint(Point p)
-    {
-        if (HeaderHeight == 0 || !HeaderRectangle.Contains(p)) return -1;
-        int x = ViewportRectangle.X - _scroll.X;
-        for (int i = 0; i < _columns.Count; i++)
-        {
-            int right = x + _columns[i].Width;
-            if (p.X >= x && p.X < right) return i;
-            x = right;
-        }
-        return -1;
-    }
+    private int ColumnFromPoint(Point p) => HeaderHeight > 0 && HeaderRectangle.Contains(p) ? ColumnAtX(p.X) : -1;
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
         EnsureLayout();
-        if (_order.Count > 0)
+        int count = VirtualMode ? _virtualListSize : _order.Count;
+        if (count > 0)
         {
-            int current = _focused != null ? _order.IndexOf(_focused.Index) : -1;
+            int current = _focused == null ? -1 : VirtualMode ? _focused.Index : _order.IndexOf(_focused.Index);
             int next = current;
             int perRow = ItemsPerRow();
 
@@ -1344,7 +1393,7 @@ public class ListView : Control
                 case Keys.Left: next = _view == View.Details ? current : current - 1; break;
                 case Keys.Right: next = _view == View.Details ? current : current + 1; break;
                 case Keys.Home: next = 0; break;
-                case Keys.End: next = _order.Count - 1; break;
+                case Keys.End: next = count - 1; break;
                 case Keys.PageUp: next = current - Math.Max(1, ItemsRectangle.Height / Math.Max(1, RowHeight)); break;
                 case Keys.PageDown: next = current + Math.Max(1, ItemsRectangle.Height / Math.Max(1, RowHeight)); break;
                 case Keys.Space:
@@ -1369,6 +1418,12 @@ public class ListView : Control
                     }
                     break;
                 case Keys.A when (e.Modifiers & Keys.Control) != 0 && _multiSelect:
+                    if (VirtualMode)
+                    {
+                        SelectVirtualRange(0, _virtualListSize - 1);
+                        e.Handled = true;
+                        break;
+                    }
                     _selection.Clear();
                     foreach (int index in _order) _selection.Add(_items[index]);
                     OnSelectedIndexChanged(EventArgs.Empty);
@@ -1379,8 +1434,8 @@ public class ListView : Control
 
             if (next != current && !e.Handled)
             {
-                next = Math.Clamp(next, 0, _order.Count - 1);
-                var item = _items[_order[next]];
+                next = Math.Clamp(next, 0, count - 1);
+                var item = _items[VirtualMode ? next : _order[next]];
                 SetFocusedItem(item);
                 if (e.Shift && _multiSelect && _anchor != null) SelectRange(_anchor, item);
                 else { SelectOnly(item); _anchor = item; }
@@ -1405,10 +1460,20 @@ public class ListView : Control
 
     // --- painting -----------------------------------------------------------------------------------
 
-    protected override void OnPaintBackground(PaintEventArgs e)
+    protected override void OnPaintBackground(PaintEventArgs pevent)
     {
         using var brush = new SolidBrush(BackColor);
-        e.Graphics.FillRectangle(brush, ClientRectangle);
+        pevent.Graphics.FillRectangle(brush, ClientRectangle);
+        if (BackgroundImage is { Width: > 0, Height: > 0 } image)
+        {
+            if (!BackgroundImageTiled) pevent.Graphics.DrawImage(image, 0, 0, image.Width, image.Height);
+            else
+            {
+                for (int y = 0; y < ClientSize.Height; y += image.Height)
+                    for (int x = 0; x < ClientSize.Width; x += image.Width)
+                        pevent.Graphics.DrawImage(image, x, y, image.Width, image.Height);
+            }
+        }
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -1420,13 +1485,20 @@ public class ListView : Control
         var state = g.Save();
         g.IntersectClip(items);
         foreach (var (group, bounds) in _groupBands) PaintGroupBand(g, group, ContentToClient(bounds));
-        foreach (int index in _order)
+        foreach (var (group, bounds) in _groupFooters)
+            TextRenderer.DrawText(g, group.Footer, Font, ContentToClient(bounds), ForeColor, GroupFlags(group.FooterAlignment));
+        if (VirtualMode) PaintVirtualItems(g, items);
+        else
         {
-            var bounds = ContentToClient(_layout[index]);
-            if (!bounds.IntersectsWith(items)) continue;
-            PaintItem(g, _items[index], index, bounds);
+            foreach (int index in _order)
+            {
+                var bounds = ContentToClient(ItemLayout(index));
+                if (!bounds.IntersectsWith(items)) continue;
+                PaintItem(g, _items[index], index, bounds);
+            }
         }
         if (_gridLines && _view == View.Details) PaintGridLines(g, items);
+        _insertionMark?.Paint(g);
         g.Restore(state);
 
         if (HeaderHeight > 0) PaintHeader(g);
@@ -1454,39 +1526,39 @@ public class ListView : Control
         g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
     }
 
-    private void PaintGroupBand(Graphics g, ListViewGroup group, Rectangle bounds)
-    {
-        var text = new Rectangle(bounds.X + 4, bounds.Y, bounds.Width - 8, bounds.Height);
-        var flags = group.HeaderAlignment switch
-        {
-            HorizontalAlignment.Center => TextFormatFlags.HorizontalCenter,
-            HorizontalAlignment.Right => TextFormatFlags.Right,
-            _ => TextFormatFlags.Left,
-        } | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
-        using var font = new Font(Font, FontStyle.Bold);
-        TextRenderer.DrawText(g, group.Header, font, text, Theme.Accent, flags);
-        using var pen = new Pen(Theme.StripSeparator);
-        g.DrawLine(pen, bounds.X + 2, bounds.Bottom - 2, bounds.Right - 2, bounds.Bottom - 2);
-    }
-
     private void PaintItem(Graphics g, ListViewItem item, int index, Rectangle bounds)
     {
-        bool selected = _selection.Contains(item);
+        bool selected = IsItemSelected(item);
         bool showSelection = selected && (!HideSelection || Focused || ContainsFocus);
 
         if (OwnerDraw)
         {
-            var state = (selected ? ListViewItemStates.Selected : 0) | (item == _focused ? ListViewItemStates.Focused : 0)
+            var state = (selected ? ListViewItemStates.Selected : 0) | (IsItemFocused(item) ? ListViewItemStates.Focused : 0)
                 | (item.Checked ? ListViewItemStates.Checked : 0);
             var args = new DrawListViewItemEventArgs(g, item, bounds, index, state);
             OnDrawItem(args);
             if (!args.DrawDefault)
             {
-                if (_view == View.Details) PaintOwnerDrawSubItems(g, item, index, bounds, state);
+                if (_view == View.Details) PaintOwnerDrawSubItems(g, item, index, bounds, state, showSelection);
                 return;
             }
         }
 
+        PaintDefaultItem(g, item, index, bounds, showSelection);
+    }
+
+    private void PaintDefaultItem(Graphics g, ListViewItem item, int index, Rectangle bounds, bool showSelection, int columnIndex = -1)
+    {
+        if (columnIndex > 0)
+        {
+            if (showSelection && _fullRowSelect)
+            {
+                using var selection = new SolidBrush(Focused || ContainsFocus ? Theme.Highlight : Theme.HighlightInactive);
+                g.FillRectangle(selection, bounds);
+            }
+            PaintSubItem(g, item, _columns[columnIndex], bounds, showSelection);
+            return;
+        }
         var label = LabelRect(index, bounds);
         var highlight = _fullRowSelect && _view == View.Details ? bounds : label;
 
@@ -1508,13 +1580,16 @@ public class ListView : Control
         }
 
         var imageList = _view is View.LargeIcon or View.Tile ? _largeImages : _smallImages;
-        if (imageList != null && item.ImageIndex >= 0)
+        if (imageList != null)
         {
+            int imageIndex = item.ImageKey.Length != 0 ? imageList.Images.IndexOfKey(item.ImageKey) : item.ImageIndex;
             var iconRect = IconRect(bounds);
-            imageList.Draw(g, iconRect.X, iconRect.Y, iconRect.Width, iconRect.Height, item.ImageIndex);
+            if ((uint)imageIndex < (uint)imageList.Images.Count)
+                imageList.Draw(g, iconRect.X, iconRect.Y, iconRect.Width, iconRect.Height, imageIndex);
         }
 
-        var foreColor = showSelection ? Theme.HighlightText : item.ForeColor;
+        var foreColor = showSelection ? Theme.HighlightText :
+            HotTracking && _hoverCandidate?.Index == index ? Theme.Accent : item.ForeColor;
         var textFlags = _view == View.LargeIcon
             ? TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | (LabelWrap ? TextFormatFlags.WordBreak : TextFormatFlags.SingleLine) | TextFormatFlags.EndEllipsis
             : TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
@@ -1528,51 +1603,50 @@ public class ListView : Control
         }
         TextRenderer.DrawText(g, item.Text, item.Font, textRect, foreColor, textFlags);
 
-        if (_view == View.Details) PaintSubItems(g, item, index, bounds, showSelection);
+        if (_view == View.Details && columnIndex == -1)
+        {
+            foreach (var column in _columns.DisplayOrder)
+                if (column.Index != 0) PaintSubItem(g, item, column, bounds, showSelection);
+        }
         else if (_view == View.Tile) PaintTileLines(g, item, index, bounds, showSelection);
 
-        if (item == _focused && Focused && ShowFocusCues)
+        if (IsItemFocused(item) && Focused && ShowFocusCues)
         {
             ControlPaint.DrawFocusRectangle(g, _fullRowSelect && _view == View.Details ? bounds : label);
         }
     }
 
-    private void PaintSubItems(Graphics g, ListViewItem item, int index, Rectangle bounds, bool selected)
+    private void PaintSubItem(Graphics g, ListViewItem item, ColumnHeader column, Rectangle bounds, bool selected)
     {
-        int x = bounds.X + (_columns.Count > 0 ? _columns[0].Width : 0);
-        for (int c = 1; c < _columns.Count; c++)
+        int c = column.Index;
+        if (c >= item.SubItems.Count) return;
+        int x = ColumnBounds(column, bounds).Left;
+        var cell = new Rectangle(x + 4, bounds.Y, Math.Max(0, column.Width - 8), bounds.Height);
+        var sub = item.SubItems[c];
+        var color = selected && _fullRowSelect ? Theme.HighlightText : item.UseItemStyleForSubItems ? item.ForeColor : sub.ForeColor;
+        if (!(selected && _fullRowSelect) && !item.UseItemStyleForSubItems && sub.IsBackColorSet)
         {
-            var column = _columns[c];
-            var cell = new Rectangle(x + 4, bounds.Y, Math.Max(0, column.Width - 8), bounds.Height);
-            if (c < item.SubItems.Count)
-            {
-                var sub = item.SubItems[c];
-                var color = selected && _fullRowSelect ? Theme.HighlightText : item.UseItemStyleForSubItems ? item.ForeColor : sub.ForeColor;
-                if (!selected && !item.UseItemStyleForSubItems && sub.IsBackColorSet)
-                {
-                    using var back = new SolidBrush(sub.BackColor);
-                    g.FillRectangle(back, new Rectangle(x, bounds.Y, column.Width, bounds.Height));
-                }
-                var flags = column.TextAlign switch
-                {
-                    HorizontalAlignment.Center => TextFormatFlags.HorizontalCenter,
-                    HorizontalAlignment.Right => TextFormatFlags.Right,
-                    _ => TextFormatFlags.Left,
-                } | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
-                TextRenderer.DrawText(g, sub.Text, item.UseItemStyleForSubItems ? item.Font : sub.Font, cell, color, flags);
-            }
-            x += column.Width;
+            using var back = new SolidBrush(sub.BackColor);
+            g.FillRectangle(back, new Rectangle(x, bounds.Y, column.Width, bounds.Height));
         }
+        var flags = DrawListViewSubItemEventArgs.DefaultFlags(column) | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine;
+        TextRenderer.DrawText(g, sub.Text, item.UseItemStyleForSubItems ? item.Font : sub.Font, cell, color, flags);
     }
 
-    private void PaintOwnerDrawSubItems(Graphics g, ListViewItem item, int index, Rectangle bounds, ListViewItemStates state)
+    private void PaintOwnerDrawSubItems(Graphics g, ListViewItem item, int index, Rectangle bounds, ListViewItemStates state, bool showSelection)
     {
-        int x = bounds.X;
-        for (int c = 0; c < _columns.Count && c < item.SubItems.Count; c++)
+        foreach (var column in _columns.DisplayOrder)
         {
-            var cell = new Rectangle(x, bounds.Y, _columns[c].Width, bounds.Height);
-            OnDrawSubItem(new DrawListViewSubItemEventArgs(g, cell, item, item.SubItems[c], index, c, _columns[c], state));
-            x += _columns[c].Width;
+            int c = column.Index;
+            if (c >= item.SubItems.Count) continue;
+            var cell = ColumnBounds(column, bounds);
+            var args = new DrawListViewSubItemEventArgs(g, cell, item, item.SubItems[c], index, c, column, state);
+            OnDrawSubItem(args);
+            if (!args.DrawDefault) continue;
+            var saved = g.Save();
+            g.IntersectClip(cell);
+            PaintDefaultItem(g, item, index, bounds, showSelection, c);
+            g.Restore(saved);
         }
     }
 
@@ -1596,10 +1670,10 @@ public class ListView : Control
         {
             g.DrawLine(pen, area.Left, y, area.Right, y);
         }
-        int x = area.X - _scroll.X;
-        foreach (ColumnHeader column in _columns)
+        foreach (var column in _columns.DisplayOrder)
         {
-            x += column.Width;
+            var bounds = ColumnBounds(column, area);
+            int x = MirroredColumns ? bounds.Left : bounds.Right;
             if (x > area.Left && x < area.Right) g.DrawLine(pen, x, area.Top, x, area.Bottom);
         }
     }
@@ -1616,12 +1690,10 @@ public class ListView : Control
 
         var state = g.Save();
         g.IntersectClip(header);
-        int x = header.X - _scroll.X;
-        for (int i = 0; i < _columns.Count; i++)
+        foreach (var column in _columns.DisplayOrder)
         {
-            var column = _columns[i];
-            var bounds = new Rectangle(x, header.Y, column.Width, header.Height);
-            x += column.Width;
+            int i = column.Index;
+            var bounds = ColumnBounds(column, header);
             if (bounds.Right < header.Left || bounds.Left > header.Right) continue;
 
             if (OwnerDraw)
@@ -1644,7 +1716,17 @@ public class ListView : Control
                 HorizontalAlignment.Right => TextFormatFlags.Right,
                 _ => TextFormatFlags.Left,
             } | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
-            TextRenderer.DrawText(g, column.Text, Font, new Rectangle(bounds.X + 4, bounds.Y, Math.Max(0, bounds.Width - 8), bounds.Height), ForeColor, flags);
+            int offset = 4;
+            if (column.ImageList is { } images)
+            {
+                int image = column.ImageKey.Length > 0 ? images.Images.IndexOfKey(column.ImageKey) : column.ImageIndex;
+                if ((uint)image < (uint)images.Images.Count)
+                {
+                    images.Draw(g, bounds.X + offset, bounds.Y + (bounds.Height - images.ImageSize.Height) / 2, image);
+                    offset += images.ImageSize.Width + 3;
+                }
+            }
+            TextRenderer.DrawText(g, column.Text, Font, new Rectangle(bounds.X + offset, bounds.Y, Math.Max(0, bounds.Width - offset - 4), bounds.Height), ForeColor, flags);
         }
         g.Restore(state);
     }
@@ -1656,6 +1738,7 @@ public class ListView : Control
             _vscroll.Dispose();
             _hscroll.Dispose();
             _hoverTimer?.Dispose();
+            if (_groupImages != null) _groupImages.Disposed -= GroupImagesDisposed;
         }
         base.Dispose(disposing);
     }
@@ -1666,24 +1749,35 @@ public class ListView : Control
 
     public class ListViewItemCollection : IList, IList<ListViewItem>
     {
-        private readonly ListView _owner;
+        private readonly ListView? _owner;
+        private readonly ListViewGroup? _group;
         private readonly List<ListViewItem> _list = new();
 
-        public ListViewItemCollection(ListView owner) => _owner = owner;
+        public ListViewItemCollection(ListView owner) => _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+        internal ListViewItemCollection(ListViewGroup group) => _group = group;
 
-        public int Count => _list.Count;
+        internal void Link(ListViewItem item) => _list.Add(item);
+        internal void Unlink(ListViewItem item) => _list.Remove(item);
+
+        private void RequireStoredItems()
+        {
+            if (_owner?.VirtualMode == true) throw new InvalidOperationException("The Items collection is supplied by RetrieveVirtualItem in virtual mode.");
+        }
+
+        public int Count => _owner?.VirtualMode == true ? _owner.VirtualListSize : _list.Count;
         public bool IsReadOnly => false;
 
         public virtual ListViewItem this[int index]
         {
-            get => _list[index];
+            get => _owner?.VirtualMode == true ? _owner.RetrieveItem(index) : _list[index];
             set
             {
+                RequireStoredItems();
                 ArgumentNullException.ThrowIfNull(value);
-                _list[index].ListView = null;
-                value.ListView = _owner;
-                _list[index] = value;
-                _owner.ItemsChanged();
+                if (ReferenceEquals(_list[index], value)) return;
+                ValidateItem(value);
+                RemoveAt(index);
+                Insert(index, value);
             }
         }
 
@@ -1692,39 +1786,38 @@ public class ListView : Control
             get
             {
                 int i = IndexOfKey(key);
-                return i >= 0 ? _list[i] : null;
+                return i >= 0 ? this[i] : null;
             }
         }
 
+        private void ValidateItem(ListViewItem item)
+        {
+            if (item.ListView != null && (_group == null || _group.ListView != null && item.ListView != _group.ListView))
+                throw new ArgumentException("The item already belongs to a ListView.", nameof(item));
+            if (_owner != null && item.Group?.ListView != null && item.Group.ListView != _owner)
+                throw new ArgumentException("The item's group belongs to another ListView.", nameof(item));
+        }
+
         public virtual ListViewItem Add(string? text) => Add(new ListViewItem(text));
-
         public virtual ListViewItem Add(string? text, int imageIndex) => Add(new ListViewItem(text, imageIndex));
-
         public virtual ListViewItem Add(string? text, string? imageKey) => Add(new ListViewItem(text, imageKey));
-
-        public virtual ListViewItem Add(string? key, string? text, int imageIndex)
-        {
-            var item = new ListViewItem(text, imageIndex) { Name = key ?? string.Empty };
-            return Add(item);
-        }
-
-        public virtual ListViewItem Add(ListViewItem value)
-        {
-            ArgumentNullException.ThrowIfNull(value);
-            value.ListView = _owner;
-            _list.Add(value);
-            _owner.ItemsChanged();
-            return value;
-        }
-
+        public virtual ListViewItem Add(string? key, string? text, int imageIndex) =>
+            Add(new ListViewItem(text, imageIndex) { Name = key ?? string.Empty });
+        public virtual ListViewItem Add(string? key, string? text, string? imageKey) =>
+            Add(new ListViewItem(text, imageKey) { Name = key ?? string.Empty });
+        public virtual ListViewItem Add(ListViewItem value) => Insert(Count, value);
         void ICollection<ListViewItem>.Add(ListViewItem item) => Add(item);
 
-        public void AddRange(ListViewItem[] items)
+        public void AddRange(params ListViewItem[] items)
         {
             ArgumentNullException.ThrowIfNull(items);
-            _owner.BeginUpdate();
-            foreach (var i in items) Add(i);
-            _owner.EndUpdate();
+            RequireStoredItems();
+            _owner?.BeginUpdate();
+            try
+            {
+                foreach (var item in items) Add(item);
+            }
+            finally { _owner?.EndUpdate(); }
         }
 
         public void AddRange(ListViewItemCollection items)
@@ -1735,9 +1828,14 @@ public class ListView : Control
 
         public virtual void Clear()
         {
+            if (_group != null)
+            {
+                foreach (var item in _list.ToArray()) item.Group = null;
+                return;
+            }
             foreach (var item in _list) item.ListView = null;
             _list.Clear();
-            _owner.ItemsChanged();
+            _owner!.ItemsChanged();
         }
 
         public bool Contains(ListViewItem item) => _list.Contains(item);
@@ -1747,41 +1845,71 @@ public class ListView : Control
         public virtual int IndexOfKey(string? key)
         {
             if (string.IsNullOrEmpty(key)) return -1;
-            for (int i = 0; i < _list.Count; i++)
-            {
-                if (string.Equals(_list[i].Name, key, StringComparison.OrdinalIgnoreCase)) return i;
-            }
+            for (int i = 0; i < Count; i++)
+                if (string.Equals(this[i].Name, key, StringComparison.OrdinalIgnoreCase)) return i;
             return -1;
         }
 
-        public ListViewItem Insert(int index, ListViewItem item)
+        public virtual ListViewItem Insert(int index, ListViewItem item)
         {
+            RequireStoredItems();
             ArgumentNullException.ThrowIfNull(item);
-            item.ListView = _owner;
-            _list.Insert(Math.Clamp(index, 0, _list.Count), item);
-            _owner.ItemsChanged();
+            if ((uint)index > (uint)_list.Count) throw new ArgumentOutOfRangeException(nameof(index));
+            ValidateItem(item);
+            if (_group != null)
+            {
+                item.Group = _group;
+                int current = _list.IndexOf(item);
+                if (current != index && index < _list.Count)
+                {
+                    _list.RemoveAt(current);
+                    _list.Insert(index, item);
+                }
+            }
+            else
+            {
+                item.ListView = _owner;
+                _list.Insert(index, item);
+                _owner!.ItemsChanged();
+            }
             return item;
         }
 
-        public ListViewItem Insert(int index, string? text) => Insert(index, new ListViewItem(text));
-
-        public ListViewItem Insert(int index, string? text, int imageIndex) => Insert(index, new ListViewItem(text, imageIndex));
+        public virtual ListViewItem Insert(int index, string? text) => Insert(index, new ListViewItem(text));
+        public virtual ListViewItem Insert(int index, string? text, int imageIndex) => Insert(index, new ListViewItem(text, imageIndex));
+        public virtual ListViewItem Insert(int index, string? text, string? imageKey) => Insert(index, new ListViewItem(text, imageKey));
+        public virtual ListViewItem Insert(int index, string? key, string? text, int imageIndex) =>
+            Insert(index, new ListViewItem(text, imageIndex) { Name = key ?? string.Empty });
+        public virtual ListViewItem Insert(int index, string? key, string? text, string? imageKey) =>
+            Insert(index, new ListViewItem(text, imageKey) { Name = key ?? string.Empty });
 
         void IList<ListViewItem>.Insert(int index, ListViewItem item) => Insert(index, item);
 
-        public bool Remove(ListViewItem item)
+        public virtual void Remove(ListViewItem item)
         {
-            if (item == null || !_list.Remove(item)) return false;
-            item.ListView = null;
-            _owner.ItemsChanged();
+            RequireStoredItems();
+            int index = _list.IndexOf(item);
+            if (index >= 0) RemoveAt(index);
+        }
+
+        bool ICollection<ListViewItem>.Remove(ListViewItem item)
+        {
+            if (!Contains(item)) return false;
+            Remove(item);
             return true;
         }
 
         public virtual void RemoveAt(int index)
         {
-            _list[index].ListView = null;
-            _list.RemoveAt(index);
-            _owner.ItemsChanged();
+            RequireStoredItems();
+            var item = _list[index];
+            if (_group != null) item.Group = null;
+            else
+            {
+                item.ListView = null;
+                _list.RemoveAt(index);
+                _owner!.ItemsChanged();
+            }
         }
 
         public virtual void RemoveByKey(string? key)
@@ -1793,7 +1921,7 @@ public class ListView : Control
         public ListViewItem[] Find(string key, bool searchAllSubItems)
         {
             var result = new List<ListViewItem>();
-            foreach (var item in _list)
+            foreach (ListViewItem item in this)
             {
                 if (string.Equals(item.Name, key, StringComparison.OrdinalIgnoreCase)) result.Add(item);
                 else if (searchAllSubItems && item.SubItems.ContainsKey(key)) result.Add(item);
@@ -1803,27 +1931,43 @@ public class ListView : Control
 
         internal void SortCore(IComparer comparer) => _list.Sort((a, b) => comparer.Compare(a, b));
 
-        public ListViewItem[] ToArray() => _list.ToArray();
-        public void CopyTo(ListViewItem[] array, int arrayIndex) => _list.CopyTo(array, arrayIndex);
-        public IEnumerator<ListViewItem> GetEnumerator() => _list.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _list.GetEnumerator();
+        public ListViewItem[] ToArray() { RequireStoredItems(); return _list.ToArray(); }
+        public void CopyTo(ListViewItem[] array, int arrayIndex) => CopyTo((Array)array, arrayIndex);
+        public void CopyTo(Array dest, int index) { RequireStoredItems(); ((ICollection)_list).CopyTo(dest, index); }
+        public IEnumerator GetEnumerator() => ((IEnumerable<ListViewItem>)this).GetEnumerator();
+        IEnumerator<ListViewItem> IEnumerable<ListViewItem>.GetEnumerator() { RequireStoredItems(); return _list.GetEnumerator(); }
 
         bool IList.IsFixedSize => false;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
-        object? IList.this[int index] { get => _list[index]; set => this[index] = (ListViewItem)value!; }
-        int IList.Add(object? value) { Add((ListViewItem)value!); return _list.Count - 1; }
+        object? IList.this[int index] { get => this[index]; set => this[index] = (ListViewItem)value!; }
+        int IList.Add(object? value) { Add((ListViewItem)value!); return Count - 1; }
         bool IList.Contains(object? value) => value is ListViewItem i && Contains(i);
         int IList.IndexOf(object? value) => value is ListViewItem i ? IndexOf(i) : -1;
         void IList.Insert(int index, object? value) => Insert(index, (ListViewItem)value!);
         void IList.Remove(object? value) { if (value is ListViewItem i) Remove(i); }
-        void ICollection.CopyTo(Array array, int index) => ((ICollection)_list).CopyTo(array, index);
     }
 
     public class ColumnHeaderCollection : IList, IList<ColumnHeader>
     {
         private readonly ListView _owner;
         private readonly List<ColumnHeader> _list = new();
+        private readonly List<ColumnHeader> _displayOrder = new();
+        internal IReadOnlyList<ColumnHeader> DisplayOrder => _displayOrder;
+
+        internal void MoveColumn(ColumnHeader column, int value)
+        {
+            if ((uint)value >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(ColumnHeader.DisplayIndex));
+            _displayOrder.RemoveAt(column.DisplayIndex);
+            _displayOrder.Insert(value, column);
+            UpdatePositions();
+        }
+
+        private void UpdatePositions()
+        {
+            for (int i = 0; i < _displayOrder.Count; i++) _displayOrder[i].SetDisplayIndex(i);
+            _owner.ColumnsChanged();
+        }
 
         public ColumnHeaderCollection(ListView owner) => _owner = owner;
 
@@ -1849,11 +1993,9 @@ public class ListView : Control
 
         public virtual int Add(ColumnHeader value)
         {
-            ArgumentNullException.ThrowIfNull(value);
-            value.ListView = _owner;
-            _list.Add(value);
-            _owner.ColumnsChanged();
-            return _list.Count - 1;
+            int index = Count;
+            Insert(index, value);
+            return index;
         }
 
         public virtual ColumnHeader Add(string? text) => Add(text, 60, HorizontalAlignment.Left);
@@ -1862,7 +2004,7 @@ public class ListView : Control
 
         public virtual ColumnHeader Add(string? text, int width, HorizontalAlignment textAlign)
         {
-            var column = new ColumnHeader(text) { Width = width, TextAlign = textAlign };
+            var column = new ColumnHeader { Text = text ?? string.Empty, Width = width, TextAlign = textAlign };
             Add(column);
             return column;
         }
@@ -1874,20 +2016,57 @@ public class ListView : Control
             return column;
         }
 
+        public virtual ColumnHeader Add(string? key, string? text) => Add(key, text, 60);
+
+        public virtual ColumnHeader Add(string? key, string? text, int width, HorizontalAlignment textAlign, string? imageKey)
+        {
+            var column = new ColumnHeader(imageKey) { Name = key ?? string.Empty, Text = text ?? string.Empty, Width = width, TextAlign = textAlign };
+            Add(column);
+            return column;
+        }
+
+        public virtual ColumnHeader Add(string? key, string? text, int width, HorizontalAlignment textAlign, int imageIndex)
+        {
+            var column = new ColumnHeader(imageIndex) { Name = key ?? string.Empty, Text = text ?? string.Empty, Width = width, TextAlign = textAlign };
+            Add(column);
+            return column;
+        }
+
         void ICollection<ColumnHeader>.Add(ColumnHeader item) => Add(item);
 
-        public virtual void AddRange(ColumnHeader[] values)
+        public virtual void AddRange(params ColumnHeader[] values)
         {
             ArgumentNullException.ThrowIfNull(values);
             _owner.BeginUpdate();
-            foreach (var v in values) Add(v);
-            _owner.EndUpdate();
+            try
+            {
+                var positions = new int[values.Length];
+                bool permutation = Count == 0;
+                var seen = new HashSet<int>();
+                for (int i = 0; i < values.Length; i++)
+                {
+                    positions[i] = values[i].DisplayIndex < 0 ? i : values[i].DisplayIndex;
+                    permutation &= positions[i] < values.Length && seen.Add(positions[i]);
+                    Add(values[i]);
+                }
+                if (permutation)
+                {
+                    for (int i = 0; i < values.Length; i++) _displayOrder[positions[i]] = values[i];
+                    UpdatePositions();
+                }
+            }
+            finally { _owner.EndUpdate(); }
         }
 
         public virtual void Clear()
         {
-            foreach (var column in _list) column.ListView = null;
+            foreach (var column in _list)
+            {
+                column.ListView = null;
+                column.SetDisplayIndex(-1);
+            }
             _list.Clear();
+            _displayOrder.Clear();
             _owner.ColumnsChanged();
         }
 
@@ -1908,28 +2087,48 @@ public class ListView : Control
         public void Insert(int index, ColumnHeader value)
         {
             ArgumentNullException.ThrowIfNull(value);
+            if ((uint)index > (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
+            if (value.ListView != null) throw new ArgumentException("The column already belongs to a ListView.", nameof(value));
+            int display = (uint)value.DisplayIndex <= (uint)Count ? value.DisplayIndex : index;
             value.ListView = _owner;
-            _list.Insert(Math.Clamp(index, 0, _list.Count), value);
-            _owner.ColumnsChanged();
+            _list.Insert(index, value);
+            _displayOrder.Insert(display, value);
+            UpdatePositions();
         }
 
-        public void Insert(int index, string? text) => Insert(index, new ColumnHeader(text));
+        public void Insert(int index, string? text) => Insert(index, text, 60);
+        public void Insert(int index, string? text, int width) => Insert(index, text, width, HorizontalAlignment.Left);
+        public void Insert(int index, string? text, int width, HorizontalAlignment textAlign) =>
+            Insert(index, new ColumnHeader { Text = text ?? string.Empty, Width = width, TextAlign = textAlign });
+        public void Insert(int index, string? key, string? text) => Insert(index, key, text, 60);
+        public void Insert(int index, string? key, string? text, int width) =>
+            Insert(index, key, text, width, HorizontalAlignment.Left, -1);
+        public void Insert(int index, string? key, string? text, int width, HorizontalAlignment textAlign, string? imageKey) =>
+            Insert(index, new ColumnHeader(imageKey) { Name = key ?? string.Empty, Text = text ?? string.Empty, Width = width, TextAlign = textAlign });
+        public void Insert(int index, string? key, string? text, int width, HorizontalAlignment textAlign, int imageIndex) =>
+            Insert(index, new ColumnHeader(imageIndex) { Name = key ?? string.Empty, Text = text ?? string.Empty, Width = width, TextAlign = textAlign });
 
-        public void Insert(int index, string? text, int width) => Insert(index, new ColumnHeader(text) { Width = width });
-
-        public bool Remove(ColumnHeader column)
+        public virtual void Remove(ColumnHeader column)
         {
-            if (column == null || !_list.Remove(column)) return false;
-            column.ListView = null;
-            _owner.ColumnsChanged();
+            int index = IndexOf(column);
+            if (index >= 0) RemoveAt(index);
+        }
+
+        bool ICollection<ColumnHeader>.Remove(ColumnHeader column)
+        {
+            if (!Contains(column)) return false;
+            Remove(column);
             return true;
         }
 
         public virtual void RemoveAt(int index)
         {
-            _list[index].ListView = null;
+            var column = _list[index];
             _list.RemoveAt(index);
-            _owner.ColumnsChanged();
+            _displayOrder.RemoveAt(column.DisplayIndex);
+            column.ListView = null;
+            column.SetDisplayIndex(-1);
+            UpdatePositions();
         }
 
         public virtual void RemoveByKey(string? key)
@@ -1939,8 +2138,8 @@ public class ListView : Control
         }
 
         public void CopyTo(ColumnHeader[] array, int arrayIndex) => _list.CopyTo(array, arrayIndex);
-        public IEnumerator<ColumnHeader> GetEnumerator() => _list.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _list.GetEnumerator();
+        public IEnumerator GetEnumerator() => ((IEnumerable<ColumnHeader>)this).GetEnumerator();
+        IEnumerator<ColumnHeader> IEnumerable<ColumnHeader>.GetEnumerator() => _list.GetEnumerator();
 
         bool IList.IsFixedSize => false;
         bool ICollection.IsSynchronized => false;
@@ -1954,51 +2153,69 @@ public class ListView : Control
         void ICollection.CopyTo(Array array, int index) => ((ICollection)_list).CopyTo(array, index);
     }
 
-    /// <summary>A snapshot of the selected items, in the order the list shows them.</summary>
+    /// <summary>Selected items in display order. A retained collection follows selection changes.</summary>
     public class SelectedListViewItemCollection : IList, IReadOnlyList<ListViewItem>
     {
-        private readonly List<ListViewItem> _snapshot;
+        private readonly ListView _owner;
 
-        internal SelectedListViewItemCollection(ListView owner)
+        public SelectedListViewItemCollection(ListView owner) => _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+
+        private void RequireStoredItems()
         {
-            owner.EnsureLayout();
-            _snapshot = new List<ListViewItem>();
-            foreach (int index in owner._order)
-            {
-                var item = owner._items[index];
-                if (owner._selection.Contains(item)) _snapshot.Add(item);
-            }
+            if (_owner.VirtualMode) throw new InvalidOperationException("Use SelectedIndices to access the selection in virtual mode.");
         }
 
-        public int Count => _snapshot.Count;
-        public ListViewItem this[int index] => _snapshot[index];
+        public int Count { get { RequireStoredItems(); return _owner._selection.Count; } }
 
-        public ListViewItem? this[string? key]
+        public ListViewItem this[int index]
         {
             get
             {
-                foreach (var item in _snapshot)
-                {
-                    if (string.Equals(item.Name, key, StringComparison.OrdinalIgnoreCase)) return item;
-                }
-                return null;
+                RequireStoredItems();
+                return _owner.Items[_owner.SelectedIndices[index]];
             }
         }
 
-        public bool Contains(ListViewItem item) => _snapshot.Contains(item);
-        public bool ContainsKey(string? key) => this[key] != null;
-        public int IndexOf(ListViewItem item) => _snapshot.IndexOf(item);
-        public void CopyTo(Array dest, int index) => ((ICollection)_snapshot).CopyTo(dest, index);
-        public IEnumerator<ListViewItem> GetEnumerator() => _snapshot.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _snapshot.GetEnumerator();
+        public virtual ListViewItem? this[string? key]
+        {
+            get
+            {
+                int index = IndexOfKey(key);
+                return index < 0 ? null : this[index];
+            }
+        }
+
+        public void Clear() => _owner.ClearItemSelection();
+
+        public bool Contains(ListViewItem item) { RequireStoredItems(); return _owner._selection.Contains(item); }
+        public virtual bool ContainsKey(string? key) => IndexOfKey(key) >= 0;
+        public int IndexOf(ListViewItem item) => item?.ListView == _owner ? _owner.SelectedIndices.IndexOf(item.Index) : -1;
+        public virtual int IndexOfKey(string? key)
+        {
+            if (string.IsNullOrEmpty(key)) return -1;
+            int index = 0;
+            foreach (ListViewItem item in this)
+            {
+                if (string.Equals(item.Name, key, StringComparison.OrdinalIgnoreCase)) return index;
+                index++;
+            }
+            return -1;
+        }
+
+        public void CopyTo(Array dest, int index) { foreach (ListViewItem item in this) dest.SetValue(item, index++); }
+        public IEnumerator GetEnumerator() => ((IEnumerable<ListViewItem>)this).GetEnumerator();
+        IEnumerator<ListViewItem> IEnumerable<ListViewItem>.GetEnumerator()
+        {
+            RequireStoredItems();
+            foreach (int index in _owner.SelectedIndices) yield return _owner._items[index];
+        }
 
         bool IList.IsFixedSize => true;
         public bool IsReadOnly => true;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
-        object? IList.this[int index] { get => _snapshot[index]; set => throw new NotSupportedException(); }
+        object? IList.this[int index] { get => this[index]; set => throw new NotSupportedException(); }
         int IList.Add(object? value) => throw new NotSupportedException();
-        void IList.Clear() => throw new NotSupportedException();
         bool IList.Contains(object? value) => value is ListViewItem i && Contains(i);
         int IList.IndexOf(object? value) => value is ListViewItem i ? IndexOf(i) : -1;
         void IList.Insert(int index, object? value) => throw new NotSupportedException();
@@ -2008,66 +2225,125 @@ public class ListView : Control
 
     public class SelectedIndexCollection : IList, IReadOnlyList<int>
     {
-        private readonly List<int> _snapshot;
+        private readonly ListView _owner;
 
-        internal SelectedIndexCollection(ListView owner)
+        public SelectedIndexCollection(ListView owner) => _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+
+        public int Count => _owner.SelectionCount;
+        public int this[int index]
         {
-            owner.EnsureLayout();
-            _snapshot = new List<int>();
-            foreach (int index in owner._order)
+            get
             {
-                if (owner._selection.Contains(owner._items[index])) _snapshot.Add(index);
+                if (_owner.VirtualMode) return _owner._virtualSelection.At(index);
+                if ((uint)index >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
+                foreach (int item in this) if (index-- == 0) return item;
+                throw new ArgumentOutOfRangeException(nameof(index));
             }
         }
 
-        public int Count => _snapshot.Count;
-        public int this[int index] => _snapshot[index];
-        public bool Contains(int selectedIndex) => _snapshot.Contains(selectedIndex);
-        public int IndexOf(int selectedIndex) => _snapshot.IndexOf(selectedIndex);
-        public void CopyTo(Array dest, int index) => ((ICollection)_snapshot).CopyTo(dest, index);
-        public IEnumerator<int> GetEnumerator() => _snapshot.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _snapshot.GetEnumerator();
+        public int Add(int itemIndex)
+        {
+            if ((uint)itemIndex >= (uint)_owner.Items.Count) throw new ArgumentOutOfRangeException(nameof(itemIndex));
+            if (_owner.VirtualMode && !_owner.Created) return -1;
+            _owner.Items[itemIndex].Selected = true;
+            return Count;
+        }
 
-        bool IList.IsFixedSize => true;
-        public bool IsReadOnly => true;
+        public void Remove(int itemIndex)
+        {
+            if ((uint)itemIndex >= (uint)_owner.Items.Count) throw new ArgumentOutOfRangeException(nameof(itemIndex));
+            if (Contains(itemIndex)) _owner.Items[itemIndex].Selected = false;
+        }
+
+        public void Clear() => _owner.ClearItemSelection();
+        public bool Contains(int selectedIndex) => IndexOf(selectedIndex) >= 0;
+        public int IndexOf(int selectedIndex)
+        {
+            if (_owner.VirtualMode) return _owner._virtualSelection.IndexOf(selectedIndex);
+            int i = 0;
+            foreach (int index in this)
+            {
+                if (index == selectedIndex) return i;
+                i++;
+            }
+            return -1;
+        }
+
+        public void CopyTo(Array dest, int index) { foreach (int value in this) dest.SetValue(value, index++); }
+        public IEnumerator GetEnumerator() => ((IEnumerable<int>)this).GetEnumerator();
+        IEnumerator<int> IEnumerable<int>.GetEnumerator()
+        {
+            if (_owner.VirtualMode)
+            {
+                for (int i = 0; i < Count; i++) yield return _owner._virtualSelection.At(i);
+            }
+            else
+            {
+                _owner.EnsureLayout();
+                foreach (int index in _owner._order)
+                    if (_owner._selection.Contains(_owner._items[index])) yield return index;
+            }
+        }
+
+        bool IList.IsFixedSize => false;
+        public bool IsReadOnly => false;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
-        object? IList.this[int index] { get => _snapshot[index]; set => throw new NotSupportedException(); }
-        int IList.Add(object? value) => throw new NotSupportedException();
-        void IList.Clear() => throw new NotSupportedException();
+        object? IList.this[int index] { get => this[index]; set => throw new NotSupportedException(); }
+        int IList.Add(object? value) => Add((int)value!);
         bool IList.Contains(object? value) => value is int i && Contains(i);
         int IList.IndexOf(object? value) => value is int i ? IndexOf(i) : -1;
         void IList.Insert(int index, object? value) => throw new NotSupportedException();
-        void IList.Remove(object? value) => throw new NotSupportedException();
-        void IList.RemoveAt(int index) => throw new NotSupportedException();
+        void IList.Remove(object? value) { if (value is int i) Remove(i); }
+        void IList.RemoveAt(int index) => Remove(this[index]);
     }
 
     public class CheckedListViewItemCollection : IList, IReadOnlyList<ListViewItem>
     {
-        private readonly List<ListViewItem> _snapshot;
+        private readonly ListView _owner;
 
-        internal CheckedListViewItemCollection(ListView owner)
+        public CheckedListViewItemCollection(ListView owner) => _owner = owner;
+
+        public int Count => _owner.CheckedIndices.Count;
+        public ListViewItem this[int index] => _owner.Items[_owner.CheckedIndices[index]];
+        public virtual ListViewItem? this[string? key] => FindByKey(key, out _);
+        public bool Contains(ListViewItem item) => item?.ListView == _owner && item.Checked;
+        public virtual bool ContainsKey(string? key) => IndexOfKey(key) >= 0;
+        public int IndexOf(ListViewItem item) => Contains(item) ? _owner.CheckedIndices.IndexOf(item.Index) : -1;
+        public virtual int IndexOfKey(string? key)
         {
-            _snapshot = new List<ListViewItem>();
-            foreach (ListViewItem item in owner._items)
-            {
-                if (item.Checked) _snapshot.Add(item);
-            }
+            FindByKey(key, out int index);
+            return index;
         }
 
-        public int Count => _snapshot.Count;
-        public ListViewItem this[int index] => _snapshot[index];
-        public bool Contains(ListViewItem item) => _snapshot.Contains(item);
-        public int IndexOf(ListViewItem item) => _snapshot.IndexOf(item);
-        public void CopyTo(Array dest, int index) => ((ICollection)_snapshot).CopyTo(dest, index);
-        public IEnumerator<ListViewItem> GetEnumerator() => _snapshot.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _snapshot.GetEnumerator();
+        private ListViewItem? FindByKey(string? key, out int index)
+        {
+            if (!string.IsNullOrEmpty(key))
+            {
+                index = 0;
+                foreach (ListViewItem item in this)
+                {
+                    if (string.Equals(item.Name, key, StringComparison.OrdinalIgnoreCase)) return item;
+                    index++;
+                }
+            }
+            index = -1;
+            return null;
+        }
+
+        public void CopyTo(Array dest, int index) => ((ICollection)new List<ListViewItem>(this)).CopyTo(dest, index);
+        public IEnumerator GetEnumerator() => ((IEnumerable<ListViewItem>)this).GetEnumerator();
+
+        IEnumerator<ListViewItem> IEnumerable<ListViewItem>.GetEnumerator()
+        {
+            foreach (int i in _owner.CheckedIndices) yield return _owner.Items[i];
+        }
 
         bool IList.IsFixedSize => true;
         public bool IsReadOnly => true;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
-        object? IList.this[int index] { get => _snapshot[index]; set => throw new NotSupportedException(); }
+        object? IList.this[int index] { get => this[index]; set => throw new NotSupportedException(); }
         int IList.Add(object? value) => throw new NotSupportedException();
         void IList.Clear() => throw new NotSupportedException();
         bool IList.Contains(object? value) => value is ListViewItem i && Contains(i);
@@ -2079,30 +2355,61 @@ public class ListView : Control
 
     public class CheckedIndexCollection : IList, IReadOnlyList<int>
     {
-        private readonly List<int> _snapshot;
+        private readonly ListView _owner;
 
-        internal CheckedIndexCollection(ListView owner)
+        public CheckedIndexCollection(ListView owner) => _owner = owner;
+
+        private IEnumerable<int> Indices()
         {
-            _snapshot = new List<int>();
-            for (int i = 0; i < owner._items.Count; i++)
+            if (!_owner.CheckBoxes) yield break;
+            if (_owner.VirtualMode && _owner.VirtualListSize != 0)
+                throw new InvalidOperationException("Checked items cannot be enumerated in virtual mode.");
+            for (int i = 0; i < _owner.Items.Count; i++)
+                if (_owner.Items[i].Checked) yield return i;
+        }
+
+        public int Count
+        {
+            get
             {
-                if (owner._items[i].Checked) _snapshot.Add(i);
+                int count = 0;
+                foreach (int _ in Indices()) count++;
+                return count;
             }
         }
 
-        public int Count => _snapshot.Count;
-        public int this[int index] => _snapshot[index];
-        public bool Contains(int checkedIndex) => _snapshot.Contains(checkedIndex);
-        public int IndexOf(int checkedIndex) => _snapshot.IndexOf(checkedIndex);
-        public void CopyTo(Array dest, int index) => ((ICollection)_snapshot).CopyTo(dest, index);
-        public IEnumerator<int> GetEnumerator() => _snapshot.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _snapshot.GetEnumerator();
+        public int this[int index]
+        {
+            get
+            {
+                int next = 0;
+                foreach (int i in Indices())
+                    if (next++ == index) return i;
+                throw new ArgumentOutOfRangeException(nameof(index));
+            }
+        }
+
+        public bool Contains(int checkedIndex) => (uint)checkedIndex < (uint)_owner.Items.Count && _owner.Items[checkedIndex].Checked;
+        public int IndexOf(int checkedIndex)
+        {
+            int index = 0;
+            foreach (int i in Indices())
+            {
+                if (i == checkedIndex) return index;
+                index++;
+            }
+            return -1;
+        }
+
+        public void CopyTo(Array dest, int index) => ((ICollection)new List<int>(Indices())).CopyTo(dest, index);
+        public IEnumerator GetEnumerator() => Indices().GetEnumerator();
+        IEnumerator<int> IEnumerable<int>.GetEnumerator() => Indices().GetEnumerator();
 
         bool IList.IsFixedSize => true;
         public bool IsReadOnly => true;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
-        object? IList.this[int index] { get => _snapshot[index]; set => throw new NotSupportedException(); }
+        object? IList.this[int index] { get => this[index]; set => throw new NotSupportedException(); }
         int IList.Add(object? value) => throw new NotSupportedException();
         void IList.Clear() => throw new NotSupportedException();
         bool IList.Contains(object? value) => value is int i && Contains(i);
@@ -2179,6 +2486,8 @@ public class ListViewGroupCollection : IList, IList<ListViewGroup>
         set
         {
             ArgumentNullException.ThrowIfNull(value);
+            if (_list.Contains(value)) return;
+            _list[index].ListView = null;
             value.ListView = _owner;
             _list[index] = value;
             _owner.ColumnsChanged();
@@ -2191,15 +2500,21 @@ public class ListViewGroupCollection : IList, IList<ListViewGroup>
         {
             foreach (var group in _list)
             {
-                if (string.Equals(group.Name, key, StringComparison.OrdinalIgnoreCase)) return group;
+                if (group.Name == key) return group;
             }
             return null;
+        }
+        set
+        {
+            int index = _list.FindIndex(group => group.Name == key);
+            if (index >= 0 && value != null) this[index] = value;
         }
     }
 
     public int Add(ListViewGroup group)
     {
         ArgumentNullException.ThrowIfNull(group);
+        if (_list.Contains(group)) return -1;
         group.ListView = _owner;
         _list.Add(group);
         _owner.ColumnsChanged();
@@ -2215,7 +2530,7 @@ public class ListViewGroupCollection : IList, IList<ListViewGroup>
 
     void ICollection<ListViewGroup>.Add(ListViewGroup item) => Add(item);
 
-    public void AddRange(ListViewGroup[] groups)
+    public void AddRange(params ListViewGroup[] groups)
     {
         ArgumentNullException.ThrowIfNull(groups);
         foreach (var g in groups) Add(g);
@@ -2240,12 +2555,16 @@ public class ListViewGroupCollection : IList, IList<ListViewGroup>
     public void Insert(int index, ListViewGroup group)
     {
         ArgumentNullException.ThrowIfNull(group);
+        if (_list.Contains(group)) return;
         group.ListView = _owner;
-        _list.Insert(Math.Clamp(index, 0, _list.Count), group);
+        _list.Insert(index, group);
         _owner.ColumnsChanged();
     }
 
-    public bool Remove(ListViewGroup group)
+    public void Remove(ListViewGroup group) => RemoveCore(group);
+    bool ICollection<ListViewGroup>.Remove(ListViewGroup group) => RemoveCore(group);
+
+    private bool RemoveCore(ListViewGroup group)
     {
         if (group == null || !_list.Remove(group)) return false;
         group.ListView = null;
@@ -2260,9 +2579,10 @@ public class ListViewGroupCollection : IList, IList<ListViewGroup>
         _owner.ColumnsChanged();
     }
 
-    public void CopyTo(ListViewGroup[] array, int arrayIndex) => _list.CopyTo(array, arrayIndex);
-    public IEnumerator<ListViewGroup> GetEnumerator() => _list.GetEnumerator();
-    IEnumerator IEnumerable.GetEnumerator() => _list.GetEnumerator();
+    public void CopyTo(Array array, int index) => ((ICollection)_list).CopyTo(array, index);
+    void ICollection<ListViewGroup>.CopyTo(ListViewGroup[] array, int arrayIndex) => _list.CopyTo(array, arrayIndex);
+    public IEnumerator GetEnumerator() => ((IEnumerable<ListViewGroup>)this).GetEnumerator();
+    IEnumerator<ListViewGroup> IEnumerable<ListViewGroup>.GetEnumerator() => _list.GetEnumerator();
 
     bool IList.IsFixedSize => false;
     bool ICollection.IsSynchronized => false;

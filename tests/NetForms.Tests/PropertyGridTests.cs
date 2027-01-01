@@ -210,8 +210,8 @@ public class PropertyGridTests
             Find(grid, "ReadOnlyTag")!.Select();
             window.Host.KeyDown((int)Keys.Return, InputModifiers.None);
 
-            // No editor was created.
-            Assert.Equal(0, grid.Controls.Count);
+            // Only the toolbar is present. No editor was created.
+            Assert.IsAssignableFrom<ToolStrip>(Assert.Single(grid.Controls));
         }
     }
 

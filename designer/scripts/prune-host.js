@@ -8,6 +8,7 @@ const path = require('path');
 // NETFORMS_VSCE_TARGET (set by scripts/package-targets.js for `vsce package --target`) narrows the natives to
 // that one platform: a platform-specific .vsix is ~10 MB instead of 41 MB (docs/RELEASING.md).
 const host = path.join(__dirname, '..', 'host');
+fs.copyFileSync(path.resolve(__dirname, '../../THIRD-PARTY-NOTICES.md'), path.join(host, 'THIRD-PARTY-NOTICES.md'));
 const targets = {
 	'win32-x64': ['win-x64'], 'win32-arm64': ['win-arm64'],
 	'linux-x64': ['linux-x64'], 'linux-arm64': ['linux-arm64'],

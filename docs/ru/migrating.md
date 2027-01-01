@@ -48,7 +48,7 @@ dotnet run
    </PropertyGroup>
 
 +  <ItemGroup>
-+    <PackageReference Include="NetForms" Version="0.1.5" />
++    <PackageReference Include="NetForms" Version="0.2.0" />
 +    <!-- What <UseWindowsForms>true</UseWindowsForms> added: the WinForms namespaces as implicit usings. -->
 +    <Using Include="System.Drawing" />
 +    <Using Include="System.Windows.Forms" />
@@ -94,7 +94,7 @@ dotnet run
 
 1. `TargetFramework`: `net10.0` (или `net10.0-windows` — только для Windows).
 2. Удалите `<UseWindowsForms>true</UseWindowsForms>` (и `<EnableWindowsTargeting>`, если добавляли).
-3. Добавьте `<PackageReference Include="NetForms" Version="0.1.5" />`.
+3. Добавьте `<PackageReference Include="NetForms" Version="0.2.0" />`.
 4. Если включён `ImplicitUsings`, добавьте `<Using Include="System.Drawing" />` и `<Using Include="System.Windows.Forms" />`.
 
 ## Что может сказать отчёт
@@ -104,7 +104,7 @@ dotnet run
 | `Missing in NetForms (type)` / `(member)` | Компилируется с WinForms, но пока не с NetForms. | Посмотрите [покрытие API](../api/README.md); замените или заведите задачу — очерёдность определяет корпус. |
 | `Compile error` | Не скомпилировалось бы и с WinForms, или не хватает ссылки. | Прочитайте сообщение; обычно это пакет, который старый проект брал из GAC. |
 | `Windows API`, `Windows only` | P/Invoke в `user32`/`gdi32`/…; `Microsoft.Win32.Registry` или другой API/пакет только для Windows. | Спрячьте за `OperatingSystem.IsWindows()` или замените управляемым API (`Properties.Settings` вместо реестра). |
-| `Win32 messages` | Переопределён `WndProc` или `CreateParams`. | Компилируется, но не вызывается — см. [Совместимость § 5](compatibility.md#5-api-только-для-windows). |
+| `Win32 messages` | Переопределён `WndProc` или `CreateParams`. | Проверьте обработку оконных сообщений в Windows. См. [API только для Windows](compatibility.md#5-api-только-для-windows). |
 | `Windows path` | `@"C:\data"` или `@"\img\x.png"` передаётся в `File.*`. | `Path.Combine`. (`Image.FromFile` из NetForms такие пути понимает — это только справка.) |
 | `Resources` | Запись `.resx`, которую может прочитать только `BinaryFormatter`. | Добавьте ресурс заново файлом (`ResXFileRef`) или строкой. |
 | `COM`, `WPF` | COM-ссылка, `UseWPF`. | Не переносится. Оставьте сборку для Windows (`--target windows`) или замените компонент. |

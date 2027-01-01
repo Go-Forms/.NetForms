@@ -5,10 +5,15 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using NetForms.ApiDiff;
+using static NetForms.ApiDiff.ApiSignature;
 
 // dotnet NetForms.ApiDiff.dll [--types] [--type <FullName>] [--namespace <prefix>] [--ref <dir>] [--markdown <dir>]
-//                             [--usage <dir> [--out <file.md>]]
+//                             [--extended] [--check] [--json <file>] [--summary <file>]
+//                             [--usage <dir> [--out <file.md>] [--diagnostics <file.json>]]
 //
+// --extended includes the designer, resources, accessibility contracts and protected nested types.
+// --check fails on missing declarations or incompatible members, including inherited APIs.
+// --summary writes compact counts for the documentation. --json also includes individual signatures.
 // Lists what the real WinForms (System.Windows.Forms + System.Drawing.Common, from the reference pack)
 // has and NetForms has not: missing types, then per type the missing public/protected members, as
 // C#-ish signatures. --types: only the missing types. --type: one type's missing members.
@@ -22,21 +27,52 @@ bool typesOnly = args.Contains("--types");
 var onlyType = ArgValue("--type");
 var ns = ArgValue("--namespace");
 
-var runtimeDir = RuntimeEnvironment.GetRuntimeDirectory();
+bool extended = args.Contains("--extended");
 var ourDir = AppContext.BaseDirectory;
-var real = new MetadataLoadContext(new PathAssemblyResolver(
-    Directory.GetFiles(refDir, "*.dll").Concat(Directory.GetFiles(runtimeDir, "*.dll").Where(f => !Directory.GetFiles(refDir, "*.dll").Any(r => Path.GetFileName(r) == Path.GetFileName(f))))));
-var ours = new MetadataLoadContext(new PathAssemblyResolver(
-    Directory.GetFiles(ourDir, "*.dll").Concat(Directory.GetFiles(runtimeDir, "*.dll")).GroupBy(Path.GetFileName).Select(g => g.First())));
+using var real = OpenMetadata(refDir);
+using var ours = OpenMetadata(ourDir);
+var realFiles = new[] { "System.Windows.Forms.dll", "System.Windows.Forms.Primitives.dll", "System.Drawing.Common.dll" };
+var ourFiles = new[] { "NetForms.dll", "NetForms.Drawing.dll" };
+if (extended)
+{
+    realFiles = [.. realFiles, "System.Windows.Forms.Design.dll", "System.Windows.Forms.Design.Editors.dll",
+        "System.Drawing.Design.dll", "System.Drawing.dll", "Accessibility.dll"];
+    ourFiles = [.. ourFiles, "System.Windows.Forms.Design.dll", "Accessibility.dll"];
+}
 
-var realTypes = new[] { "System.Windows.Forms.dll", "System.Windows.Forms.Primitives.dll", "System.Drawing.Common.dll" }
-    .SelectMany(f => real.LoadFromAssemblyPath(Path.Combine(refDir, f)).GetExportedTypes())
-    .Where(t => t.Namespace != null && (t.Namespace.StartsWith("System.Windows.Forms") || t.Namespace.StartsWith("System.Drawing")))
-    .Where(t => ns == null || t.Namespace!.StartsWith(ns))
-    .ToDictionary(t => Name(t));
-var ourTypes = new[] { "NetForms.dll", "NetForms.Drawing.dll" }
-    .SelectMany(f => ours.LoadFromAssemblyPath(Path.Combine(ourDir, f)).GetExportedTypes())
-    .GroupBy(Name).ToDictionary(g => g.Key, g => g.First());
+var realTypes = ReadTypes(real, refDir, realFiles)
+    .Where(t => extended || t.Namespace!.StartsWith("System.Windows.Forms", StringComparison.Ordinal)
+                         || t.Namespace!.StartsWith("System.Drawing", StringComparison.Ordinal))
+    .Where(t => ns == null || t.Namespace!.StartsWith(ns, StringComparison.Ordinal)).ToDictionary(Name);
+var ourTypes = ReadTypes(ours, ourDir, ourFiles).GroupBy(Name).ToDictionary(g => g.Key, g => g.First());
+
+foreach (var option in new[] { "--ref", "--type", "--namespace", "--json", "--summary", "--markdown", "--show", "--usage", "--out", "--diagnostics" })
+{
+    if (!args.Contains(option) || ArgValue(option) != null) continue;
+    Console.Error.WriteLine($"Specify an argument after {option}.");
+    return 2;
+}
+
+if (args.Contains("--check") || args.Contains("--json") || args.Contains("--summary") || args.Contains("--markdown") ||
+    (extended && onlyType == null && !typesOnly && !args.Contains("--show") && !args.Contains("--usage") && !args.Contains("--forwards") && !args.Contains("--forwards-winforms")))
+{
+    var selected = realTypes.Values.Where(t => onlyType == null || Name(t) == onlyType);
+    var comparison = ApiCoverage.Compare(selected, ourTypes, extended);
+    if (comparison.Length == 0)
+    {
+        Console.Error.WriteLine("No reference types match the requested filter.");
+        return 2;
+    }
+    string version = real.LoadFromAssemblyPath(Path.Combine(refDir, "System.Windows.Forms.dll")).CustomAttributes
+        .FirstOrDefault(a => a.AttributeType.FullName == typeof(AssemblyInformationalVersionAttribute).FullName)?
+        .ConstructorArguments[0].Value as string
+        ?? realTypes.Values.First().Assembly.GetName().Version!.ToString();
+    version = version.Split('+')[0];
+    var complete = ApiCoverage.Report(comparison, version, extended, ArgValue("--json"), ArgValue("--summary"));
+    if (ArgValue("--markdown") is { } mdDir) ApiMarkdown.Write(mdDir, comparison, version, extended);
+    if (args.Contains("--check") && !complete) return 1;
+    if (!args.Contains("--usage")) return 0;
+}
 
 if (args.Contains("--forwards") || args.Contains("--forwards-winforms"))
 {
@@ -44,8 +80,8 @@ if (args.Contains("--forwards") || args.Contains("--forwards-winforms"))
     // --forwards-winforms: src/NetForms.WindowsForms/Forwards.cs, the types NetForms shares with System.Windows.Forms
     //                      (and System.Windows.Forms.Primitives, whose public types WinForms code sees under that name too).
     bool winforms = args.Contains("--forwards-winforms");
-    var realFiles = winforms ? new[] { "System.Windows.Forms.dll", "System.Windows.Forms.Primitives.dll" } : new[] { "System.Drawing.Common.dll" };
-    var common = realFiles.SelectMany(f => real.LoadFromAssemblyPath(Path.Combine(refDir, f)).GetExportedTypes()).Where(t => !t.IsNested).Select(Name).ToHashSet();
+    var facadeFiles = winforms ? new[] { "System.Windows.Forms.dll", "System.Windows.Forms.Primitives.dll" } : new[] { "System.Drawing.Common.dll" };
+    var common = facadeFiles.SelectMany(f => real.LoadFromAssemblyPath(Path.Combine(refDir, f)).GetExportedTypes()).Where(t => !t.IsNested).Select(Name).ToHashSet();
     var shared = ours.LoadFromAssemblyPath(Path.Combine(ourDir, winforms ? "NetForms.dll" : "NetForms.Drawing.dll")).GetExportedTypes()
         .Where(t => !t.IsNested && common.Contains(Name(t))).Select(t => t.IsGenericTypeDefinition ? Name(t).Split('`')[0] + "<>" : Name(t)).OrderBy(n => n, StringComparer.Ordinal);
     Console.WriteLine(winforms
@@ -65,7 +101,7 @@ if (ArgValue("--show") is { } show)
         var kind = t.IsEnum ? "enum" : t.IsInterface ? "interface" : t.IsValueType ? "struct" : t.IsSubclassOf(t.BaseType?.Assembly.GetType("System.MulticastDelegate") ?? typeof(object)) && t.BaseType?.FullName == "System.MulticastDelegate" ? "delegate" : (t.IsAbstract && t.IsSealed ? "static class" : t.IsAbstract ? "abstract class" : t.IsSealed ? "sealed class" : "class");
         var bases = new[] { t.BaseType is { } b && b.FullName is not ("System.Object" or "System.ValueType" or "System.Enum" or "System.MulticastDelegate") ? TypeName(b) : null }
             .Concat(t.GetInterfaces().Where(i => t.BaseType == null || !t.BaseType.GetInterfaces().Contains(i)).Select(TypeName)).Where(x => x != null);
-        foreach (var a in t.CustomAttributes.Where(a => !a.AttributeType.Name.StartsWith("Nullable") && a.AttributeType.Name != "ObsoleteAttribute" || true))
+        foreach (var a in t.CustomAttributes)
             Console.WriteLine($"[{a.AttributeType.Name.Replace("Attribute", "")}({string.Join(", ", a.ConstructorArguments.Select(c => c.Value is Type ct ? $"typeof({TypeName(ct)})" : c.Value is string sv ? $"\"{sv}\"" : c.Value?.ToString()))})]");
         Console.WriteLine($"{kind} {name}{(bases.Any() ? " : " + string.Join(", ", bases) : "")}");
         if (t.IsEnum)
@@ -107,98 +143,22 @@ if (ArgValue("--usage") is { } usageDir)
         }
         return keys.Declared.Contains(member) ? keys.Missing.Contains(member) : !keys.Ours.Contains(member);
     }
-    var usage = ApiUsage.Scan(usageDir, refDir, IsMissing);
+    string? diagnostics = ArgValue("--diagnostics");
+    var source = new SourceComparison(ourDir);
+    var usage = ApiUsage.Scan(usageDir, refDir, IsMissing, diagnostics == null ? null : source.Compare);
+    if (diagnostics != null) source.Save(diagnostics);
     var summary = $"{usage.Repositories.Count} repositories, {usage.Projects} projects, {usage.References} references to WinForms API; " +
         $"{usage.Rows.Count} missing types and members used";
     if (ArgValue("--out") is { } outFile)
     {
-        File.WriteAllText(outFile, ApiUsage.Markdown(usage, (t, _) => ourTypes.ContainsKey(t) ? "🟡 partial" : "❌ missing"));
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outFile))!);
+        File.WriteAllText(outFile, ApiUsage.Markdown(usage, (t, _) => ourTypes.ContainsKey(t) ? "partial" : "missing",
+            extended, diagnostics == null ? null : source.Results));
         Console.WriteLine($"{summary} -> {outFile}");
         return 0;
     }
     foreach (var r in usage.Rows) Console.WriteLine($"{r.Repositories.Count,3} {r.Uses,5}  {r.Display}  [{string.Join(", ", r.Repositories)}]");
     Console.WriteLine(summary);
-    return 0;
-}
-
-if (ArgValue("--markdown") is { } mdDir)
-{
-    // docs/api: the coverage reference - per namespace, every type of the real WinForms with its status and
-    // a link to its Microsoft documentation, then the members each partial type lacks.
-    Directory.CreateDirectory(mdDir);
-    var byNs = realTypes.Values.GroupBy(t => t.Namespace!).OrderBy(g => g.Key, StringComparer.Ordinal).ToList();
-    var index = new List<string>
-    {
-        "# API coverage",
-        "",
-        "Generated by `dotnet run --project tools/NetForms.ApiDiff -- --markdown docs/api` - do not edit by hand.",
-        "",
-        "The reference is the public and protected surface of the real `System.Windows.Forms`,",
-        "`System.Windows.Forms.Primitives` and `System.Drawing.Common` of .NET 10 (`Microsoft.WindowsDesktop.App.Ref` 10.0.0).",
-        "A type counts as *complete* when every public and protected member it declares exists in NetForms with the",
-        "same signature. That is a statement about the API, not about behaviour: see",
-        "[the compatibility guide](../compatibility.md) for what is declared but behaves differently.",
-        "",
-        "Every type links to its Microsoft documentation, which is the documentation of NetForms too.",
-        "Which of the missing API real projects use, and how widely: [Missing API by use](usage.md).",
-        "",
-        "| Namespace | Types | Complete | Partial | Missing | Missing members |",
-        "|---|---:|---:|---:|---:|---:|",
-    };
-    int allTypes = 0, allFull = 0, allPartial = 0, allMissing = 0, allMembers = 0;
-    foreach (var group in byNs)
-    {
-        var rows = new List<string>();
-        var details = new List<string>();
-        int full = 0, partial = 0, absent = 0, members = 0;
-        foreach (var type in group.OrderBy(Name, StringComparer.Ordinal))
-        {
-            var name = Name(type);
-            var shortName = name.Substring(group.Key.Length + 1).Replace("`1", "<T>").Replace("`2", "<T1,T2>");
-            var link = $"[{shortName}](https://learn.microsoft.com/dotnet/api/{name.ToLowerInvariant().Replace('`', '-')})";
-            var kind = type.IsEnum ? "enum" : type.IsInterface ? "interface" : type.IsValueType ? "struct" : type.BaseType?.FullName == "System.MulticastDelegate" ? "delegate" : "class";
-            if (!ourTypes.TryGetValue(name, out var mine)) { absent++; rows.Add($"| {link} | {kind} | ❌ missing | |"); continue; }
-            var have = new HashSet<string>(Members(mine, inherited: true).Select(Signature));
-            var missing = Members(type, inherited: false).Select(Signature).Where(s => !have.Contains(s)).Distinct().OrderBy(s => s, StringComparer.Ordinal).ToList();
-            if (missing.Count == 0) { full++; rows.Add($"| {link} | {kind} | ✅ complete | |"); continue; }
-            partial++;
-            members += missing.Count;
-            var anchor = shortName.ToLowerInvariant().Replace(".", "").Replace("<", "").Replace(">", "").Replace(",", "");
-            rows.Add($"| {link} | {kind} | 🟡 partial | [{missing.Count}](#{anchor}) |");
-            details.Add($"### {shortName}");
-            details.Add("");
-            details.Add("```");
-            details.AddRange(missing);
-            details.Add("```");
-            details.Add("");
-        }
-        var file = group.Key + ".md";
-        var lines = new List<string>
-        {
-            $"# {group.Key}",
-            "",
-            "Generated by `tools/NetForms.ApiDiff --markdown` - do not edit by hand. [All namespaces](README.md).",
-            "",
-            $"{group.Count()} types: {full} complete, {partial} partial, {absent} missing; {members} members missing from partial types.",
-            "",
-            "| Type | Kind | Status | Missing members |",
-            "|---|---|---|---:|",
-        };
-        lines.AddRange(rows);
-        if (details.Count > 0)
-        {
-            lines.Add("");
-            lines.Add("## Missing members of partial types");
-            lines.Add("");
-            lines.AddRange(details);
-        }
-        File.WriteAllText(Path.Combine(mdDir, file), string.Join("\n", lines).TrimEnd() + "\n");
-        index.Add($"| [{group.Key}]({file}) | {group.Count()} | {full} | {partial} | {absent} | {members} |");
-        allTypes += group.Count(); allFull += full; allPartial += partial; allMissing += absent; allMembers += members;
-    }
-    index.Add($"| **Total** | **{allTypes}** | **{allFull}** | **{allPartial}** | **{allMissing}** | **{allMembers}** |");
-    File.WriteAllText(Path.Combine(mdDir, "README.md"), string.Join("\n", index) + "\n");
-    Console.WriteLine($"{allTypes} types: {allFull} complete, {allPartial} partial, {allMissing} missing; {allMembers} missing members -> {mdDir}");
     return 0;
 }
 
@@ -225,57 +185,30 @@ foreach (var (name, type) in realTypes.OrderBy(p => p.Key, StringComparer.Ordina
 Console.WriteLine($"\n# Missing members of existing types: {total}");
 return 0;
 
-static IEnumerable<MemberInfo> Members(Type t, bool inherited)
-{
-    var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | (inherited ? 0 : BindingFlags.DeclaredOnly);
-    foreach (var m in t.GetMembers(flags))
-    {
-        bool visible = m switch
-        {
-            MethodBase mb => mb.IsPublic || mb.IsFamily || mb.IsFamilyOrAssembly,
-            FieldInfo f => f.IsPublic || f.IsFamily || f.IsFamilyOrAssembly,
-            PropertyInfo p => (p.GetMethod ?? p.SetMethod) is { } a && (a.IsPublic || a.IsFamily || a.IsFamilyOrAssembly),
-            EventInfo e => e.AddMethod is { } a && (a.IsPublic || a.IsFamily || a.IsFamilyOrAssembly),
-            Type nested => nested.IsNestedPublic || nested.IsNestedFamily,
-            _ => false,
-        };
-        if (!visible) continue;
-        // Accessors are listed with their property/event. Operators are kept: an implicit conversion
-        // (TaskDialogFootnote from string) decides whether user code compiles.
-        if (m is MethodInfo { IsSpecialName: true } special && !special.Name.StartsWith("op_", StringComparison.Ordinal)) continue;
-        if (m is Type) continue; // nested types are compared as types
-        // An override is found on our side through inheritance (ours are compared with inherited members).
-        yield return m;
-    }
-}
-
-static string Name(Type t) => (t.FullName ?? t.Name).Replace('+', '.');
-
-static string TypeName(Type t)
-{
-    if (t.IsByRef) return "ref " + TypeName(t.GetElementType()!);
-    if (t.IsArray) return TypeName(t.GetElementType()!) + "[]";
-    if (t.IsGenericParameter) return t.Name;
-    if (t.IsGenericType)
-    {
-        var def = Name(t.GetGenericTypeDefinition());
-        return def.Substring(0, def.IndexOf('`')) + "<" + string.Join(",", t.GetGenericArguments().Select(TypeName)) + ">";
-    }
-    return Name(t);
-}
-
-static string Signature(MemberInfo m) => m switch
-{
-    ConstructorInfo c => $".ctor({string.Join(", ", c.GetParameters().Select(p => TypeName(p.ParameterType)))})",
-    MethodInfo mi => $"{(mi.IsStatic ? "static " : "")}{TypeName(mi.ReturnType)} {mi.Name}{(mi.IsGenericMethod ? "<" + string.Join(",", mi.GetGenericArguments().Select(a => a.Name)) + ">" : "")}({string.Join(", ", mi.GetParameters().Select(p => TypeName(p.ParameterType)))})",
-    PropertyInfo p => $"{TypeName(p.PropertyType)} {p.Name}{(p.GetIndexParameters().Length > 0 ? "[" + string.Join(", ", p.GetIndexParameters().Select(i => TypeName(i.ParameterType))) + "]" : "")} {{{(p.GetMethod != null ? " get;" : "")}{(p.SetMethod is { } s && (s.IsPublic || s.IsFamily) ? " set;" : "")} }}",
-    EventInfo e => $"event {TypeName(e.EventHandlerType!)} {e.Name}",
-    FieldInfo f => $"{(f.IsLiteral ? "const " : f.IsStatic ? "static " : "")}{TypeName(f.FieldType)} {f.Name}",
-    _ => m.Name,
-};
-
 string? ArgValue(string name)
 {
     int i = Array.IndexOf(args, name);
-    return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+    return i >= 0 && i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal) ? args[i + 1] : null;
+}
+
+
+static MetadataLoadContext OpenMetadata(string directory)
+{
+    var assemblies = Directory.GetFiles(directory, "*.dll").Concat(Directory.GetFiles(RuntimeEnvironment.GetRuntimeDirectory(), "*.dll"))
+        .DistinctBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+    return new MetadataLoadContext(new PathAssemblyResolver(assemblies));
+}
+
+IEnumerable<Type> ReadTypes(MetadataLoadContext context, string directory, IEnumerable<string> assemblies)
+{
+    foreach (string file in assemblies)
+    {
+        var assembly = context.LoadFromAssemblyPath(Path.Combine(directory, file));
+        var types = extended ? assembly.GetTypes().Where(Accessible) : assembly.GetExportedTypes();
+        foreach (var type in types)
+            if (type.Namespace != null) yield return type;
+    }
+
+    static bool Accessible(Type t) => t.IsPublic || (t.IsNestedPublic || t.IsNestedFamily || t.IsNestedFamORAssem)
+        && t.DeclaringType != null && Accessible(t.DeclaringType);
 }

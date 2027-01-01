@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using SkiaSharp;
 
 namespace System.Drawing;
@@ -11,12 +12,7 @@ namespace System.Drawing;
 /// </summary>
 internal static class TextLayout
 {
-    internal readonly struct Line
-    {
-        public Line(string text, float width) { Text = text; Width = width; }
-        public readonly string Text;
-        public readonly float Width;
-    }
+    internal readonly record struct Line(string Text, float Width, int Start = 0, float X = 0, float Y = 0);
 
     internal enum Overflow { None, Ellipsis }
 
@@ -52,53 +48,61 @@ internal static class TextLayout
     public static List<Line> Break(string text, Font font, float maxWidth, bool wordWrap)
     {
         var lines = new List<Line>();
-        if (string.IsNullOrEmpty(text))
-        {
-            return lines;
-        }
+        if (string.IsNullOrEmpty(text)) return lines;
 
         var skFont = font.SKFont;
-        foreach (var para in text.Replace("\r\n", "\n").Split('\n'))
+        int offset = 0;
+        while (offset <= text.Length)
         {
-            if (!wordWrap || maxWidth <= 0 || para.Length == 0)
+            int newline = text.IndexOf('\n', offset);
+            int end = newline < 0 ? text.Length : newline;
+            if (newline > offset && text[newline - 1] == '\r') end--;
+            var paragraph = text.AsSpan(offset, end - offset);
+            if (!wordWrap || maxWidth <= 0 || paragraph.Length == 0)
             {
-                lines.Add(new Line(para, para.Length == 0 ? 0 : skFont.MeasureText(para)));
-                continue;
+                lines.Add(new Line(paragraph.ToString(), paragraph.IsEmpty ? 0 : skFont.MeasureText(paragraph), offset));
             }
-
-            // Greedy word wrap: words separated by spaces; a word wider than the
-            // line is broken by character, like GDI+.
-            int pos = 0;
-            while (pos < para.Length)
+            else
             {
-                int end = pos;
-                int lastBreak = -1;
-                float width = 0;
-                while (end < para.Length)
+                int pos = 0;
+                while (pos < paragraph.Length)
                 {
-                    int next = end + 1;
-                    float w = skFont.MeasureText(para.AsSpan(pos, next - pos).ToString());
-                    if (w > maxWidth && next - pos > 1)
+                    var rest = paragraph[pos..];
+                    int count = FittingText(rest, skFont, maxWidth);
+                    if (count == 0) count = StringInfo.GetNextTextElementLength(rest);
+                    if (count < rest.Length)
                     {
-                        break;
+                        int space = rest[..count].LastIndexOf(' ');
+                        if (space >= 0) count = space + 1;
                     }
-                    width = w;
-                    if (para[end] == ' ') lastBreak = next;
-                    end = next;
+                    var line = rest[..count].TrimEnd(' ');
+                    lines.Add(new Line(line.ToString(), line.IsEmpty ? 0 : skFont.MeasureText(line), offset + pos));
+                    pos += count;
+                    while (pos < paragraph.Length && paragraph[pos] == ' ') pos++;
                 }
-
-                if (end < para.Length && lastBreak > pos)
-                {
-                    end = lastBreak;
-                }
-
-                var lineText = para.Substring(pos, end - pos).TrimEnd(' ');
-                lines.Add(new Line(lineText, lineText.Length == 0 ? 0 : skFont.MeasureText(lineText)));
-                pos = end;
-                while (pos < para.Length && para[pos] == ' ') pos++;
             }
+
+            if (newline < 0) break;
+            offset = newline + 1;
         }
         return lines;
+    }
+
+    // Skia measures in UTF-16 units. A visible text element, such as a letter with a combining
+    // accent or a joined emoji, has to move as a unit at a line break and before an ellipsis.
+    internal static int FittingText(ReadOnlySpan<char> text, SKFont font, float width)
+    {
+        if (width <= 0) return 0;
+        int count = (int)font.BreakText(text, width);
+        if (count >= text.Length) return text.Length;
+        int pos = 0;
+        while (pos < count)
+        {
+            int next = pos + StringInfo.GetNextTextElementLength(text[pos..]);
+            if (next > count) break;
+            pos = next;
+        }
+        return pos;
     }
 
     public static SizeF Measure(string text, Font font, float maxWidth, bool wordWrap)
@@ -115,10 +119,40 @@ internal static class TextLayout
         const string ellipsis = "…";
         var skFont = font.SKFont;
         if (skFont.MeasureText(line) <= maxWidth) return line;
-        float ew = skFont.MeasureText(ellipsis);
-        int n = line.Length;
-        while (n > 0 && skFont.MeasureText(line.Substring(0, n)) + ew > maxWidth) n--;
-        return line.Substring(0, n) + ellipsis;
+        int n = FittingText(line, skFont, maxWidth - skFont.MeasureText(ellipsis));
+        return string.Concat(line.AsSpan(0, n), ellipsis);
+    }
+
+    /// <summary>Positions and source offsets shared by painting and hit testing.</summary>
+    internal static List<Line> Position(string text, Font font, RectangleF bounds, StringAlignment horizontal,
+        StringAlignment vertical, bool wordWrap, Overflow overflow)
+    {
+        var lines = Break(text, font, wordWrap ? bounds.Width : 0, wordWrap);
+        float height = LineHeight(font);
+        float y = vertical switch
+        {
+            StringAlignment.Center => bounds.Top + (bounds.Height - lines.Count * height) / 2f,
+            StringAlignment.Far => bounds.Bottom - lines.Count * height,
+            _ => bounds.Top,
+        };
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            if (overflow == Overflow.Ellipsis && line.Width > bounds.Width && bounds.Width > 0)
+            {
+                string shortened = Ellipsize(line.Text, font, bounds.Width);
+                line = new Line(shortened, MeasureWidth(font, shortened), line.Start);
+            }
+            float x = horizontal switch
+            {
+                StringAlignment.Center => bounds.Left + (bounds.Width - line.Width) / 2f,
+                StringAlignment.Far => bounds.Right - line.Width,
+                _ => bounds.Left,
+            };
+            lines[i] = line with { X = x, Y = y };
+            y += height;
+        }
+        return lines;
     }
 
     /// <summary>Draw text inside <paramref name="bounds"/> with the given alignment.</summary>
@@ -126,73 +160,52 @@ internal static class TextLayout
         StringAlignment horizontal, StringAlignment vertical, bool wordWrap, bool clip, Overflow overflow)
     {
         if (string.IsNullOrEmpty(text)) return;
+        var lines = Position(text, font, bounds, horizontal, vertical, wordWrap, overflow);
+        DrawLines(canvas, lines, font, color, bounds, clip);
+    }
 
-        var skFont = font.SKFont;
-        float lineHeight = LineHeight(font);
-        var lines = Break(text, font, wordWrap ? bounds.Width : 0, wordWrap);
-
-        float totalHeight = lines.Count * lineHeight;
-        float y0 = vertical switch
-        {
-            StringAlignment.Center => bounds.Top + (bounds.Height - totalHeight) / 2f,
-            StringAlignment.Far => bounds.Bottom - totalHeight,
-            _ => bounds.Top,
-        };
-
+    internal static void DrawLines(SKCanvas canvas, List<Line> lines, Font font, SKColor color, RectangleF bounds, bool clip)
+    {
         using var paint = new SKPaint { Color = color, IsAntialias = true };
+        int saved = clip ? canvas.Save() : -1;
+        try
+        {
+            if (clip) canvas.ClipRect(SkiaConvert.ToSK(bounds));
+            foreach (var line in lines) DrawLine(canvas, line, font, paint);
+        }
+        finally
+        {
+            if (saved >= 0) canvas.RestoreToCount(saved);
+        }
+    }
+
+    internal static void DrawLine(SKCanvas canvas, Line line, Font font, SKPaint paint)
+    {
+        if (line.Text.Length == 0) return;
+        var skFont = font.SKFont;
         var metrics = skFont.Metrics;
-
-        int saved = -1;
-        if (clip)
+        float x = line.X;
+        float baseline = line.Y - metrics.Ascent;
+        if (HermeticRendering.OutlineText)
         {
-            saved = canvas.Save();
-            canvas.ClipRect(SkiaConvert.ToSK(bounds));
+            using var outline = skFont.GetTextPath(line.Text, new SKPoint(x, baseline));
+            canvas.DrawPath(outline, paint);
         }
-
-        float y = y0;
-        foreach (var raw in lines)
+        else
         {
-            var line = raw;
-            if (overflow == Overflow.Ellipsis && line.Width > bounds.Width && bounds.Width > 0)
-            {
-                var s = Ellipsize(line.Text, font, bounds.Width);
-                line = new Line(s, skFont.MeasureText(s));
-            }
-
-            float x = horizontal switch
-            {
-                StringAlignment.Center => bounds.Left + (bounds.Width - line.Width) / 2f,
-                StringAlignment.Far => bounds.Right - line.Width,
-                _ => bounds.Left,
-            };
-            float baseline = y - metrics.Ascent;
-            if (line.Text.Length > 0)
-            {
-                if (HermeticRendering.OutlineText)
-                {
-                    using var outline = skFont.GetTextPath(line.Text, new SKPoint(x, baseline));
-                    canvas.DrawPath(outline, paint);
-                }
-                else
-                {
-                    canvas.DrawText(line.Text, x, baseline, SKTextAlign.Left, skFont, paint);
-                }
-                if (font.Underline)
-                {
-                    float uy = baseline + (metrics.UnderlinePosition ?? 1f);
-                    float th = metrics.UnderlineThickness ?? 1f;
-                    canvas.DrawRect(x, uy, line.Width, Math.Max(1f, th), paint);
-                }
-                if (font.Strikeout)
-                {
-                    float sy = baseline + (metrics.StrikeoutPosition ?? -metrics.XHeight / 2f);
-                    float th = metrics.StrikeoutThickness ?? 1f;
-                    canvas.DrawRect(x, sy, line.Width, Math.Max(1f, th), paint);
-                }
-            }
-            y += lineHeight;
+            canvas.DrawText(line.Text, x, baseline, SKTextAlign.Left, skFont, paint);
         }
-
-        if (saved >= 0) canvas.RestoreToCount(saved);
+        if (font.Underline)
+        {
+            float uy = baseline + (metrics.UnderlinePosition ?? 1f);
+            float th = metrics.UnderlineThickness ?? 1f;
+            canvas.DrawRect(x, uy, line.Width, Math.Max(1f, th), paint);
+        }
+        if (font.Strikeout)
+        {
+            float sy = baseline + (metrics.StrikeoutPosition ?? -metrics.XHeight / 2f);
+            float th = metrics.StrikeoutThickness ?? 1f;
+            canvas.DrawRect(x, sy, line.Width, Math.Max(1f, th), paint);
+        }
     }
 }

@@ -62,8 +62,7 @@ public enum FrameStyle
 /// <summary>
 /// The owner-draw kit of WinForms (Ф6.К): buttons, check and radio boxes, scroll and combo buttons, 3D
 /// borders, grips, glyphs - drawn in NetForms' theme (the control looks the same as the real one of
-/// NetForms), with the signatures of WinForms. The reversible-on-screen methods (DrawReversibleFrame…)
-/// draw nothing: there is no screen DC to XOR into (decision 118).
+/// NetForms), with the signatures of WinForms.
 /// </summary>
 public static partial class ControlPaint
 {
@@ -226,9 +225,12 @@ public static partial class ControlPaint
 
     // --- borders --------------------------------------------------------------------------------------------
 
-    public static void DrawBorder3D(Graphics graphics, Rectangle rectangle) => DrawBorder3D(graphics, rectangle, Border3DStyle.Etched, Border3DSide.All);
+    // Border3DSide.All also specifies Middle, which would erase the control's content.
+    private const Border3DSide BorderEdges = Border3DSide.All & ~Border3DSide.Middle;
 
-    public static void DrawBorder3D(Graphics graphics, Rectangle rectangle, Border3DStyle style) => DrawBorder3D(graphics, rectangle, style, Border3DSide.All);
+    public static void DrawBorder3D(Graphics graphics, Rectangle rectangle) => DrawBorder3D(graphics, rectangle, Border3DStyle.Etched, BorderEdges);
+
+    public static void DrawBorder3D(Graphics graphics, Rectangle rectangle, Border3DStyle style) => DrawBorder3D(graphics, rectangle, style, BorderEdges);
 
     public static void DrawBorder3D(Graphics graphics, int x, int y, int width, int height) => DrawBorder3D(graphics, new Rectangle(x, y, width, height));
 
@@ -398,11 +400,4 @@ public static partial class ControlPaint
         TextRenderer.DrawText(dc, s, font, shifted, LightLight(color), format);
         TextRenderer.DrawText(dc, s, font, layoutRectangle, Dark(color), format);
     }
-
-    /// <summary>XOR drawing on the screen, outside any window: there is no screen DC in NetForms (decision 118), so nothing is drawn.</summary>
-    public static void DrawReversibleFrame(Rectangle rectangle, Color backColor, FrameStyle style) { }
-
-    public static void DrawReversibleLine(Point start, Point end, Color backColor) { }
-
-    public static void FillReversibleRectangle(Rectangle rectangle, Color backColor) { }
 }

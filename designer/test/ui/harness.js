@@ -57,7 +57,8 @@ window.acquireVsCodeApi = () => ({
 <body><div id="app"><div id="toolbar"></div><div id="main"><aside id="toolbox"></aside>
 <section id="workspace"><div id="stage"></div><div id="tray"></div></section><aside id="inspector"></aside></div>
 <div id="status"></div></div>
-<script src="/media/geometry.js"></script><script src="/media/designer.js"></script></body></html>`;
+<script src="/media/geometry.js"></script>
+<script src="/media/interaction.js"></script><script src="/media/designer.js"></script></body></html>`;
 
 /**
  * Starts the stand-in on a free port for one designer file; resolves to { url, close, host, log }.
@@ -128,7 +129,7 @@ function start(designerFile, options = {}) {
 				return;
 			}
 			res.writeHead(200, { 'Content-Type': 'text/html' });
-			res.end(page);
+			res.end(page.replace('<html>', '<html lang="' + (options.lang || 'en') + '">'));
 		} catch (err) {
 			res.writeHead(500);
 			res.end(String(err));

@@ -41,8 +41,22 @@ public sealed class DesignerEditException : Exception
 /// </remarks>
 public sealed partial class DesignSurface : IDisposable
 {
-    /// <summary>The two files at one step; <paramref name="Epoch"/> is the <see cref="_companionEpoch"/> the code-behind was taken at.</summary>
-    private sealed record Snapshot(string Source, string? Companion, int Epoch, string? Resx = null);
+    /// <summary>One editing step touches at most one language in addition to the form files.</summary>
+    private sealed record Snapshot(string Source, string? Companion, int Epoch, string? Resx, string Language, string? Translation);
+
+    private Snapshot Capture(string language) =>
+        new(Source, CompanionSource, _companionEpoch, ResxSource, language, _translations.GetValueOrDefault(language));
+
+    private void Restore(Snapshot snapshot)
+    {
+        Source = snapshot.Source;
+        ResxSource = snapshot.Resx;
+        Language = snapshot.Language;
+        if (Language.Length != 0) _translations[Language] = snapshot.Translation;
+        // Never put back a version of the code-behind edited outside the designer.
+        if (snapshot.Epoch == _companionEpoch) CompanionSource = snapshot.Companion;
+        Reload();
+    }
 
     /// <summary>
     /// The two files as they were on disk when last read or written. Anything else found there was written by
@@ -75,7 +89,7 @@ public sealed partial class DesignSurface : IDisposable
         FilePath = path;
         CompanionPath = companionPath;
         ResxPath = path != null ? ResxResources.ResxPathOf(path) : null;
-        ResxSource = ResxPath != null ? ReadIfExists(ResxPath) : null;
+        ResxSource = ResxPath != null ? ReadResourceFile(ResxPath) : null;
         if (path != null)
         {
             _diskSource = source;
@@ -109,7 +123,7 @@ public sealed partial class DesignSurface : IDisposable
     /// <summary>The form's .resx (<c>MainForm.resx</c> beside the designer file), whether or not there is one yet.</summary>
     public string? ResxPath { get; }
 
-    /// <summary>The .resx as it stands after the last edit (pictures and icons set in the designer), or null when the form has none.</summary>
+    /// <summary>The neutral .resx after the last edit, or null when the form has none.</summary>
     public string? ResxSource { get; private set; }
 
     /// <summary>The designer file as it stands after the last edit.</summary>
@@ -138,28 +152,49 @@ public sealed partial class DesignSurface : IDisposable
     {
         ArgumentNullException.ThrowIfNull(ops);
         SyncWithDisk();
-        var before = new Snapshot(Source, CompanionSource, _companionEpoch, ResxSource);
+        var edits = ops.ToList();
+        if (edits.Count == 1 && IsLanguageChange(edits[0]))
+        {
+            SelectLanguage(edits[0].Op == "resetProp" ? null : edits[0].Value);
+            return;
+        }
+        var before = Capture(Language);
         try
         {
-            foreach (var op in ops) ApplyOne(op);
-            try { Source = _writer.Write(Model, Source); }
+            try
+            {
+                // A translation or a position change often only affects the resource file.
+                // Compare like-for-like so such edits never reformat the user's C#.
+                var canonical = Model.IsLocalizable ? _writer.Write(Model, Source) : null;
+                var resets = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var op in edits)
+                {
+                    if (Language.Length != 0 && IsTranslationReset(op, resets)) continue;
+                    ApplyOne(op);
+                }
+                var generated = _writer.Write(Model, Source);
+                if (Language.Length != 0)
+                {
+                    if (generated != canonical || CompanionSource != before.Companion) throw DefaultLanguageRequired();
+                    UpdateTranslation(resets);
+                }
+                else
+                {
+                    if (generated != canonical) Source = generated;
+                    ResxSource = _writer.UpdateResources(ResxSource, before.Source, Source);
+                }
+            }
             catch (NotSupportedException ex) { throw new DesignerEditException(ex.Message, ex); }
-            // The .resx follows the code: what it now gets from it is written, what it no longer asks for goes.
-            var gone = ResxWriter.ReferencedNames(before.Source);
-            gone.ExceptWith(ResxWriter.ReferencedNames(Source));
-            ResxSource = ResxWriter.Update(ResxSource, _writer.Resources, gone);
             Reload();
         }
         catch
         {
             _pasted = null;
-            Source = before.Source;
-            CompanionSource = before.Companion;
-            ResxSource = before.Resx;
-            Reload();
+            _lastHandler = null;
+            Restore(before);
             throw;
         }
-        if (Source != before.Source || CompanionSource != before.Companion || ResxSource != before.Resx)
+        if (Capture(Language) != before)
         {
             _undo.Add(before);
             _redo.Clear();
@@ -175,14 +210,10 @@ public sealed partial class DesignSurface : IDisposable
     {
         SyncWithDisk();
         if (from.Count == 0) return false;
-        to.Add(new Snapshot(Source, CompanionSource, _companionEpoch, ResxSource));
         var target = from[^1];
+        to.Add(Capture(target.Language));
         from.RemoveAt(from.Count - 1);
-        Source = target.Source;
-        ResxSource = target.Resx;
-        // The code-behind is the user's: history only puts back a version of it no one has edited since.
-        if (target.Epoch == _companionEpoch) CompanionSource = target.Companion;
-        Reload();
+        Restore(target);
         Changed();
         return true;
     }
@@ -206,27 +237,32 @@ public sealed partial class DesignSurface : IDisposable
         if (FilePath == null) return false;
         var source = ReadIfExists(FilePath);
         var companion = CompanionPath != null ? ReadIfExists(CompanionPath) : null;
-        var resx = ResxPath != null ? ReadIfExists(ResxPath) : null;
+        var resx = ResxPath != null ? ReadResourceFile(ResxPath) : null;
         bool sourceChanged = source != null && source != _diskSource;
         bool companionChanged = companion != null && companion != _diskCompanion;
-        bool resxChanged = resx != null && resx != _diskResx;
-        if (!sourceChanged && !companionChanged && !resxChanged) return false;
+        bool resxChanged = resx != _diskResx;
+        var translations = ExternalTranslations();
+        if (!sourceChanged && !companionChanged && !resxChanged && translations.Count == 0) return false;
 
         var (oldSource, oldCompanion, oldResx) = (Source, CompanionSource, ResxSource);
         if (sourceChanged) Source = source!;
         if (companionChanged) CompanionSource = companion;
         if (resxChanged) ResxSource = resx;
+        var oldTranslations = translations.Keys.ToDictionary(k => k, k => _translations[k]);
+        foreach (var (language, text) in translations) _translations[language] = text;
         try { Reload(); }
         catch
         {
             (Source, CompanionSource, ResxSource) = (oldSource, oldCompanion, oldResx);
+            foreach (var (language, text) in oldTranslations) _translations[language] = text;
             throw;
         }
-        if (sourceChanged || resxChanged)
+        if (sourceChanged || resxChanged || translations.Count != 0)
         {
             // The history is made of the old files: it starts over.
             if (sourceChanged) _diskSource = source;
             if (resxChanged) _diskResx = resx;
+            foreach (var (language, text) in translations) _diskTranslations[language] = text;
             _undo.Clear();
             _redo.Clear();
         }
@@ -262,12 +298,7 @@ public sealed partial class DesignSurface : IDisposable
             WriteKeepingBom(CompanionPath, CompanionSource);
             _diskCompanion = CompanionSource;
         }
-        if (ResxPath != null && ResxSource != null && ResxSource != _diskResx)
-        {
-            // A new .resx starts with a byte-order mark, as VS writes it.
-            WriteKeepingBom(ResxPath, ResxSource, bomIfNew: true);
-            _diskResx = ResxSource;
-        }
+        SaveResources();
         IsDirty = false;
     }
 
@@ -285,10 +316,10 @@ public sealed partial class DesignSurface : IDisposable
 
     private void Reload()
     {
-        var old = _model?.Root.Instance as IDisposable;
-        _model = _reader.Read(Source, CompanionSource != null ? new[] { CompanionSource } : Array.Empty<string>(), FilePath, ResxSource);
-        PrepareForDesign();
-        old?.Dispose();
+        var old = _model;
+        _model = _reader.Read(Source, CompanionSource != null ? new[] { CompanionSource } : Array.Empty<string>(), FilePath, EffectiveResources());
+        try { PrepareForDesign(); }
+        finally { DisposeModel(old); }
     }
 
     /// <summary>
@@ -298,6 +329,9 @@ public sealed partial class DesignSurface : IDisposable
     /// </summary>
     private void PrepareForDesign()
     {
+        // Inline controls need a stable selection ID on the very first render. Use the same
+        // names as the writer without changing the source or making the document dirty.
+        Model.NameInlineComponents();
         foreach (var c in Model.Components.Prepend(Model.Root))
             // Also one the file put into components (new ToolTip(this.components)): that container's site has no
             // name and no services, so "ToolTip on toolTip1" would not be listed.
@@ -306,7 +340,16 @@ public sealed partial class DesignSurface : IDisposable
         foreach (var c in Model.Components)
         {
             if (c.Instance is DataGridView grid) PrepareGridForDesign(c, grid);
-            if (c.Instance is not Control control || !IsShadowable(control)) continue;
+            // An item inside a closed drop-down has Visible == false even when the item
+            // itself is available. Keep hidden items selectable on the design surface.
+            if (c.Instance is ToolStripItem { Available: false } item)
+            {
+                c.SetShadowProperty("Visible", false);
+                item.Available = true;
+            }
+            // Tray dialogs are separate top-level forms. Setting their Visible property
+            // would create a window, activate the first editor and start its caret timer.
+            if (c.Instance is not Control control || control is Form || !IsShadowable(control)) continue;
             if (!control.VisibleOwn)
             {
                 c.SetShadowProperty("Visible", false);
@@ -324,6 +367,7 @@ public sealed partial class DesignSurface : IDisposable
             Root.Enabled = true;
         }
         Settle(Root);
+        Model.CaptureLocalizedValues();
     }
 
     /// <summary>Tab pages and drop-downs are shown and hidden by their owners; they are not shadowed.</summary>
@@ -463,11 +507,37 @@ public sealed partial class DesignSurface : IDisposable
         pd.Attributes[typeof(ExtenderProvidedPropertyAttribute)] is ExtenderProvidedPropertyAttribute { Provider: TableLayoutPanel };
 
     private static bool IsShadowed(object target, PropertyDescriptor pd, bool isRoot) =>
+        target is ToolStripItem && pd.Name == "Visible" ||
         pd.Name is "Visible" or "Enabled" && target is Control control && IsShadowable(control) && !(isRoot && pd.Name == "Visible");
+
+    // Current Windows metadata hides the collections of the retired controls. They are
+    // usable in NetForms and must remain editable when opening a legacy form.
+    private bool ClassicEditorProperty(object target, string name) => target switch
+    {
+        Form when name == "Menu" => Model.Components.Any(c => c.Instance is MainMenu),
+        Control when name == "ContextMenu" => Model.Components.Any(c => c.Instance is ContextMenu),
+        Menu => name == "MenuItems",
+        ToolBar => name is "Buttons" or "Appearance" or "TextAlign" or "BorderStyle",
+        ToolBarButton => name is "Style" or "DropDownMenu",
+        StatusBar => name == "Panels",
+        StatusBarPanel => name is "Style" or "AutoSize" or "BorderStyle",
+        DataGrid => name is "TableStyles" or "GridLineStyle" or "ParentRowsLabelStyle",
+        DataGridTableStyle => name is "GridColumnStyles" or "GridLineStyle",
+        _ => false
+    };
+
+    private static bool OwnerControlsVisibility(object target, DesignerComponent? component) =>
+        component?.IsRoot == true || target is Form or TabPage or ToolStripDropDown;
 
     private void SetProperty(object target, string name, string? value)
     {
         var component = Model.FindByInstance(target);
+        if (component?.IsRoot == true && name == "Localizable")
+        {
+            if (!bool.TryParse(value, out bool enabled)) throw new DesignerEditException("Localizable expects True or False.");
+            Model.SetLocalizable(enabled);
+            return;
+        }
         if (name == "Name" && component != null)
         {
             if (component.IsRoot) throw new DesignerEditException("The form is named by its class; rename the class instead.");
@@ -476,7 +546,7 @@ public sealed partial class DesignSurface : IDisposable
             catch (ArgumentException ex) { throw new DesignerEditException(ex.Message, ex); }
             if (oldName != null && oldName != component.Name) RenameInCode(component, oldName, component.Name!);
             // A grid column's own Name (Columns["..."]) is its name in the code, as VS keeps the two together.
-            if (target is DataGridViewColumn gridColumn && (string.IsNullOrEmpty(gridColumn.Name) || gridColumn.Name == oldName)) gridColumn.Name = component.Name;
+            if (target is DataGridViewColumn gridColumn && (string.IsNullOrEmpty(gridColumn.Name) || gridColumn.Name == oldName)) gridColumn.Name = component.Name!;
             return;
         }
 
@@ -499,6 +569,8 @@ public sealed partial class DesignSurface : IDisposable
 
         var pd = FindProperty(target, name)
             ?? throw new DesignerEditException($"'{target.GetType().Name}' has no property '{name}'.");
+        if (name == "Visible" && OwnerControlsVisibility(target, component))
+            throw new DesignerEditException("The owner controls the visibility of this component.");
         if (component != null && IsShadowed(target, pd, component.IsRoot))
         {
             if (!bool.TryParse(value, out var flag)) throw new DesignerEditException($"'{value}' is not a valid value for {name}.");
@@ -547,6 +619,11 @@ public sealed partial class DesignSurface : IDisposable
 
     private void ResetProperty(object target, string name)
     {
+        if (name == "Localizable" && ReferenceEquals(Root, target))
+        {
+            Model.SetLocalizable(false);
+            return;
+        }
         if (IsBindingProperty(name, out var bound))
         {
             SetBinding(target, bound, null);
@@ -586,8 +663,15 @@ public sealed partial class DesignSurface : IDisposable
                 SetListViewItems(items, values);
                 return;
             case IList list when !list.IsReadOnly:
+                int selected = target is ListControl control && name == "Items" ? control.SelectedIndex : -1;
+                string? previous = selected >= 0 && selected < list.Count ? list[selected] as string : null;
                 list.Clear();
                 foreach (var v in values) list.Add(v);
+                if (selected >= 0 && target is ListControl owner)
+                {
+                    int match = previous == null ? -1 : list.IndexOf(previous);
+                    owner.SelectedIndex = match >= 0 ? match : selected < list.Count ? selected : -1;
+                }
                 return;
             default:
                 throw new DesignerEditException($"{name} is not an editable list.");
@@ -635,6 +719,11 @@ public sealed partial class DesignSurface : IDisposable
         ToolStripItemCollection => typeof(ToolStripItem),
         ListView.ColumnHeaderCollection => typeof(ColumnHeader),
         DataGridViewColumnCollection => typeof(DataGridViewColumn),
+        GridTableStylesCollection => typeof(DataGridTableStyle),
+        GridColumnStylesCollection => typeof(DataGridColumnStyle),
+        ToolBar.ToolBarButtonCollection => typeof(ToolBarButton),
+        StatusBar.StatusBarPanelCollection => typeof(StatusBarPanel),
+        Menu.MenuItemCollection => typeof(MenuItem),
         _ => null,
     };
 
@@ -645,6 +734,11 @@ public sealed partial class DesignSurface : IDisposable
         ToolStripItem i => i.Text ?? "",
         ColumnHeader h => h.Text ?? "",
         DataGridViewColumn c => c.HeaderText ?? "",
+        DataGridTableStyle table => table.MappingName,
+        DataGridColumnStyle column => column.HeaderText,
+        ToolBarButton button => button.Text,
+        StatusBarPanel panel => panel.Text,
+        MenuItem menu => menu.Text,
         Control c => c.Text ?? "",
         _ => item.ToString() ?? "",
     };
@@ -657,6 +751,11 @@ public sealed partial class DesignSurface : IDisposable
             case ToolStripItem i: i.Text = text; break;
             case ColumnHeader h: h.Text = text; break;
             case DataGridViewColumn c: c.HeaderText = text; break;
+            case DataGridTableStyle table: table.MappingName = text; break;
+            case DataGridColumnStyle column: column.HeaderText = text; break;
+            case ToolBarButton button: button.Text = text; break;
+            case StatusBarPanel panel: panel.Text = text; break;
+            case MenuItem menu: menu.Text = text; break;
             case Control c: c.Text = text; break;
         }
     }
@@ -674,6 +773,11 @@ public sealed partial class DesignSurface : IDisposable
         },
         ListView.ColumnHeaderCollection => typeof(ColumnHeader),
         DataGridViewColumnCollection => typeof(DataGridViewTextBoxColumn),
+        GridTableStylesCollection => typeof(DataGridTableStyle),
+        GridColumnStylesCollection => typeof(DataGridTextBoxColumn),
+        ToolBar.ToolBarButtonCollection => typeof(ToolBarButton),
+        StatusBar.StatusBarPanelCollection => typeof(StatusBarPanel),
+        Menu.MenuItemCollection => typeof(MenuItem),
         _ => throw new DesignerEditException("The designer cannot add elements to this collection."),
     };
 
@@ -684,6 +788,7 @@ public sealed partial class DesignSurface : IDisposable
     /// </summary>
     internal static Type[] NewItemTypes(object owner) => owner switch
     {
+        DataGridTableStyle => new[] { typeof(DataGridTextBoxColumn), typeof(DataGridBoolColumn) },
         MenuStrip => new[] { typeof(ToolStripMenuItem), typeof(ToolStripComboBox), typeof(ToolStripTextBox) },
         ToolStripDropDown or ToolStripDropDownItem => new[] { typeof(ToolStripMenuItem), typeof(ToolStripComboBox), typeof(ToolStripSeparator), typeof(ToolStripTextBox) },
         StatusStrip => new[] { typeof(ToolStripStatusLabel), typeof(ToolStripProgressBar), typeof(ToolStripDropDownButton), typeof(ToolStripSplitButton) },
@@ -879,6 +984,8 @@ public sealed partial class DesignSurface : IDisposable
         try { instance = (IComponent)Activator.CreateInstance(type)!; }
         catch (Exception ex) { throw new DesignerEditException($"Creating a {type.Name} failed: {Unwrap(ex).Message}", ex); }
 
+        if (instance is WebBrowser browser) browser.IsPreview = true;
+        if (instance is AxHost activeX) activeX.IsPreview = true;
         DesignerComponent component;
         try { component = Model.AddComponent(instance, string.IsNullOrEmpty(op.Id) ? null : op.Id); }
         catch (ArgumentException ex) { throw new DesignerEditException(ex.Message, ex); }
@@ -937,6 +1044,21 @@ public sealed partial class DesignSurface : IDisposable
                     case ToolStripDropDownItem owner: owner.DropDownItems.Add(item); break;
                     default: throw new DesignerEditException("A tool strip item goes into a ToolStrip, a MenuStrip, a StatusStrip or a menu item.");
                 }
+                break;
+            case ToolBarButton button:
+                (parent as ToolBar ?? throw new DesignerEditException("Select a ToolBar for this button.")).Buttons.Add(button);
+                break;
+            case StatusBarPanel statusPanel:
+                (parent as StatusBar ?? throw new DesignerEditException("Select a StatusBar for this panel.")).Panels.Add(statusPanel);
+                break;
+            case MenuItem menuItem:
+                (parent as Menu ?? throw new DesignerEditException("Select a menu for this item.")).MenuItems.Add(menuItem);
+                break;
+            case DataGridTableStyle tableStyle:
+                (parent as DataGrid ?? throw new DesignerEditException("Select a DataGrid for this table style.")).TableStyles.Add(tableStyle);
+                break;
+            case DataGridColumnStyle columnStyle:
+                (parent as DataGridTableStyle ?? throw new DesignerEditException("Select a DataGridTableStyle for this column.")).GridColumnStyles.Add(columnStyle);
                 break;
             case ColumnHeader header:
                 (parent as ListView ?? throw new DesignerEditException("A ColumnHeader goes into a ListView.")).Columns.Add(header);
@@ -999,8 +1121,8 @@ public sealed partial class DesignSurface : IDisposable
                 navigator.AddStandardItems();
                 foreach (ToolStripItem item in navigator.Items)
                 {
-                    var itemComponent = Model.AddComponent(item, Model.Find(item.Name) == null ? item.Name : null);
-                    item.Name = itemComponent.Name;
+                    string? itemName = item.Name;
+                    Model.AddComponent(item, !string.IsNullOrEmpty(itemName) && Model.Find(itemName) == null ? itemName : null);
                 }
                 break;
             case MenuStrip menu when Root is Form form && form.MainMenuStrip == null:
@@ -1022,6 +1144,11 @@ public sealed partial class DesignSurface : IDisposable
         {
             case Control control: control.Parent?.Controls.Remove(control); break;
             case ToolStripItem item: item.Owner?.Items.Remove(item); break;
+            case ToolBarButton button: button.Parent?.Buttons.Remove(button); break;
+            case StatusBarPanel panel: panel.Parent?.Panels.Remove(panel); break;
+            case MenuItem menu: menu.Parent?.MenuItems.Remove(menu); break;
+            case DataGridTableStyle table: table.DataGrid?.TableStyles.Remove(table); break;
+            case DataGridColumnStyle style: style.DataGridTableStyle?.GridColumnStyles.Remove(style); break;
             case ColumnHeader header: header.ListView?.Columns.Remove(header); break;
             case DataGridViewColumn column: column.DataGridView?.Columns.Remove(column); break;
         }
@@ -1057,6 +1184,16 @@ public sealed partial class DesignSurface : IDisposable
             foreach (ColumnHeader header in list.Columns) Collect(header, into);
         if (target is DataGridView grid)
             foreach (DataGridViewColumn column in grid.Columns) Collect(column, into);
+        if (target is ToolBar tools)
+            foreach (ToolBarButton button in tools.Buttons) Collect(button, into);
+        if (target is StatusBar status)
+            foreach (StatusBarPanel panel in status.Panels) Collect(panel, into);
+        if (target is Menu classicMenu)
+            foreach (MenuItem item in classicMenu.MenuItems) Collect(item, into);
+        if (target is DataGrid classicGrid)
+            foreach (DataGridTableStyle table in classicGrid.TableStyles) Collect(table, into);
+        if (target is DataGridTableStyle style)
+            foreach (DataGridColumnStyle column in style.GridColumnStyles) Collect(column, into);
     }
 
     private void SetParent(object target, object parent, DesignerOp op)
@@ -1151,6 +1288,8 @@ public sealed partial class DesignSurface : IDisposable
         var view = new DesignerView
         {
             ClassName = Model.ClassName,
+            Language = Model.IsLocalizable ? Language : null,
+            Languages = Model.IsLocalizable ? s_languages.Value : null,
             RootType = Model.RootType.FullName ?? Model.RootType.Name,
             Text = Root.Text,
             Width = size.Width,
@@ -1179,6 +1318,7 @@ public sealed partial class DesignSurface : IDisposable
             if (c.Name == null || c.Instance is not IComponent) continue;
             // A form among the components (a PrintPreviewDialog) is a tray component, as in VS.
             bool onSurface = c.Instance is Control and not ToolStripDropDown and not Form || c.Instance is ToolStripItem or ColumnHeader or DataGridViewColumn;
+            if (c.Instance is ToolBarButton or StatusBarPanel) onSurface = view.Items.Any(item => item.Id == c.Name);
             if (!onSurface) view.Tray.Add(new DesignerTrayItem { Id = c.Name, Type = c.Type.FullName ?? c.Type.Name });
         }
         return view;
@@ -1316,11 +1456,13 @@ public sealed partial class DesignSurface : IDisposable
         var target = Resolve(id);
         var component = Model.FindByInstance(target);
         var rows = new List<DesignerPropertyRow>();
-        if (component is { IsRoot: false } && target is Control or ToolStripItem or DataGridViewColumn or ColumnHeader)
+        if (component is { IsRoot: false } && target is Control or ToolStripItem or DataGridViewColumn or ColumnHeader
+            or ToolBarButton or StatusBarPanel or Menu or DataGridTableStyle or DataGridColumnStyle)
             rows.Add(new DesignerPropertyRow { Name = "Name", Category = "Design", Description = "Indicates the name used in code to identify the object.", Type = "String", Value = component.Name, Editor = "text", Modified = true });
 
-        foreach (PropertyDescriptor pd in TypeDescriptor.GetProperties(target, new Attribute[] { BrowsableAttribute.Yes }))
+        foreach (PropertyDescriptor pd in TypeDescriptor.GetProperties(target))
         {
+            if (!pd.IsBrowsable && !ClassicEditorProperty(target, pd.Name)) continue;
             if (pd.Name == "Name" || HiddenExtender(pd)) continue;
             bool extender = DesignerCodeWriter.IsExtenderProperty(pd);
             object? value;
@@ -1336,9 +1478,16 @@ public sealed partial class DesignSurface : IDisposable
                 ReadOnly = pd.IsReadOnly,
             };
 
-            // Visible/Enabled show the design-time value; the root's Visible too - the form is
-            // never shown as a window in the designer, and VS shows it as True.
-            if (component != null && (IsShadowed(target, pd, component.IsRoot) || component.IsRoot && pd.Name == "Visible"))
+            // Never open a window or change the active tab from the property inspector.
+            if (pd.Name == "Visible" && OwnerControlsVisibility(target, component))
+            {
+                row.ReadOnly = true;
+                row.Editor = "readonly";
+                row.Value = (component?.IsRoot == true || value is true).ToString();
+                rows.Add(row);
+                continue;
+            }
+            if (component != null && IsShadowed(target, pd, component.IsRoot))
             {
                 bool shadow = !component.ShadowProperties.TryGetValue(pd.Name, out var s) || s is not false;
                 row.Value = shadow ? "True" : "False";
@@ -1350,6 +1499,12 @@ public sealed partial class DesignSurface : IDisposable
 
             try { row.Modified = pd.ShouldSerializeValue(target); } catch (Exception) { }
             var type = Nullable.GetUnderlyingType(pd.PropertyType) ?? pd.PropertyType;
+            if (!pd.IsReadOnly && type == typeof(Cursor) && value is Cursor cursor)
+            {
+                CursorRow(row, cursor);
+                rows.Add(row);
+                continue;
+            }
             if (!pd.IsReadOnly && IsImageProperty(type))
             {
                 ImageRow(row, value);
@@ -1362,6 +1517,11 @@ public sealed partial class DesignSurface : IDisposable
                 rows.Add(row);
                 continue;
             }
+            if (ImageChoiceRow(row, target, pd, value))
+            {
+                rows.Add(row);
+                continue;
+            }
             if (IsDataSourceProperty(pd))
             {
                 DataSourceRow(row, target, value);
@@ -1371,7 +1531,8 @@ public sealed partial class DesignSurface : IDisposable
                 row.Editor = "component";
                 row.Value = value == null ? "" : Model.FindByInstance(value)?.Name ?? "";
                 row.Options = new List<string> { "" };
-                row.Options.AddRange(Model.Components.Where(c => c.Name != null && type.IsInstanceOfType(c.Instance) && !ReferenceEquals(c.Instance, target)).Select(c => c.Name!));
+                var referenceType = target is ToolBarButton && pd.Name == "DropDownMenu" ? typeof(ContextMenu) : type;
+                row.Options.AddRange(Model.Components.Where(c => c.Name != null && referenceType.IsInstanceOfType(c.Instance) && !ReferenceEquals(c.Instance, target)).Select(c => c.Name!));
             }
             else if (value is IList list && type != typeof(string))
             {
@@ -1384,7 +1545,7 @@ public sealed partial class DesignSurface : IDisposable
                 }
                 if (row.ItemsFormat == "components")
                     row.ItemIds = list.Cast<object>().Select((o, i) => Model.FindByInstance(o)?.Name ?? "#" + i).ToList();
-                if (list is ToolStripItemCollection)
+                if (list is ToolStripItemCollection or GridColumnStylesCollection)
                 {
                     row.ItemTypes = list.Cast<object>().Select(o => o.GetType().Name).ToList();
                     row.NewTypes = NewItemTypes(target).Select(t => t.Name).ToList();
@@ -1408,6 +1569,7 @@ public sealed partial class DesignSurface : IDisposable
                 row.Value = Text(pd, value);
                 row.Editor = pd.IsReadOnly ? "readonly"
                     : type == typeof(bool) ? "bool"
+                    : type == typeof(Keys) ? "shortcut"
                     : type.IsEnum ? (type.IsDefined(typeof(FlagsAttribute), false) ? "flags" : "enum")
                     : type == typeof(Color) ? "color"
                     : type == typeof(Font) ? "font"
@@ -1415,9 +1577,9 @@ public sealed partial class DesignSurface : IDisposable
                     : "text";
                 if (type == typeof(Color)) ColorOptions(row);
                 else if (type == typeof(Font)) row.Options = FontFamilies();
-                else if (type.IsEnum) row.Options = Enum.GetNames(type).ToList();
+                else if (type.IsEnum && type != typeof(Keys)) row.Options = Enum.GetNames(type).ToList();
                 else if (type == typeof(string) && pd.Name is "DisplayMember" or "ValueMember" or "DataMember" or "DataPropertyName") MemberOptions(row, target, pd.Name);
-                else if (!pd.IsReadOnly && type != typeof(bool) && pd.Converter.GetStandardValuesSupported())
+                else if (!pd.IsReadOnly && type != typeof(bool) && pd.Converter is not ImageKeyConverter && pd.Converter.GetStandardValuesSupported())
                 {
                     var standard = pd.Converter.GetStandardValues();
                     if (standard != null && standard.Count < 200)
@@ -1432,6 +1594,7 @@ public sealed partial class DesignSurface : IDisposable
         if (component is { IsRoot: false } || target is TableLayoutPanel) TableRows(target, rows);
         if (target is DataGridViewColumn { DataGridView: not null } column) rows.Add(ColumnTypeRow(column));
         BindingRows(target, rows);
+        LanguageRows(target, rows);
         return rows.OrderBy(r => r.Category, StringComparer.Ordinal).ThenBy(r => r.Name, StringComparer.Ordinal).ToList();
     }
 
@@ -1503,5 +1666,22 @@ public sealed partial class DesignSurface : IDisposable
         return rows.OrderBy(r => r.Category, StringComparer.Ordinal).ThenBy(r => r.Name, StringComparer.Ordinal).ToList();
     }
 
-    public void Dispose() => (_model?.Root.Instance as IDisposable)?.Dispose();
+    private static void DisposeModel(DesignerModel? model)
+    {
+        if (model == null) return;
+        (model.Root.Instance as IDisposable)?.Dispose();
+        // The root owns the control tree. The component tray is outside that tree.
+        foreach (var component in model.Components.Reverse())
+        {
+            if (component.Instance is Control { IsDisposed: true } or ToolStripItem or ColumnHeader or DataGridViewColumn) continue;
+            if (component.Instance is IComponent disposable) disposable.Dispose();
+        }
+    }
+
+    public void Dispose()
+    {
+        var old = _model;
+        _model = null;
+        DisposeModel(old);
+    }
 }

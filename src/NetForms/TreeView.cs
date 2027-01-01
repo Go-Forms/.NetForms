@@ -12,6 +12,7 @@ namespace System.Windows.Forms;
 /// </summary>
 [DefaultProperty(nameof(Nodes))]
 [DefaultEvent(nameof(AfterSelect))]
+[Docking(DockingBehavior.Ask)]
 public class TreeView : Control
 {
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
@@ -247,7 +248,11 @@ public class TreeView : Control
     [Category("Behavior")]
     [Description("The ImageList control from which node images are taken.")]
     [DefaultValue(null)]
-    public ImageList? ImageList { get; set; }
+    public ImageList? ImageList
+    {
+        get => _imageList;
+        set => SetImageList(ref _imageList, value);
+    }
 
     [Category("Behavior")]
     [Description("The ImageList control used by the TreeView for custom states.")]
@@ -255,39 +260,86 @@ public class TreeView : Control
     public ImageList? StateImageList
     {
         get => _stateImageList;
-        set
-        {
-            if (_stateImageList == value) return;
-            _stateImageList = value;
-            InvalidateLayout();
-        }
+        set => SetImageList(ref _stateImageList, value);
     }
 
-    private ImageList? _stateImageList;
+    private ImageList? _imageList, _stateImageList;
+
+    private void SetImageList(ref ImageList? slot, ImageList? value)
+    {
+        if (ReferenceEquals(slot, value)) return;
+        if (slot != null)
+        {
+            slot.RecreateHandle -= ImagesChanged;
+            slot.Disposed -= ImagesDisposed;
+        }
+        slot = value;
+        if (value != null)
+        {
+            value.RecreateHandle += ImagesChanged;
+            value.Disposed += ImagesDisposed;
+        }
+        if (!Disposing) InvalidateLayout();
+    }
+
+    private void ImagesChanged(object? sender, EventArgs e) => InvalidateLayout();
+
+    private void ImagesDisposed(object? sender, EventArgs e)
+    {
+        if (sender == _imageList) ImageList = null;
+        if (sender == _stateImageList) StateImageList = null;
+    }
+
+    private TreeImage _normalImage = new(0);
+    private TreeImage _selectedImage = new(0);
 
     [Category("Behavior")]
     [Description("The default image index for nodes.")]
     [DefaultValue(-1)]
     [Localizable(true)]
-    public int ImageIndex { get; set; } = -1;
+    [RelatedImageList("ImageList")]
+    [TypeConverter(typeof(NoneExcludedImageIndexConverter))]
+    public int ImageIndex
+    {
+        get => _normalImage.DefaultIndex(ImageList);
+        set { _normalImage.SetIndex(value, tree: true); Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The default image key for nodes.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string ImageKey { get; set; } = string.Empty;
+    [RelatedImageList("ImageList")]
+    [TypeConverter(typeof(ImageKeyConverter))]
+    public string ImageKey
+    {
+        get => _normalImage.Key;
+        set { _normalImage.SetKey(value, tree: true); Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The default image index for selected nodes.")]
     [DefaultValue(-1)]
     [Localizable(true)]
-    public int SelectedImageIndex { get; set; } = -1;
+    [RelatedImageList("ImageList")]
+    [TypeConverter(typeof(NoneExcludedImageIndexConverter))]
+    public int SelectedImageIndex
+    {
+        get => _selectedImage.DefaultIndex(ImageList);
+        set { _selectedImage.SetIndex(value, tree: true); Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The default image for selected nodes.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string SelectedImageKey { get; set; } = string.Empty;
+    [RelatedImageList("ImageList")]
+    [TypeConverter(typeof(ImageKeyConverter))]
+    public string SelectedImageKey
+    {
+        get => _selectedImage.Key;
+        set { _selectedImage.SetKey(value, tree: true); Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("Indicates whether nodes are sorted.")]
@@ -686,7 +738,7 @@ public class TreeView : Control
         return row >= 0 && row < _rows.Count ? _rows[row] : null;
     }
 
-    public TreeViewHitTestInfo HitTest(Point pt) => HitTest(pt.X, pt.Y);
+    public new TreeViewHitTestInfo HitTest(Point pt) => HitTest(pt.X, pt.Y);
 
     public TreeViewHitTestInfo HitTest(int x, int y)
     {
@@ -796,7 +848,6 @@ public class TreeView : Control
 
     internal void SetNodeChecked(TreeNode node, bool value, TreeViewAction action)
     {
-        if (node.Checked == value) return;
         var e = new TreeViewCancelEventArgs(node, false, action);
         OnBeforeCheck(e);
         if (e.Cancel) return;
@@ -1175,10 +1226,10 @@ public class TreeView : Control
 
     // --- painting ----------------------------------------------------------------------------------------
 
-    protected override void OnPaintBackground(PaintEventArgs e)
+    protected override void OnPaintBackground(PaintEventArgs pevent)
     {
         using var brush = new SolidBrush(BackColor);
-        e.Graphics.FillRectangle(brush, ClientRectangle);
+        pevent.Graphics.FillRectangle(brush, ClientRectangle);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -1298,11 +1349,13 @@ public class TreeView : Control
         int Resolve(int index, string key) => index >= 0 ? index : !string.IsNullOrEmpty(key) ? list.Images.IndexOfKey(key) : -1;
         if (selected)
         {
+            if (node.SelectedImageIndex == -2) return -1;
             int own = Resolve(node.SelectedImageIndex, node.SelectedImageKey);
             if (own >= 0) return own;
             int tree = Resolve(SelectedImageIndex, SelectedImageKey);
             if (tree >= 0 && node.ImageIndex < 0 && string.IsNullOrEmpty(node.ImageKey)) return tree;
         }
+        if (node.ImageIndex == -2) return -1;
         int image = Resolve(node.ImageIndex, node.ImageKey);
         return image >= 0 ? image : Resolve(ImageIndex, ImageKey);
     }
@@ -1349,6 +1402,7 @@ public class TreeView : Control
     {
         if (disposing)
         {
+            ImageList = StateImageList = null;
             _vscroll.Dispose();
             _hscroll.Dispose();
             _hoverTimer?.Dispose();

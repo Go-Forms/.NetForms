@@ -5,6 +5,12 @@ public static class SystemPens
 {
     private static readonly System.Collections.Generic.Dictionary<string, Pen> s_cache = new();
 
+    public static Pen FromSystemColor(Color c)
+    {
+        if (!c.IsSystemColor) throw new ArgumentException("A system color is required.");
+        return Get(c.Name, c);
+    }
+
     private static Pen Get(string name, Color color)
     {
         lock (s_cache)

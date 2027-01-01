@@ -46,13 +46,15 @@ public static class GroupBoxRenderer
     }
 
     /// <summary>The frame and caption; GroupBox paints through this too.</summary>
-    internal static void DrawFrame(Graphics g, Rectangle bounds, string? text, Font font, Color textColor, Color lineColor, TextFormatFlags flags)
+    internal static void DrawFrame(Graphics g, Rectangle bounds, string? text, Font font, Color textColor, Color lineColor, TextFormatFlags flags, bool compatible = false)
     {
         int w = bounds.Width, h = bounds.Height;
         if (w <= 0 || h <= 0) return;
         int x0 = bounds.X, y0 = bounds.Y;
         bool hasText = !string.IsNullOrEmpty(text);
-        var textSize = hasText ? TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine) : Size.Empty;
+        var textSize = !hasText ? Size.Empty : compatible
+            ? CompatibleText.Measure(text, font, Size.Empty, TextFormatFlags.SingleLine)
+            : TextRenderer.MeasureText(text, font, new Size(int.MaxValue, int.MaxValue), TextFormatFlags.SingleLine);
         int captionHeight = font.Height;
         int top = y0 + captionHeight / 2;
 
@@ -78,7 +80,7 @@ public static class GroupBoxRenderer
             var textRect = (flags & TextFormatFlags.Right) != 0
                 ? new Rectangle(x0, y0, Math.Max(0, w - CaptionX), captionHeight)
                 : new Rectangle(x0 + CaptionX, y0, Math.Max(0, w - CaptionX), captionHeight);
-            TextRenderer.DrawText(g, text, font, textRect, textColor, (flags & TextFormatFlags.Right) | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+            CompatibleText.Draw(g, text, font, textRect, textColor, (flags & TextFormatFlags.Right) | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding, compatible);
         }
     }
 }

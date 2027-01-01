@@ -14,7 +14,7 @@ public delegate void InvalidateEventHandler(object? sender, InvalidateEventArgs 
 public delegate void FormClosingEventHandler(object? sender, FormClosingEventArgs e);
 public delegate void FormClosedEventHandler(object? sender, FormClosedEventArgs e);
 
-public class PaintEventArgs : EventArgs, IDisposable
+public class PaintEventArgs : EventArgs, IDeviceContext
 {
     public PaintEventArgs(Graphics graphics, Rectangle clipRect)
     {
@@ -24,6 +24,8 @@ public class PaintEventArgs : EventArgs, IDisposable
 
     public Graphics Graphics { get; }
     public Rectangle ClipRectangle { get; }
+    IntPtr IDeviceContext.GetHdc() => Graphics.GetHdc();
+    void IDeviceContext.ReleaseHdc() => Graphics.ReleaseHdc();
 
     public void Dispose()
     {
@@ -58,14 +60,18 @@ public class KeyEventArgs : EventArgs
     public KeyEventArgs(Keys keyData) => KeyData = keyData;
 
     public Keys KeyData { get; }
-    public Keys KeyCode => KeyData & Keys.KeyCode;
+    public Keys KeyCode => Enum.IsDefined(KeyData & Keys.KeyCode) ? KeyData & Keys.KeyCode : Keys.None;
     public int KeyValue => (int)(KeyData & Keys.KeyCode);
     public Keys Modifiers => KeyData & Keys.Modifiers;
-    public bool Alt => (KeyData & Keys.Alt) == Keys.Alt;
+    public virtual bool Alt => (KeyData & Keys.Alt) == Keys.Alt;
     public bool Control => (KeyData & Keys.Control) == Keys.Control;
-    public bool Shift => (KeyData & Keys.Shift) == Keys.Shift;
+    public virtual bool Shift => (KeyData & Keys.Shift) == Keys.Shift;
     public bool Handled { get; set; }
-    public bool SuppressKeyPress { get; set; }
+    public bool SuppressKeyPress
+    {
+        get;
+        set => Handled = field = value;
+    }
 }
 
 public class KeyPressEventArgs : EventArgs
@@ -78,13 +84,17 @@ public class KeyPressEventArgs : EventArgs
 
 public sealed class LayoutEventArgs : EventArgs
 {
-    public LayoutEventArgs(Control? affectedControl, string? affectedProperty)
+    public LayoutEventArgs(IComponent? affectedComponent, string? affectedProperty)
     {
-        AffectedControl = affectedControl;
+        AffectedComponent = affectedComponent;
         AffectedProperty = affectedProperty;
     }
 
-    public Control? AffectedControl { get; }
+    public LayoutEventArgs(Control? affectedControl, string? affectedProperty)
+        : this((IComponent?)affectedControl, affectedProperty) { }
+
+    public IComponent? AffectedComponent { get; }
+    public Control? AffectedControl => AffectedComponent as Control;
     public string? AffectedProperty { get; }
 }
 

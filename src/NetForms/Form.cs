@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
+using System.Threading.Tasks;
 using NetForms.Platform;
 
 namespace System.Windows.Forms;
@@ -14,9 +15,10 @@ namespace System.Windows.Forms;
 [DefaultEvent("Load")]
 public partial class Form : ContainerControl
 {
+    protected override ImeMode DefaultImeMode => ImeMode.NoControl;
+
     private static Form? s_activeForm;
     private static MouseButtons s_pressedButtons;
-    private static Point s_lastMouseScreen;
     private static Keys s_modifiers;
 
     private IPlatformWindow? _window;
@@ -26,6 +28,8 @@ public partial class Form : ContainerControl
     private bool _windowActive;
     private bool _closing;
     private bool _modal;
+    private TaskCompletionSource<DialogResult>? _asyncDialog;
+    private bool _asyncOwnerEnabled;
     private Form? _owner;
     private Form? _modalOwner;
     private FormWindowState _windowState = FormWindowState.Normal;
@@ -53,6 +57,24 @@ public partial class Form : ContainerControl
     }
 
     protected override Size DefaultSize => new Size(300, 300);
+
+    internal Size PreferredFrameSize
+    {
+        get
+        {
+            if (FormBorderStyle == FormBorderStyle.None || !GetTopLevel()) return Size.Empty;
+            var frame = SystemInformation.FrameBorderSize;
+            int extra = FormBorderStyle == FormBorderStyle.Fixed3D ? 4 : 0;
+            int caption = ControlBox || !string.IsNullOrEmpty(Text) ? SystemInformation.CaptionHeight : 0;
+            return new Size(2 * frame.Width + extra, 2 * frame.Height + extra + caption);
+        }
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        var content = System.Windows.Forms.Layout.DefaultLayout.GetPreferredContentSize(this);
+        return ConstrainPreferredSize(content + Padding.Size + PreferredFrameSize);
+    }
 
     /// <summary>An MDI child stops being top-level: it becomes a control of its parent's client area.</summary>
     protected override bool GetTopLevel() => _topLevel && !IsMdiChild;
@@ -99,6 +121,7 @@ public partial class Form : ContainerControl
             {
                 _window.Resizable = IsSizable;
                 _window.Decorations = value != FormBorderStyle.None;
+                ApplyWindowAppearance();
             }
         }
     }
@@ -127,7 +150,11 @@ public partial class Form : ContainerControl
         set
         {
             _maximizeBox = value;
-            if (_window != null) _window.CanMaximize = value;
+            if (_window != null)
+            {
+                _window.CanMaximize = value;
+                ApplyWindowAppearance();
+            }
         }
     }
 
@@ -140,19 +167,42 @@ public partial class Form : ContainerControl
         set
         {
             _minimizeBox = value;
-            if (_window != null) _window.CanMinimize = value;
+            if (_window != null)
+            {
+                _window.CanMinimize = value;
+                ApplyWindowAppearance();
+            }
         }
     }
 
     [Category("Window Style")]
     [Description("Determines whether a form has a Control/System menu box.")]
     [DefaultValue(true)]
-    public bool ControlBox { get; set; } = true;
+    public bool ControlBox
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            ApplyWindowAppearance();
+        }
+    } = true;
 
     [Category("Window Style")]
     [Description("Indicates whether an icon is displayed in the title bar of the form.")]
     [DefaultValue(true)]
-    public bool ShowIcon { get; set; } = true;
+    public bool ShowIcon
+    {
+        get;
+        set
+        {
+            if (field == value) return;
+            field = value;
+            ApplyWindowIcon();
+            ApplyWindowAppearance();
+        }
+    } = true;
 
     [Category("Window Style")]
     [Description("Indicates whether the form always appears above all other forms that do not have this property set to true.")]
@@ -171,7 +221,6 @@ public partial class Form : ContainerControl
     [DefaultValue(false)]
     public bool KeyPreview { get; set; }
 
-    private AutoSizeMode _autoSizeMode = AutoSizeMode.GrowOnly;
 
     [Category("Layout")]
     [Description("Specifies the mode by which the user interface element automatically resizes itself.")]
@@ -179,16 +228,16 @@ public partial class Form : ContainerControl
     [Localizable(true)]
     public AutoSizeMode AutoSizeMode
     {
-        get => _autoSizeMode;
+        get => GetAutoSizeMode();
         set
         {
-            if (_autoSizeMode == value) return;
-            _autoSizeMode = value;
+            if (GetAutoSizeMode() == value) return;
+            SetAutoSizeMode(value);
             if (AutoSize) AdjustSizeToPreferred();
         }
     }
 
-    internal override AutoSizeMode AutoSizeModeCore => _autoSizeMode;
+    internal override AutoSizeMode AutoSizeModeCore => GetAutoSizeMode();
 
     [Category("Layout")]
     [Description("Determines the initial visual state of the form.")]
@@ -198,7 +247,15 @@ public partial class Form : ContainerControl
         get => _windowState;
         set
         {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(FormWindowState));
             if (_windowState == value) return;
+            if (IsMdiChild)
+            {
+                if (value == FormWindowState.Maximized) MaximizeMdiChild();
+                else if (value == FormWindowState.Minimized) MinimizeMdiChild();
+                else RestoreMdiChild();
+                return;
+            }
             _windowState = value;
             if (_window != null)
             {
@@ -222,7 +279,8 @@ public partial class Form : ContainerControl
         set
         {
             if (_owner == value) return;
-            if (value == this) throw new ArgumentException("A form cannot own itself.");
+            for (var owner = value; owner != null; owner = owner._owner)
+                if (owner == this) throw new ArgumentException("A form cannot own itself, directly or indirectly.");
             _owner?._ownedForms.Remove(this);
             _owner = value;
             value?.AddOwnedForm(this);
@@ -236,7 +294,13 @@ public partial class Form : ContainerControl
     public Icon? Icon
     {
         get => _icon;
-        set => _icon = value;
+        set
+        {
+            if (ReferenceEquals(value, _icon)) return;
+            _icon = value;
+            ApplyWindowIcon();
+            if (IsMdiChild) MdiParent?.MdiClientArea?.Invalidate();
+        }
     }
 
     internal bool ShouldSerializeIcon() => _icon != null;
@@ -270,7 +334,19 @@ public partial class Form : ContainerControl
     [Category("Window Style")]
     [Description("The opacity percentage of the control.")]
     [DefaultValue(1D)]
-    public double Opacity { get; set; } = 1.0;
+    [TypeConverter(typeof(OpacityConverter))]
+    public double Opacity
+    {
+        get;
+        set
+        {
+            double next = Math.Clamp(value, 0, 1);
+            if (next == field) return;
+            field = next;
+            if (next < 1d) AllowTransparency = true;
+            if (_window != null) _window.Opacity = double.IsNaN(next) ? 1d : next;
+        }
+    } = 1d;
 
     [Category("Behavior")]
     [Description("The value this form will return if displayed as a dialog box.")]
@@ -281,6 +357,8 @@ public partial class Form : ContainerControl
         get => _dialogResult;
         set
         {
+            if (!Enum.IsDefined(value))
+                throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DialogResult));
             _dialogResult = value;
             if (_modal && value != DialogResult.None && !_closing && _deferDialogClose == 0) Close();
         }
@@ -331,7 +409,11 @@ public partial class Form : ContainerControl
     [Description("The bounds of this form in desktop coordinates.")]
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public Rectangle DesktopBounds => new Rectangle(_windowLocation, Size);
+    public Rectangle DesktopBounds
+    {
+        get => new Rectangle(_windowLocation, Size);
+        set => SetDesktopBounds(value.X, value.Y, value.Width, value.Height);
+    }
 
     internal bool IsWindowCreated => _window != null;
 
@@ -406,25 +488,16 @@ public partial class Form : ContainerControl
 
     protected override void SetVisibleCore(bool value)
     {
+        if (value && IsDisposed) throw new ObjectDisposedException(GetType().Name);
         if (VisibleOwn == value) return;
+        if (!value && _asyncDialog != null) { Close(); return; }
 
         // An MDI child, or a form made a child control (TopLevel = false), has no window of its own:
         // showing it means appearing inside the parent.
         if (IsEmbedded)
         {
             VisibleOwn = value;
-            if (value && !_loaded)
-            {
-                _loaded = true;
-                PerformLayout();
-                OnLoad(EventArgs.Empty);
-            }
-            OnVisibleChanged(EventArgs.Empty);
-            if (value)
-            {
-                MdiParent?.ActivateMdiChild(this);
-                OnShown(EventArgs.Empty);
-            }
+            UpdateEmbeddedVisibility(EventArgs.Empty);
             Parent?.PerformLayout(this, nameof(Visible));
             Parent?.Invalidate();
             return;
@@ -432,15 +505,28 @@ public partial class Form : ContainerControl
 
         if (value)
         {
-            CreateWindowIfNeeded();
+            // An explicit Handle request can create the window before it joins OpenForms.
+            // Reapply the current mode if it changed between creation and first show.
+            if (_window == null) CreateWindowIfNeeded();
+            else
+            {
+                Application.RefreshColors();
+                ApplyWindowAppearance();
+            }
+            if (IsDisposed || _window == null) return;
             VisibleOwn = true;
+            Application.RegisterForm(this);
+            CreateControl();
+            if (IsDisposed || _window == null || !VisibleOwn) return;
             OnVisibleChanged(EventArgs.Empty);
+            if (IsDisposed || _window == null || !VisibleOwn) return;
             if (!_loaded)
             {
                 _loaded = true;
                 PerformLayout();
                 OnLoad(EventArgs.Empty);
             }
+            if (IsDisposed || _window == null || !VisibleOwn) return;
             if (_modal) _window!.ShowModal(_modalOwner?._window);
             else _window!.Show();
             InvalidateWindow(ClientRectangle);
@@ -453,13 +539,47 @@ public partial class Form : ContainerControl
         }
     }
 
+    protected override void OnParentVisibleChanged(EventArgs e)
+    {
+        if (IsEmbedded) UpdateEmbeddedVisibility(e);
+        else base.OnParentVisibleChanged(e);
+    }
+
+    // An MDI child may have been asked to show before its parent is visible.
+    // Register it just before Load. Hiding and showing it again must not repeat Load or Shown.
+    private void UpdateEmbeddedVisibility(EventArgs e)
+    {
+        if (Visible) CreateControl();
+        bool firstShow = Visible && !_loaded;
+        if (IsMdiChild)
+        {
+            if (Visible) Application.RegisterForm(this);
+            else Application.UnregisterForm(this);
+            if (firstShow && _windowState == FormWindowState.Minimized)
+                MdiParent?.LayoutMdi(MdiLayout.ArrangeIcons);
+        }
+        if (firstShow)
+        {
+            _loaded = true;
+            PerformLayout();
+            OnLoad(EventArgs.Empty);
+            if (IsDisposed || !Visible) return;
+        }
+        OnVisibleChanged(e);
+        if (IsDisposed || !Visible) return;
+        MdiParent?.ActivateMdiChild(this);
+        if (firstShow && !IsDisposed) OnShown(EventArgs.Empty);
+    }
+
     internal void CreateWindowIfNeeded()
     {
         if (_window != null) return;
         var platform = Application.Platform;
         platform.Initialize();
+        Application.RefreshColors();
         _host = new WindowHost(this);
         _window = platform.CreateWindow(_host);
+        InitializeSurfaceDpi(_window.Scaling);
         _window.Title = Text;
         _window.Resizable = IsSizable;
         _window.ShowInTaskbar = _showInTaskbar;
@@ -473,10 +593,20 @@ public partial class Form : ContainerControl
             _ => WindowStartPosition.WindowsDefault,
         };
         _window.Decorations = _borderStyle != FormBorderStyle.None;
+        if (_captureMode != ScreenCaptureMode.Allow && !_window.TrySetCaptureMode((WindowCaptureMode)_captureMode))
+        {
+            _window.Dispose();
+            _window = null;
+            _host = null;
+            throw CaptureModeNotSupported();
+        }
         _window.ShowActivated = !ShowWithoutActivation;
         _window.CanMaximize = _maximizeBox;
         _window.CanMinimize = _minimizeBox;
+        if (_icon != null) ApplyWindowIcon();
+        ApplyWindowAppearance();
         _window.TopMost = _topMost;
+        _window.Opacity = double.IsNaN(Opacity) ? 1d : Opacity;
         _window.Owner = _owner?._window;
         if (_startPosition == FormStartPosition.Manual) _window.Location = _windowLocation;
         _window.ClientSize = ClientSize;
@@ -485,9 +615,8 @@ public partial class Form : ContainerControl
             _window.State = _windowState == FormWindowState.Minimized ? PlatformWindowState.Minimized : PlatformWindowState.Maximized;
             if (_windowState == FormWindowState.Maximized) ApplyMaximizedBounds();
         }
-        Application.RegisterForm(this);
-        RaiseHandleCreatedRecursive();
-        RaiseCreateControlRecursive();
+        if (Handle != IntPtr.Zero) NotifyNativeHandleChanged(Handle);
+        EnsureControlHandle();
     }
 
     /// <summary>
@@ -514,6 +643,12 @@ public partial class Form : ContainerControl
     public void Close()
     {
         if (IsDisposed || _closing) return;
+        if (_window == null && !_loaded)
+        {
+            // Without a window or an embedded presentation there is no close message to cancel.
+            Dispose();
+            return;
+        }
         _closeReason = CloseReason.UserClosing;
 
         if (!_topLevel && !IsMdiChild)
@@ -560,17 +695,28 @@ public partial class Form : ContainerControl
         }
         else
         {
-            // Never shown: run the closing sequence ourselves.
-            if (RaiseClosing()) return;
-            RaiseClosed();
+            Dispose();
         }
     }
 
-    internal void CloseFromApplication()
+    // Application.Exit sends only the modern FormClosing/FormClosed events.
+    // The host window is released after every participating form has agreed.
+    internal bool CancelApplicationExit()
     {
-        _closeReason = CloseReason.ApplicationExitCall;
-        if (_window != null) _window.Close();
-        else { if (!RaiseClosing()) RaiseClosed(); }
+        if (_closing || IsDisposed) return false;
+        _closing = true;
+        var e = new FormClosingEventArgs(CloseReason.ApplicationExitCall, false);
+        try { OnFormClosing(e); }
+        finally { _closing = false; }
+        return e.Cancel;
+    }
+
+    internal void NotifyApplicationExit()
+    {
+        if (IsDisposed) return;
+        _closing = true;
+        try { OnFormClosed(new FormClosedEventArgs(CloseReason.ApplicationExitCall)); }
+        finally { _closing = false; }
     }
 
     /// <summary>Returns true when the close was cancelled.</summary>
@@ -601,14 +747,16 @@ public partial class Form : ContainerControl
         if (s_activeForm == this) s_activeForm = null;
         Application.UnregisterForm(this);
         RaiseFormClosed(new FormClosedEventArgs(reason));
-        OnHandleDestroyed(EventArgs.Empty); // after FormClosed, as the window goes after WM_CLOSE
+        NotifyNativeHandleChanged(IntPtr.Zero);
+        ReleaseControlTree(); // after FormClosed, as the window goes after WM_CLOSE
         _closing = false;
         _closeReason = CloseReason.None;
         if (_modal)
         {
             // A modal form survives its close (the caller reads DialogResult and may show it again).
             _modal = false;
-            Application.Platform.ExitMessageLoop();
+            if (_asyncDialog != null) CompleteAsyncDialog();
+            else Application.Platform.ExitMessageLoop();
         }
         else
         {
@@ -620,6 +768,7 @@ public partial class Form : ContainerControl
 
     public DialogResult ShowDialog(IWin32Window? owner)
     {
+        Application.RequireMessageLoop(nameof(ShowDialog));
         if (VisibleOwn) throw new InvalidOperationException("Form is already visible.");
         if (owner == this) throw new ArgumentException("A form cannot own its own dialog.", nameof(owner));
         _dialogResult = DialogResult.None;
@@ -635,6 +784,78 @@ public partial class Form : ContainerControl
         _modalOwner = null;
         return _dialogResult;
     }
+
+    /// <summary>Show a modeless form and complete when the form closes, including direct disposal.</summary>
+    public Task ShowAsync(IWin32Window? owner = null)
+    {
+        if (IsDisposed) throw new ObjectDisposedException(GetType().Name);
+        if (VisibleOwn || _modal) throw new InvalidOperationException("Form is already visible or modal.");
+        if (!Application.Platform.IsUIThread) throw new InvalidOperationException("ShowAsync requires the UI thread.");
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Complete(object? sender, EventArgs e)
+        {
+            Disposed -= Complete;
+            FormClosed -= Complete;
+            completion.TrySetResult();
+        }
+        Disposed += Complete;
+        FormClosed += Complete;
+        try { Show(owner); }
+        catch
+        {
+            Disposed -= Complete;
+            FormClosed -= Complete;
+            throw;
+        }
+        return completion.Task;
+    }
+
+    public Task<DialogResult> ShowDialogAsync() => ShowDialogAsync(null);
+
+    /// <summary>Show a modal form without nesting or blocking the host event loop.</summary>
+    public Task<DialogResult> ShowDialogAsync(IWin32Window? owner)
+    {
+        if (IsDisposed) throw new ObjectDisposedException(GetType().Name);
+        if (VisibleOwn || _modal) throw new InvalidOperationException("Form is already visible or modal.");
+        if (owner == this) throw new ArgumentException("A form cannot own itself.", nameof(owner));
+        if (!Application.Platform.IsUIThread) throw new InvalidOperationException("ShowDialogAsync requires the UI thread.");
+        _dialogResult = DialogResult.None;
+        _modalOwner = owner as Form ?? (owner as Control)?.FindForm() ?? ActiveForm;
+        if (_modalOwner == this) _modalOwner = null;
+        _asyncOwnerEnabled = _modalOwner?.Enabled ?? false;
+        if (_modalOwner != null)
+        {
+            _modalOwner.Enabled = false;
+            _modalOwner.Disposed += AsyncOwnerDisposed;
+        }
+        _modal = true;
+        var completion = _asyncDialog = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try { Show(); }
+        catch
+        {
+            _modal = false;
+            CompleteAsyncDialog();
+            Dispose();
+            throw;
+        }
+        return completion.Task;
+    }
+
+    private void CompleteAsyncDialog()
+    {
+        var completion = _asyncDialog;
+        if (completion == null) return;
+        _asyncDialog = null;
+        _modal = false;
+        if (_dialogResult == DialogResult.None) _dialogResult = DialogResult.Cancel;
+        var owner = _modalOwner;
+        _modalOwner = null;
+        if (owner != null) owner.Disposed -= AsyncOwnerDisposed;
+        if (owner is { IsDisposed: false }) { owner.Enabled = _asyncOwnerEnabled; owner.Activate(); }
+        completion.TrySetResult(_dialogResult);
+    }
+
+    private void AsyncOwnerDisposed(object? sender, EventArgs e) => Dispose();
 
     protected void CenterToParent()
     {
@@ -662,15 +883,32 @@ public partial class Form : ContainerControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && _window != null)
+        if (disposing && !IsDisposed && !Disposing)
         {
+            CompleteAsyncDialog();
+            DetachMainMenu();
+            Application.UnregisterForm(this);
+            if (s_activeForm == this) s_activeForm = null;
+            if (_window != null && Application.OpenForms.Count == 0)
+            {
+                s_modifiers = Keys.None;
+                s_pressedButtons = MouseButtons.None;
+            }
+            _windowActive = false;
+            VisibleOwn = false;
+            if (_mdiParent != null) MdiParent = null;
+            if (_owner != null) Owner = null;
+            // Each owned form removes itself from _ownedForms as it is disposed.
+            var owned = OwnedForms;
+            for (int i = owned.Length - 1; i >= 0; i--) owned[i].Dispose();
             var w = _window;
             _window = null;
             _host = null;
-            Application.UnregisterForm(this);
-            w.Dispose();
+            if (w != null) NotifyNativeHandleChanged(IntPtr.Zero);
+            w?.Dispose();
         }
         base.Dispose(disposing);
+        if (disposing) Application.NotifyFormDisposed(this);
     }
 
     // --- painting and invalidation -------------------------------------------------
@@ -683,12 +921,12 @@ public partial class Form : ContainerControl
     {
         using var g = Graphics.FromCanvas(canvas);
         PaintTree(g, clip);
+        PaintReversibleMarks(canvas, clip);
     }
 
     // --- mouse routing -------------------------------------------------------------
 
     internal static MouseButtons PressedButtons => s_pressedButtons;
-    internal static Point LastMouseScreenPosition => s_lastMouseScreen;
     internal static Keys CurrentModifiers => s_modifiers;
 
     internal Control? CaptureControl => _capture;
@@ -738,27 +976,36 @@ public partial class Form : ContainerControl
     /// <summary>Cursor.Current: shows <paramref name="cursor"/> until the next mouse move picks the control's again.</summary>
     internal void ShowCursorNow(Cursor cursor)
     {
+        if (Cursor.IsHidden) cursor = Cursor.Invisible;
         _appliedCursor = cursor;
-        _window?.SetCursor(cursor.Name);
+        cursor.Apply(_window);
     }
 
     /// <summary>Push the cursor of the control under the pointer (or the capturing one) to the window.</summary>
     internal void UpdateCursor()
     {
         var target = _capture ?? _mouseOver ?? this;
-        var cursor = Application.UseWaitCursor || target.UseWaitCursor ? Cursors.WaitCursor : target.EffectiveCursor;
+        var cursor = Cursor.IsHidden ? Cursor.Invisible :
+            _contextHelp ? Cursors.Help :
+            target.UseWaitCursor ? Cursors.WaitCursor : target.EffectiveCursor;
         if (ReferenceEquals(cursor, _appliedCursor)) return;
-        _appliedCursor = cursor;
-        _window?.SetCursor(cursor.Name);
+        ShowCursorNow(cursor);
+    }
+
+    private Point RecordPointer(ref Point client)
+    {
+        var screen = Cursor.RecordPointer(new Point(_windowLocation.X + client.X, _windowLocation.Y + client.Y));
+        client = new Point(screen.X - _windowLocation.X, screen.Y - _windowLocation.Y);
+        return screen;
     }
 
     private void HandleMouseMove(Point p, MouseButton pressed, InputModifiers mods)
     {
         s_modifiers = ToModifiers(mods);
         s_pressedButtons = ToButtons(pressed);
-        s_lastMouseScreen = new Point(_windowLocation.X + p.X, _windowLocation.Y + p.Y);
+        var screen = RecordPointer(ref p);
         // A drag in progress takes the mouse (the OLE modal loop).
-        if (DragDropManager.MouseMove(s_lastMouseScreen, s_pressedButtons, s_modifiers)) return;
+        if (DragDropManager.MouseMove(screen, s_pressedButtons, s_modifiers)) return;
         var target = MouseTarget(p);
         var local = target.PointFromForm(p);
         UpdateMouseOver(_capture != null ? (target.ClientRectangle.Contains(local) ? target : null) : target);
@@ -768,9 +1015,18 @@ public partial class Form : ContainerControl
     private void HandleMouseDown(MouseButton button, Point p, int clicks, InputModifiers mods)
     {
         s_modifiers = ToModifiers(mods);
+        var screen = RecordPointer(ref p);
         var b = ToButtons(button);
         s_pressedButtons |= b;
-        if (DragDropManager.MouseButton(new Point(_windowLocation.X + p.X, _windowLocation.Y + p.Y), s_pressedButtons, s_modifiers)) return;
+        if (_contextHelp)
+        {
+            LeaveContextHelp();
+            _helpPress = b;
+            if (b == MouseButtons.Left) HitTest(p).RaiseHelpRequested(new HelpEventArgs(screen));
+            return;
+        }
+        _helpPress &= ~b;
+        if (DragDropManager.MouseButton(screen, s_pressedButtons, s_modifiers)) return;
         MouseDownAnywhere?.Invoke(this, new MouseEventArgs(b, clicks, p.X, p.Y, 0));
         var target = MouseTarget(p);
 
@@ -787,8 +1043,13 @@ public partial class Form : ContainerControl
         s_modifiers = ToModifiers(mods);
         var b = ToButtons(button);
         s_pressedButtons &= ~b;
-        s_lastMouseScreen = new Point(_windowLocation.X + p.X, _windowLocation.Y + p.Y);
-        if (DragDropManager.MouseButton(s_lastMouseScreen, s_pressedButtons, s_modifiers)) return;
+        var screen = RecordPointer(ref p);
+        if ((_helpPress & b) != 0)
+        {
+            _helpPress &= ~b;
+            return;
+        }
+        if (DragDropManager.MouseButton(screen, s_pressedButtons, s_modifiers)) return;
         var target = MouseTarget(p);
         var local = target.PointFromForm(p);
         target.RaiseMouseUp(new MouseEventArgs(b, 1, local.X, local.Y, 0));
@@ -798,6 +1059,8 @@ public partial class Form : ContainerControl
 
     private void HandleMouseWheel(Point p, int delta, InputModifiers mods)
     {
+        s_modifiers = ToModifiers(mods);
+        RecordPointer(ref p);
         var target = MouseTarget(p);
         var local = target.PointFromForm(p);
         target.RaiseMouseWheel(new MouseEventArgs(s_pressedButtons, 0, local.X, local.Y, delta));
@@ -873,6 +1136,7 @@ public partial class Form : ContainerControl
         _focused = control;
         SetActiveControlInternal(control == this ? null : control);
         if (!nativeFirst) old?.RaiseLostFocus();
+        ApplyFocusedImeMode();
         control.RaiseGotFocus();
         old?.Invalidate();
         control.Invalidate();
@@ -894,6 +1158,11 @@ public partial class Form : ContainerControl
     {
         s_modifiers = ToModifiers(mods);
         var keyData = (Keys)virtualKey | s_modifiers;
+        if (_contextHelp && (Keys)virtualKey == Keys.Escape)
+        {
+            LeaveContextHelp();
+            return true;
+        }
         if (DragDropManager.Key((Keys)virtualKey, s_pressedButtons, s_modifiers, down: true)) return true;
         var target = _focused ?? this;
         if (FilterKeyMessage(Message.WM_KEYDOWN, keyData)) return true;
@@ -903,11 +1172,8 @@ public partial class Form : ContainerControl
         bool input = target.RaisePreviewKeyDown(keyData);
         if (!input)
         {
-            // Menu shortcuts and the open menu see the key before anything else, as in Win32.
-            if (ToolStripManager.ProcessCmdKey(keyData, this)) return true;
-            if (ProcessMenuMnemonic(keyData)) return true;
-
-            if (target.ProcessDialogKeyInternal(keyData)) return true;
+            var message = Message.Create(Handle, Message.WM_KEYDOWN, virtualKey, IntPtr.Zero);
+            if (target.PreProcessMessage(ref message)) return true;
 
             // F1 unhandled by now is WM_HELP: HelpRequested on the focused control, bubbling up.
             if (keyData == Keys.F1)
@@ -956,6 +1222,7 @@ public partial class Form : ContainerControl
         var target = _focused ?? this;
         foreach (var ch in text)
         {
+            if (FilterKeyMessage(Message.WM_CHAR, (Keys)ch)) continue;
             if (KeyPreview && target != this)
             {
                 var e = new KeyPressEventArgs(ch);
@@ -974,19 +1241,25 @@ public partial class Form : ContainerControl
         if (code is < Keys.A or > Keys.Z) return false;
 
         char ch = (char)('A' + (code - Keys.A));
-        foreach (var item in MainMenuStrip.Items)
+        foreach (ToolStripItem item in MainMenuStrip.Items)
         {
             if (item is not ToolStripDropDownItem { Enabled: true, Available: true } menu) continue;
             if (!IsMnemonic(ch, menu.Text)) continue;
             MainMenuStrip.SelectItem(menu);
-            menu.ShowDropDown(fromKeyboard: true);
-            return true;
+            return menu.ProcessMnemonic(ch);
         }
         return false;
     }
 
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (base.ProcessCmdKey(ref msg, keyData)) return true;
+        if (IsMdiChild) return false;
+        return ToolStripManager.ProcessCmdKey(keyData, this) || ProcessMenuMnemonic(keyData);
+    }
+
     /// <summary>True when <paramref name="text"/> marks <paramref name="charCode"/> with an ampersand.</summary>
-    public static bool IsMnemonic(char charCode, string? text)
+    public new static bool IsMnemonic(char charCode, string? text)
     {
         if (string.IsNullOrEmpty(text)) return false;
         for (int i = 0; i < text.Length - 1; i++)
@@ -1089,10 +1362,10 @@ public partial class Form : ContainerControl
         WindowMovedOrResized?.Invoke(this, EventArgs.Empty);
     }
 
-    protected override void OnPaintBackground(PaintEventArgs pevent)
+    protected override void OnPaintBackground(PaintEventArgs e)
     {
         using var brush = new SolidBrush(BackColor);
-        pevent.Graphics.FillRectangle(brush, pevent.ClipRectangle);
+        e.Graphics.FillRectangle(brush, e.ClipRectangle);
     }
 
     // --- the platform's view of this form -----------------------------------------
@@ -1103,6 +1376,27 @@ public partial class Form : ContainerControl
         private readonly Form _form;
 
         public WindowHost(Form form) => _form = form;
+
+        public IAccessibleNode AutomationRoot => _form.AccessibilityObject;
+
+        public void SystemColorsChanged() => Application.Dispatch(Application.RefreshColors);
+
+        public void ScalingChanged(double scaling) => Application.Dispatch(() => _form.ChangeSurfaceDpi(scaling));
+
+        public bool InputLanguageChanging(PlatformInputLanguage layout, bool systemCharSet)
+        {
+            var args = new InputLanguageChangingEventArgs(new InputLanguage(layout), systemCharSet);
+            Application.Dispatch(() => _form.OnInputLanguageChanging(args));
+            return args.Cancel;
+        }
+
+        public void InputLanguageChanged(PlatformInputLanguage layout, byte charSet) =>
+            Application.Dispatch(() =>
+            {
+                _form.PropagatedImeMode = ImeMode.Inherit;
+                _form.ApplyFocusedImeMode();
+                _form.OnInputLanguageChanged(new InputLanguageChangedEventArgs(new InputLanguage(layout), charSet));
+            });
 
         public void Paint(SkiaSharp.SKCanvas canvas, Size clientSize, Rectangle clip) => Application.Dispatch(() => _form.PaintWindow(canvas, clientSize, clip));
 
@@ -1132,6 +1426,22 @@ public partial class Form : ContainerControl
         public bool KeyUp(int virtualKey, InputModifiers modifiers) => Application.Dispatch(() => _form.HandleKeyUp(virtualKey, modifiers), true);
 
         public void TextInput(string text) => Application.Dispatch(() => _form.HandleTextInput(text));
+
+        public TextInputState? GetTextInputState()
+        {
+            if (_form._focused is not TextBoxBase text || text.ReadOnly || !text.Enabled) return null;
+            var caret = text.CaretRectangle;
+            caret.Location = text.PointToForm(caret.Location);
+            if (text.PasswordProtected) return new(text, string.Empty, 0, 0, caret, text.Multiline, true);
+            return new(text, text.Text, text.SelectionStart,
+                text.SelectionStart + text.SelectionLength, caret, text.Multiline, false);
+        }
+
+        public void SetTextInputSelection(int start, int end)
+        {
+            if (_form._focused is TextBoxBase { PasswordProtected: false } text)
+                text.Select(Math.Min(start, end), Math.Abs(end - start));
+        }
 
         public void Resized(Size clientSize)
         {
@@ -1176,7 +1486,14 @@ public partial class Form : ContainerControl
         public void Deactivated()
         {
             _form._windowActive = false;
-            if (s_activeForm == _form) s_activeForm = null;
+            _form.LeaveContextHelp();
+            _form._helpPress = MouseButtons.None;
+            if (s_activeForm == _form)
+            {
+                // Modifier key releases outside the active window are not sent to this host.
+                s_activeForm = null;
+                s_modifiers = Keys.None;
+            }
             Application.Dispatch(() => _form.OnDeactivate(EventArgs.Empty));
             _form._focused?.Invalidate();
         }
@@ -1205,6 +1522,9 @@ public partial class Form : ContainerControl
             Application.Dispatch(() => _form.OnShown(EventArgs.Empty));
         }
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void ScaleCore(float x, float y) => base.ScaleCore(x, y);
 }
 
 /// <summary>WinForms' handle-bearing window interface; kept for signature compatibility (ShowDialog(IWin32Window)).</summary>

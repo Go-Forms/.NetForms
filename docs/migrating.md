@@ -48,7 +48,7 @@ What it does to an SDK-style project:
    </PropertyGroup>
 
 +  <ItemGroup>
-+    <PackageReference Include="NetForms" Version="0.1.5" />
++    <PackageReference Include="NetForms" Version="0.2.0" />
 +    <!-- What <UseWindowsForms>true</UseWindowsForms> added: the WinForms namespaces as implicit usings. -->
 +    <Using Include="System.Drawing" />
 +    <Using Include="System.Windows.Forms" />
@@ -95,7 +95,7 @@ to the real letter case.
 
 1. `TargetFramework`: `net10.0` (or `net10.0-windows` for Windows only).
 2. Remove `<UseWindowsForms>true</UseWindowsForms>` (and `<EnableWindowsTargeting>` if you added it).
-3. Add `<PackageReference Include="NetForms" Version="0.1.5" />`.
+3. Add `<PackageReference Include="NetForms" Version="0.2.0" />`.
 4. If `ImplicitUsings` is on, add `<Using Include="System.Drawing" />` and `<Using Include="System.Windows.Forms" />`.
 
 ## What the report may tell you
@@ -105,7 +105,7 @@ to the real letter case.
 | `Missing in NetForms (type)` / `(member)` | Compiles against WinForms, not against NetForms yet. | Check [API coverage](api/README.md); replace it, or open an issue — the corpus decides what comes next. |
 | `Compile error` | Would not compile against WinForms either, or a reference is missing. | Read the message; usually a package the old project got from the GAC. |
 | `Windows API`, `Windows only` | P/Invoke into `user32`/`gdi32`/…; `Microsoft.Win32.Registry` or another Windows-only API or package. | Keep it behind `OperatingSystem.IsWindows()`, or replace it with managed API (`Properties.Settings` instead of the registry). |
-| `Win32 messages` | A `WndProc` or `CreateParams` override. | Compiles, but is never called — see [Compatibility § 5](compatibility.md#5-windows-only-api). |
+| `Win32 messages` | A `WndProc` or `CreateParams` override. | Check native message handling on Windows. See [Windows-only API](compatibility.md#5-windows-only-api). |
 | `Windows path` | `@"C:\data"` or `@"\img\x.png"` passed to `File.*`. | `Path.Combine`. (NetForms' own `Image.FromFile` accepts such paths; that case is only *info*.) |
 | `Resources` | A `.resx` entry only `BinaryFormatter` can read. | Re-add the resource as a file (`ResXFileRef`) or a string. |
 | `COM`, `WPF` | COM reference, `UseWPF`. | Not portable. Keep a Windows-only build (`--target windows`) or replace the component. |

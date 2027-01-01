@@ -8,6 +8,8 @@ namespace System.Windows.Forms;
 [DefaultProperty("Value")]
 public abstract class ScrollBar : Control
 {
+    protected override ImeMode DefaultImeMode => ImeMode.Disable;
+
     // Members WinForms hides from the designer on this control (Browsable(false)); checked against the real
     // WinForms by AttributeDiffTests.
 
@@ -53,10 +55,13 @@ public abstract class ScrollBar : Control
 
     private readonly ScrollBarCore _core;
 
+    public ScrollBar() : this(vertical: false) { }
+
     private protected ScrollBar(bool vertical)
     {
         _core = new ScrollBarCore(this, vertical, SetValueFromUser);
         SetStyle(ControlStyles.Selectable, false);
+        SetStyle(vertical ? ControlStyles.FixedWidth : ControlStyles.FixedHeight, true);
         SetStyle(ControlStyles.ResizeRedraw, true);
         TabStop = false;
     }
@@ -65,6 +70,23 @@ public abstract class ScrollBar : Control
     protected override Padding DefaultMargin => Padding.Empty;
 
     internal bool IsVertical => _core.Vertical;
+
+    [Category("Behavior")]
+    [Description("Specifies whether the scroll bar is scaled when the DPI changes.")]
+    [DefaultValue(true)]
+    public bool ScaleScrollBarForDpiChange { get; set; } = true;
+
+    protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
+    {
+        if (ScaleScrollBarForDpiChange) base.ScaleControl(factor, specified);
+    }
+
+    protected void UpdateScrollInfo()
+    {
+        _core.Bounds = ClientRectangle;
+        _core.Enabled = Enabled;
+        Invalidate();
+    }
 
     [Category("Action")]
     [Description("Occurs when the user moves the scroll box.")]
@@ -80,7 +102,13 @@ public abstract class ScrollBar : Control
     public int Minimum
     {
         get => _core.Minimum;
-        set { _core.Minimum = value; Invalidate(); }
+        set
+        {
+            int old = Value;
+            _core.Minimum = value;
+            if (Value != old) OnValueChanged(EventArgs.Empty);
+            UpdateScrollInfo();
+        }
     }
 
     [Category("Behavior")]
@@ -89,7 +117,13 @@ public abstract class ScrollBar : Control
     public int Maximum
     {
         get => _core.Maximum;
-        set { _core.Maximum = value; Invalidate(); }
+        set
+        {
+            int old = Value;
+            _core.Maximum = value;
+            if (Value != old) OnValueChanged(EventArgs.Empty);
+            UpdateScrollInfo();
+        }
     }
 
     [Category("Behavior")]
@@ -114,8 +148,12 @@ public abstract class ScrollBar : Control
     [DefaultValue(1)]
     public int SmallChange
     {
-        get => _core.SmallChange;
-        set => _core.SmallChange = value;
+        get => Math.Min(_core.SmallChange, LargeChange);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _core.SmallChange = value;
+        }
     }
 
     [Category("Behavior")]
@@ -123,8 +161,13 @@ public abstract class ScrollBar : Control
     [DefaultValue(10)]
     public int LargeChange
     {
-        get => _core.LargeChange;
-        set { _core.LargeChange = value; Invalidate(); }
+        get => (int)Math.Min(_core.LargeChange, (long)Maximum - Minimum + 1);
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _core.LargeChange = value;
+            UpdateScrollInfo();
+        }
     }
 
     protected virtual void OnScroll(ScrollEventArgs se) => Scroll?.Invoke(this, se);
@@ -136,7 +179,7 @@ public abstract class ScrollBar : Control
         var e = new ScrollEventArgs(type, old, newValue, _core.Vertical ? ScrollOrientation.VerticalScroll : ScrollOrientation.HorizontalScroll);
         OnScroll(e);
         newValue = Math.Clamp(e.NewValue, Minimum, _core.MaxValue);
-        if (newValue != old)
+        if (newValue != _core.Value)
         {
             _core.Value = newValue;
             OnValueChanged(EventArgs.Empty);

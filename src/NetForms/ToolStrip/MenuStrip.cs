@@ -12,6 +12,48 @@ namespace System.Windows.Forms;
 public class MenuStrip : ToolStrip
 {
     private ToolStripMenuItem? _mdiWindowListItem;
+    private bool _menuActive;
+    private bool _switching;
+
+    [Category("Behavior")]
+    [Description("Occurs when the menu bar is activated.")]
+    public event EventHandler? MenuActivate;
+
+    [Category("Behavior")]
+    [Description("Occurs when the menu bar is deactivated.")]
+    public event EventHandler? MenuDeactivate;
+
+    protected virtual void OnMenuActivate(EventArgs e) => MenuActivate?.Invoke(this, e);
+
+    protected virtual void OnMenuDeactivate(EventArgs e) => MenuDeactivate?.Invoke(this, e);
+
+    internal void SetMenuActive(bool active)
+    {
+        if (_menuActive == active || _switching) return;
+        _menuActive = active;
+        FindForm()?.MenuActivityChanged(this, active);
+        if (active) OnMenuActivate(EventArgs.Empty);
+        else
+        {
+            OnMenuDeactivate(EventArgs.Empty);
+            RestoreFocus();
+        }
+    }
+
+    internal void SwitchDropDown(ToolStripDropDownItem open, ToolStripDropDownItem next, bool fromKeyboard)
+    {
+        _switching = true;
+        try
+        {
+            open.HideDropDown();
+            if (!open.DropDownVisible) next.ShowDropDown(fromKeyboard);
+        }
+        finally
+        {
+            _switching = false;
+            SetMenuActive(open.DropDownVisible || next.DropDownVisible);
+        }
+    }
 
     public MenuStrip()
     {
@@ -41,7 +83,61 @@ public class MenuStrip : ToolStrip
     public ToolStripMenuItem? MdiWindowListItem
     {
         get => _mdiWindowListItem;
-        set => _mdiWindowListItem = value;
+        set
+        {
+            if (_mdiWindowListItem == value) return;
+            if (_mdiWindowListItem is { } old)
+            {
+                old.DropDownOpening -= MdiWindowListOpening;
+                ClearMdiItems(old);
+            }
+            _mdiWindowListItem = value;
+            if (value != null) value.DropDownOpening += MdiWindowListOpening;
+        }
+    }
+
+    private void MdiWindowListOpening(object? sender, EventArgs e)
+    {
+        if (sender is ToolStripMenuItem item && FindForm() is { } form) PopulateMdiItems(item, form);
+    }
+
+    private sealed class MdiEntry : ToolStripMenuItem { }
+    private sealed class MdiSeparator : ToolStripSeparator { }
+
+    private static void ClearMdiItems(ToolStripMenuItem item)
+    {
+        if (!item.HasDropDown) return;
+        for (int i = item.DropDownItems.Count - 1; i >= 0; i--)
+        {
+            if (item.DropDownItems[i] is not (MdiEntry or MdiSeparator)) continue;
+            var entry = item.DropDownItems[i];
+            item.DropDownItems.RemoveAt(i);
+            entry.Dispose();
+        }
+    }
+
+    internal static void PopulateMdiItems(ToolStripMenuItem item, Form form)
+    {
+        ClearMdiItems(item);
+        int number = 0;
+        foreach (var child in form.MdiChildren)
+        {
+            if (!child.Visible) continue;
+            if (number == 0 && item.DropDownItems.Count > 0) item.DropDownItems.Add(new MdiSeparator());
+            number++;
+            var entry = new MdiEntry
+            {
+                Text = (number < 10 ? "&" : "") + number + " " + child.Text.Replace("&", "&&"),
+                Checked = child == form.ActiveMdiChild
+            };
+            entry.Click += (_, _) =>
+            {
+                if (child.IsDisposed) return;
+                if (child.WindowState == FormWindowState.Minimized) child.WindowState = FormWindowState.Normal;
+                child.Activate();
+            };
+            item.DropDownItems.Add(entry);
+        }
     }
 
     protected internal override ToolStripItem CreateDefaultItem(string? text, Image? image, EventHandler? onClick)
@@ -61,8 +157,7 @@ public class MenuStrip : ToolStrip
         {
             if (item is ToolStripDropDownItem { HasDropDownItems: true } next && next.Enabled)
             {
-                open.HideDropDown();
-                next.ShowDropDown();
+                SwitchDropDown(open, next, fromKeyboard: false);
             }
         }
     }
@@ -101,10 +196,35 @@ public class MenuStrip : ToolStrip
 /// </summary>
 public class StatusStrip : ToolStrip
 {
+    protected override void OnLayout(LayoutEventArgs levent) => base.OnLayout(levent);
+
     /// <summary>Grip metrics from dotnet/winforms' StatusStrip (GripWidth = 15).</summary>
     private const int GripWidth = 15;
 
     private bool _sizingGrip = true;
+
+    protected override void SetDisplayedItems()
+    {
+        if (LayoutStyle == ToolStripLayoutStyle.Table) OnSpringTableLayoutCore();
+        base.SetDisplayedItems();
+    }
+
+    protected virtual void OnSpringTableLayoutCore()
+    {
+        if (LayoutSettings is not TableLayoutSettings table) return;
+        table.GrowStyle = TableLayoutPanelGrowStyle.AddColumns;
+        table.RowCount = 1;
+        table.ColumnStyles.Clear();
+        table.RowStyles.Clear();
+        table.RowStyles.Add(new RowStyle(SizeType.Absolute, DisplayRectangle.Height));
+        foreach (ToolStripItem item in Items)
+        {
+            if (!item.Available) continue;
+            var kind = item is ToolStripStatusLabel { Spring: true } ? SizeType.Percent : SizeType.AutoSize;
+            table.ColumnStyles.Add(new ColumnStyle(kind, 100));
+        }
+        table.ColumnCount = table.ColumnStyles.Count + 1;
+    }
 
     public StatusStrip()
     {

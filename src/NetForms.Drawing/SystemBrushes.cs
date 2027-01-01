@@ -5,6 +5,12 @@ public static class SystemBrushes
 {
     private static readonly System.Collections.Generic.Dictionary<string, Brush> s_cache = new();
 
+    public static Brush FromSystemColor(Color c)
+    {
+        if (!c.IsSystemColor) throw new ArgumentException("A system color is required.");
+        return Get(c.Name, c);
+    }
+
     private static Brush Get(string name, Color color)
     {
         lock (s_cache)

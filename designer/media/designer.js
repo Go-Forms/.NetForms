@@ -7,6 +7,7 @@
 	'use strict';
 	const vscode = acquireVsCodeApi();
 	const G = window.NetFormsGeometry;
+	const interaction = window.NetFormsInteraction;
 	const $ = (id) => document.getElementById(id);
 	const el = (tag, cls, text) => {
 		const e = document.createElement(tag);
@@ -20,6 +21,10 @@
 	const T = (s, ...args) => (L[s] || s).replace(/\{(\d+)\}/g, (_, i) => String(args[i]));
 
 	const saved = vscode.getState() || {};
+	const paneDefaults = { toolbox: 190, inspector: 300 };
+	const panes = { ...paneDefaults, ...saved.panes };
+	const hiddenPanes = new Set(saved.hiddenPanes || []);
+	const handles = {};
 	const state = {
 		view: null,
 		toolbox: [],
@@ -47,13 +52,88 @@
 	};
 
 	function remember() {
-		vscode.setState({ zoom: state.zoom, tab: state.tab, locked: state.locked, collapsed: [...state.collapsed], toolboxCollapsed: [...state.toolboxCollapsed], leftTab: state.leftTab, outlineCollapsed: [...state.outlineCollapsed] });
+		vscode.setState({ zoom: state.zoom, tab: state.tab, locked: state.locked, collapsed: [...state.collapsed], toolboxCollapsed: [...state.toolboxCollapsed], leftTab: state.leftTab, outlineCollapsed: [...state.outlineCollapsed],
+			panes: { ...panes }, hiddenPanes: [...hiddenPanes] });
 	}
+
+	function arrangePanes(active, width) {
+		const proposed = { ...panes };
+		if (active) proposed[active] = Math.max(1, Math.round(width));
+		for (const side of hiddenPanes) proposed[side] = 0;
+		const total = $('main').clientWidth;
+		const layout = interaction.paneWidths(total, proposed, active);
+		for (const [side, handle] of Object.entries(handles)) {
+			$(side).hidden = handle.hidden = hiddenPanes.has(side);
+			$(side).style.width = layout[side] + 'px';
+			handle.setAttribute('aria-valuenow', String(layout[side]));
+			handle.setAttribute('aria-valuemax', String(total));
+		}
+		return layout;
+	}
+
+	function setupPanes() {
+		for (const side of Object.keys(paneDefaults)) {
+			if (handles[side]) continue;
+			const left = side === 'toolbox';
+			const sign = left ? 1 : -1;
+			const handle = handles[side] = el('div', 'pane-handle');
+			handle.tabIndex = 0;
+			handle.setAttribute('role', 'separator');
+			handle.setAttribute('aria-controls', side);
+			handle.setAttribute('aria-orientation', 'vertical');
+			handle.setAttribute('aria-valuemin', '0');
+			handle.setAttribute('aria-label', left ? T('Toolbox width') : T('Properties pane width'));
+			handle.title = T('Drag or use the arrow keys to resize. Double-click to reset.');
+			if (left) $('toolbox').after(handle); else $('inspector').before(handle);
+			const commit = (width) => {
+				panes[side] = arrangePanes(side, width)[side];
+				remember();
+			};
+			const reset = () => { panes[side] = paneDefaults[side]; arrangePanes(); remember(); };
+			handle.addEventListener('dblclick', reset);
+			handle.addEventListener('keydown', (event) => {
+				event.stopPropagation();
+				if (event.key === 'Home') reset();
+				else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+					commit($(side).offsetWidth + sign * (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 1 : 10));
+				else return;
+				event.preventDefault();
+			});
+			interaction.bindDrag(handle, (down) => {
+				const start = $(side).offsetWidth;
+				const width = (event) => start + sign * (event.clientX - down.clientX);
+				handle.classList.add('dragging');
+				return {
+					move: (event) => arrangePanes(side, width(event)),
+					finish: (event) => {
+						handle.classList.remove('dragging');
+						if (event) commit(width(event)); else arrangePanes();
+					},
+				};
+			});
+		}
+		arrangePanes();
+	}
+
+	function togglePane(side) {
+		if (hiddenPanes.has(side)) hiddenPanes.delete(side); else hiddenPanes.add(side);
+		arrangePanes();
+		remember();
+		renderToolbar();
+	}
+
+	window.addEventListener('resize', () => arrangePanes());
 
 	function post(message) { vscode.postMessage(message); }
 
 	function apply(ops, select) {
 		if (!ops.length) return;
+		if (state.view?.language && ops.some(({ op }) => !['setBounds', 'setForm', 'setProp', 'resetProp', 'setItems', 'setImage'].includes(op))) {
+			state.selectNew = null;
+			toast(T('Select the default language to change the form structure or a shared property.'), 'error');
+			renderStage();
+			return;
+		}
 		state.busy = true;
 		document.body.style.cursor = 'progress';
 		post({ type: 'apply', ops, select });
@@ -66,6 +146,7 @@
 		switch (m.type) {
 			case 'init':
 				Object.assign(L, m.strings || {});
+				setupPanes();
 				state.toolbox = m.toolbox || [];
 				state.notice = m.notice || null;
 				state.snap = m.snap !== false;
@@ -84,20 +165,22 @@
 			case 'properties':
 				if (m.id === primaryId()) {
 					state.props = { id: m.id, rows: m.rows };
-					renderInspector();
+					if (state.tab === 'properties') renderInspector();
 					// An open smart tag shows the same properties.
 					if (state.smartOpen === m.id) refreshSelection();
 				}
 				break;
 			case 'events':
-				if (m.id === primaryId()) { state.events = { id: m.id, rows: m.rows }; renderInspector(); }
+				if (m.id === primaryId()) { state.events = { id: m.id, rows: m.rows }; if (state.tab === 'events') renderInspector(); }
 				break;
 			case 'copied':
 				toast(T('Copied: {0}', m.count), 'info');
 				break;
 			case 'error':
 				done();
-				toast(m.message, 'error');
+				state.selectNew = null;
+				toast(L[m.message] || m.message, 'error');
+				renderToolbar();
 				renderStage();
 				requestInspector(); // the grid shows the value that stands, not the one refused
 				break;
@@ -160,7 +243,7 @@
 	function requestInspector() {
 		const id = primaryId();
 		if (state.tab === 'events') post({ type: 'events', id });
-		else post({ type: 'properties', id });
+		if (state.tab === 'properties' || state.smartOpen === id) post({ type: 'properties', id });
 	}
 
 	// --- layout -----------------------------------------------------------------------------------
@@ -181,6 +264,32 @@
 		return b;
 	}
 
+	let languageOptions;
+	function languagePicker(languages, value, commit) {
+		if (!languageOptions) {
+			languageOptions = el('select', 'language');
+			languageOptions.setAttribute('aria-label', T('Form language'));
+			languageOptions.title = T('Form language');
+			const locale = document.documentElement.lang || 'en';
+			const names = new Intl.DisplayNames([locale], { type: 'language' });
+			const fallback = el('option', '', T('Default language'));
+			fallback.value = '(Default)';
+			languageOptions.append(fallback);
+			for (const code of languages) {
+				if (code === '(Default)') continue;
+				let label = code;
+				try { label = code + ' · ' + names.of(code); } catch { /* A .NET-specific locale. */ }
+				const opt = el('option', '', label);
+				opt.value = code;
+				languageOptions.append(opt);
+			}
+		}
+		const picker = languageOptions.cloneNode(true);
+		picker.value = value || '(Default)';
+		picker.addEventListener('change', () => commit(picker.value));
+		return picker;
+	}
+
 	function renderToolbar() {
 		const bar = $('toolbar');
 		bar.textContent = '';
@@ -196,13 +305,20 @@
 			el('span', 'sep'),
 			button('🔒', T('Lock: select and inspect, but refuse every drag and resize'), () => toggleLock(), { on: state.locked }),
 			button('⇥', T('Tab order: click the controls in the order the Tab key should visit them'), () => toggleTabOrder(), { on: state.tabOrder }),
-			button('⬒', T('Bring to front'), () => zorder('bringToFront'), { disabled: !movableSelection().length }),
-			button('⬓', T('Send to back'), () => zorder('sendToBack'), { disabled: !movableSelection().length }),
+			button('⬒', T('Bring to front'), () => zorder('bringToFront'), { disabled: v?.language || !movableSelection().length }),
+			button('⬓', T('Send to back'), () => zorder('sendToBack'), { disabled: v?.language || !movableSelection().length }),
 			el('span', 'sep'),
 			button('▶', T('Run the project (dotnet run)'), () => post({ type: 'run' })),
 			button('{ }', T('View code (F7)'), () => post({ type: 'viewCode' })),
 			button('≡', T('Open as text'), () => post({ type: 'openAsText' })),
+			el('span', 'sep'),
+			button('◧', hiddenPanes.has('toolbox') ? T('Show toolbox') : T('Hide toolbox'), () => togglePane('toolbox')),
+			button('◨', hiddenPanes.has('inspector') ? T('Show properties') : T('Hide properties'), () => togglePane('inspector')),
 		);
+		if (v?.languages) {
+			bar.append(el('span', 'sep'), languagePicker(v.languages, v.language,
+				(value) => apply([{ op: 'setProp', id: '', prop: 'Language', value }], state.selection)));
+		}
 	}
 
 	function setZoom(z) {
@@ -430,11 +546,12 @@
 			const list = el('div', 'tb-items');
 			for (const error of cat.errors || []) list.append(el('div', 'tb-error', error));
 			for (const item of items) {
-				const row = el('div', 'tb-item' + (item.unavailable ? ' unavailable' : ''));
+				const row = el('button', 'tb-item' + (item.unavailable ? ' unavailable' : ''));
 				if (item.icon) {
 					const icon = el('img', 'tb-icon');
 					icon.src = 'data:image/png;base64,' + item.icon;
 					icon.alt = '';
+					icon.draggable = false;
 					row.append(icon);
 				} else if (cat.library) {
 					row.append(el('span', 'tb-icon tb-default-icon', '⚙'));
@@ -446,14 +563,7 @@
 					row.addEventListener('click', () => toast(item.unavailable, 'info'));
 				} else {
 					row.title = (cat.library ? item.type + '\n' : '') + (item.tray ? T('Click to add to the component tray') : T('Click to add to the selected container, or drag onto the form'));
-					row.draggable = !item.tray;
-					row.addEventListener('dragstart', (e) => {
-						e.dataTransfer.setData('text/netforms-type', item.type);
-						e.dataTransfer.effectAllowed = 'copy';
-						// dragover cannot read the data, only its kinds: whether a ToolStripPanel may take it is kept here.
-						state.dragStrip = !!item.strip;
-					});
-					row.addEventListener('click', () => addFromToolbox(item));
+					bindToolboxItem(row, item);
 				}
 				list.append(row);
 			}
@@ -462,9 +572,40 @@
 		}
 	}
 
-	function toolboxItem(type) {
-		for (const cat of state.toolbox) for (const item of cat.items || []) if (item.type === type) return item;
-		return null;
+	// Pointer capture keeps the drag in this webview, including in hosts that intercept HTML drops.
+	function bindToolboxItem(row, item) {
+		interaction.bindToolboxButton(row, () => addFromToolbox(item), item.tray ? null : () => {
+			if (!state.canvas || state.busy) return null;
+			const canvas = state.canvas;
+			let preview;
+			function point(e) {
+				if (state.canvas !== canvas || !canvas.isConnected || !state.view) return null;
+				const box = canvas.getBoundingClientRect();
+				return e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top &&
+					e.clientY < box.bottom && canvas.contains(document.elementFromPoint(e.clientX, e.clientY)) ? canvasPoint(e) : null;
+			}
+			function move(e) {
+				if (!preview) {
+					preview = el('div', 'tb-drag', item.name);
+					document.body.append(preview);
+				}
+				preview.style.left = (e.clientX + 10) + 'px';
+				preview.style.top = (e.clientY + 10) + 'px';
+				const p = point(e);
+				const target = p && G.dropTarget(state.view.items, p.x, p.y, new Set(), !!item.strip);
+				const cell = target?.table && G.cellAt(target.table, p.x, p.y);
+				showCellTarget(cell ? G.cellRect(target.table, cell.column, cell.row) : null);
+				showFlowBar(target?.flow ? flowDrop(target, p, null).bar : null);
+			}
+			function finish(e) {
+				const p = e && point(e);
+				preview?.remove();
+				showCellTarget(null);
+				showFlowBar(null);
+				if (p) onToolboxDrop(item, p);
+			}
+			return { move, finish };
+		});
 	}
 
 	/** A click in the toolbox adds into the selected container (or the selected control's container), near its top left. */
@@ -567,18 +708,6 @@
 			onContextMenu(e, hit ? hit.id : '', p);
 		});
 		canvas.addEventListener('dblclick', onCanvasDoubleClick);
-		canvas.addEventListener('dragover', (e) => {
-			if (![...e.dataTransfer.types].includes('text/netforms-type')) return;
-			e.preventDefault();
-			e.dataTransfer.dropEffect = 'copy';
-			// Over a table, the cell the control will land in.
-			const p = canvasPoint(e);
-			const target = G.dropTarget(state.view.items, p.x, p.y, new Set(), state.dragStrip);
-			showCellTarget(target && target.table ? G.cellRect(target.table, G.cellAt(target.table, p.x, p.y).column, G.cellAt(target.table, p.x, p.y).row) : null);
-			showFlowBar(target && target.flow ? flowDrop(target, p, null).bar : null);
-		});
-		canvas.addEventListener('dragleave', (e) => { if (!canvas.contains(e.relatedTarget)) { showCellTarget(null); showFlowBar(null); } });
-		canvas.addEventListener('drop', (e) => { showCellTarget(null); showFlowBar(null); onToolboxDrop(e, canvas); });
 		frame.append(title, canvas);
 		stage.append(frame);
 		// An open menu may hang below or beside the form.
@@ -743,6 +872,7 @@
 	}
 
 	function selectionChanged() {
+		if (state.pendingEditor?.id !== primaryId()) state.pendingEditor = null;
 		if (state.smartOpen && !(state.selection.length === 1 && state.selection[0] === state.smartOpen)) state.smartOpen = null;
 		state.props = null;
 		state.events = null;
@@ -1109,12 +1239,7 @@
 		apply(ops, state.selection);
 	}
 
-	function onToolboxDrop(e, canvas) {
-		const type = e.dataTransfer.getData('text/netforms-type');
-		if (!type) return;
-		e.preventDefault();
-		const p = canvasPoint(e);
-		const strip = toolboxItem(type)?.strip;
+	function onToolboxDrop({ type, strip }, p) {
 		if (!strip && G.stripsPanelAt(state.view.items, p.x, p.y)) { toast(T('A ToolStripPanel takes tool strips only.'), 'info'); return; }
 		const target = G.dropTarget(state.view.items, p.x, p.y, new Set(), strip);
 		const c = containerRect(target ? target.id : '');
@@ -1349,12 +1474,7 @@
 		item(T('Insert Row Above'), '', () => run(tracksOp(table, false, cell.row, true)), can);
 		item(T('Insert Row Below'), '', () => run(tracksOp(table, false, cell.row + 1, true)), can);
 		item(T('Delete Row {0}', cell.row + 1), '', () => run(tracksOp(table, false, cell.row, false)), can && table.table.rows.length > 1);
-		item(T('Edit Columns and Rows…'), '', () => {
-			state.openStyles = { id: table.id, name: 'Columns' };
-			state.tab = 'properties';
-			remember();
-			select(table.id, false);
-		});
+		item(T('Edit Columns and Rows…'), '', () => openPropertyEditor(table.id, 'Columns'));
 		sep();
 	}
 
@@ -1363,12 +1483,7 @@
 		if (state.selection.length !== 1) return;
 		const id = state.selection[0];
 		const type = (itemById(id) || trayById(id) || {}).type || '';
-		const open = (name) => () => {
-			state.openStyles = { id, name };
-			state.tab = 'properties';
-			remember();
-			select(id, false);
-		};
+		const open = (name) => () => openPropertyEditor(id, name);
 		if (/\.(MenuStrip|ToolStrip|StatusStrip|ContextMenuStrip|BindingNavigator)$/.test(type)) { item(T('Edit Items…'), '', open('Items')); sep(); }
 		else if (/\.ToolStrip(MenuItem|DropDownButton|SplitButton)$/.test(type)) { item(T('Edit DropDownItems…'), '', open('DropDownItems')); sep(); }
 	}
@@ -1393,6 +1508,10 @@
 		const tray = $('tray');
 		tray.textContent = '';
 		if (!state.view) return;
+		if (state.view.tray.length === 0) {
+			tray.append(el('span', 'tray-hint', T('Components such as timers and tooltips appear here.')));
+			return;
+		}
 		for (const t of state.view.tray) {
 			const n = el('div', 'tray-item' + (state.selection.includes(t.id) ? ' selected' : ''), `${t.id} : ${shortType(t.type)}`);
 			n.addEventListener('mousedown', (e) => select(t.id, e.ctrlKey || e.shiftKey));
@@ -1454,6 +1573,15 @@
 		}
 	}
 
+	// Commands may come from the canvas while Events is active, or while the property list is
+	// filtered. Wait for the selected component's own rows before looking up its edit button.
+	function openPropertyEditor(id, name) {
+		if (hiddenPanes.has('inspector')) togglePane('inspector');
+		interaction.prepareEditor(state, id, name);
+		remember();
+		select(id, false);
+	}
+
 	function renderInspector() {
 		const snap = inspectorSnapshot();
 		const box = $('inspector');
@@ -1475,7 +1603,7 @@
 		const tabs = el('div', 'insp-tabs');
 		for (const [key, label] of [['properties', T('Properties')], ['events', T('Events')]]) {
 			const b = el('button', state.tab === key ? 'on' : '', label);
-			b.addEventListener('click', () => { state.tab = key; remember(); renderInspector(); requestInspector(); });
+			b.addEventListener('click', () => { state.pendingEditor = null; state.tab = key; remember(); renderInspector(); requestInspector(); });
 			tabs.append(b);
 		}
 		box.append(tabs);
@@ -1495,6 +1623,16 @@
 		box.append(help);
 		renderRows(body);
 		restoreInspector(snap);
+		const editor = interaction.takeEditor(state, id);
+		if (editor) {
+			const button = body.querySelector(`.row[data-prop="${CSS.escape(editor)}"] button.mini`);
+			if (button) {
+				const group = button.closest('.cat.collapsed');
+				if (group) group.querySelector('.cat-head').click();
+				button.scrollIntoView({ block: 'center' });
+				button.click();
+			}
+		}
 	}
 
 	function renderRows(body) {
@@ -1538,10 +1676,10 @@
 	function propertyRow(id, r) {
 		const row = el('div', 'row');
 		const name = el('div', 'name' + (r.modified ? ' modified' : ''), r.label || r.name);
-		name.title = r.description;
+		name.title = L[r.description] || r.description;
 		const value = el('div', 'value');
 		row.append(name, value);
-		row.addEventListener('mouseenter', () => showHelp(r.label || r.name, r.description));
+		row.addEventListener('mouseenter', () => showHelp(r.label || r.name, name.title));
 		const commit = (v) => {
 			if (v === r.value) return;
 			// A renamed component stays selected under its new name.
@@ -1552,6 +1690,7 @@
 		// VS's visual editors: Anchor (four bars around a box), Dock (the six places), a color picker, a font picker.
 		const visual = r.type === 'AnchorStyles' && r.editor === 'flags' ? anchorEditor
 			: r.type === 'DockStyle' && r.editor === 'enum' ? dockEditor
+			: r.editor === 'imageChoice' ? imageChoiceEditor
 			: r.editor === 'color' ? colorEditor
 			: r.editor === 'font' ? fontEditor
 			: null;
@@ -1563,9 +1702,14 @@
 				sw.style.background = cssColor(r.value);
 				value.append(sw);
 			}
+			if (r.editor === 'imageChoice') {
+				if (r.preview) value.append(imageThumb(r.preview));
+				if (r.type === 'String') input.placeholder = T('(none)');
+			}
 			if (r.editor === 'enum') input.readOnly = true;
 			const more = el('button', 'mini', '▾');
 			more.title = T('Choose');
+			more.setAttribute('aria-label', T('Choose') + ' ' + r.name);
 			const panel = el('div', 'picker');
 			panel.dataset.pickerOf = r.name;
 			// Open stays open across the edits made in it (Top, then Right), as the flags list does.
@@ -1573,13 +1717,32 @@
 			if (open.id !== id) { open.id = id; open.names = new Set(); }
 			panel.style.display = open.names.has(r.name) ? '' : 'none';
 			more.classList.toggle('on', open.names.has(r.name));
+			more.setAttribute('aria-expanded', String(open.names.has(r.name)));
 			const toggle = (show) => {
 				panel.style.display = show ? '' : 'none';
 				more.classList.toggle('on', show);
+				more.setAttribute('aria-expanded', String(show));
 				if (show) open.names.add(r.name); else open.names.delete(r.name);
 			};
 			more.addEventListener('click', () => toggle(panel.style.display === 'none'));
-			visual(panel, r, commit);
+			visual(panel, r, r.editor === 'imageChoice' ? (v) => { toggle(false); commit(v); } : commit);
+			if (r.editor === 'imageChoice') {
+				input.addEventListener('keydown', (event) => {
+					if (event.key !== 'F4' && !(event.key === 'ArrowDown' && event.altKey)) return;
+					event.preventDefault();
+					event.stopPropagation();
+					toggle(true);
+					(panel.querySelector('.on') || panel.querySelector('button'))?.focus();
+				});
+				panel.addEventListener('keydown', (event) => {
+					if (event.key === 'Escape') {
+						event.preventDefault();
+						event.stopPropagation();
+						toggle(false);
+						input.focus();
+					}
+				});
+			}
 			value.append(input, more);
 			row.extra = panel;
 			addReset(value, id, r);
@@ -1590,6 +1753,10 @@
 			case 'bool':
 			case 'enum':
 			case 'component': {
+				if (r.name === 'Language' && r.type === 'CultureInfo') {
+					value.append(languagePicker(r.options, r.value, commit));
+					break;
+				}
 				const s = el('select');
 				const options = r.editor === 'bool' ? ['True', 'False'] : r.options || [];
 				for (const o of options) { const opt = el('option', '', optionLabel(o)); opt.value = o; s.append(opt); }
@@ -1598,10 +1765,38 @@
 				value.append(s);
 				break;
 			}
+			case 'cursor': {
+				if (r.preview) {
+					const thumb = el('img', 'thumb');
+					thumb.src = 'data:image/png;base64,' + r.preview;
+					thumb.alt = '';
+					value.append(thumb);
+				}
+				const s = el('select');
+				if (r.preview) {
+					const custom = el('option', '', T('Custom cursor'));
+					custom.value = '';
+					custom.disabled = true;
+					s.append(custom);
+				}
+				for (const name of r.options || []) { const opt = el('option', '', optionLabel(name)); opt.value = name; s.append(opt); }
+				s.value = r.value ?? '';
+				s.addEventListener('change', () => commit(s.value));
+				const pick = el('button', 'mini', '…');
+				pick.title = T('Choose a cursor (.cur)…');
+				pick.addEventListener('click', () => pickFiles(false, false, true).then((paths) => {
+					if (paths.length) apply([{ op: 'setImage', id, prop: r.name, value: paths[0] }], state.selection);
+				}));
+				value.append(s, pick);
+				break;
+			}
+			case 'shortcut':
+				shortcutEditor(value, r, commit);
+				break;
 			case 'flags': {
 				const input = textInput(r.value, commit);
 				const more = el('button', 'mini', '▾');
-				more.title = 'Choose flags';
+				more.title = T('Choose flags');
 				const panel = el('div', 'flags');
 				panel.dataset.flagsOf = r.name;
 				// Open stays open across the edits made in it: Top, then Left, then Right, without reopening.
@@ -1635,17 +1830,12 @@
 				break;
 			}
 			case 'collection': {
-				const input = textInput(r.value, () => undefined);
+				const input = textInput(T('({0} items)', (r.items || []).length), () => undefined);
 				input.readOnly = true;
 				const edit = el('button', 'mini', '…');
 				edit.title = T('Edit items, one per line');
 				edit.addEventListener('click', () => editCollection(id, r, row));
 				value.append(input, edit);
-				const open = state.openStyles;
-				if (open && open.id === id && open.name === r.name) {
-					state.openStyles = null;
-					setTimeout(() => editCollection(id, r, row), 0);
-				}
 				break;
 			}
 			case 'styles': {
@@ -1655,11 +1845,6 @@
 				edit.title = T('Edit the columns and rows: size type and size of each');
 				edit.addEventListener('click', () => editStyles(id, r, row));
 				value.append(input, edit);
-				const open = state.openStyles;
-				if (open && open.id === id && open.name === r.name) {
-					state.openStyles = null;
-					setTimeout(() => editStyles(id, r, row), 0);
-				}
 				break;
 			}
 			case 'image': {
@@ -1670,7 +1855,7 @@
 					thumb.alt = '';
 					value.append(thumb);
 				}
-				const input = textInput(r.value, () => undefined);
+				const input = textInput(r.value === '(none)' ? T('(none)') : r.value, () => undefined);
 				input.readOnly = true;
 				const pick = el('button', 'mini', '…');
 				pick.title = r.type === 'Icon' ? T('Choose an icon (.ico)…') : T('Choose a picture…');
@@ -1687,7 +1872,7 @@
 				break;
 			}
 			case 'images': {
-				const input = textInput(r.value, () => undefined);
+				const input = textInput(T('({0} images)', (r.items || []).length), () => undefined);
 				input.readOnly = true;
 				const edit = el('button', 'mini', '…');
 				edit.title = T('Edit the pictures of the list');
@@ -1746,6 +1931,7 @@
 			e.preventDefault();
 			state.smartOpen = state.smartOpen === it.id ? null : it.id;
 			refreshSelection();
+			if (state.smartOpen && state.tab === 'events') post({ type: 'properties', id: it.id });
 		});
 		canvas.append(glyph);
 		if (state.smartOpen === it.id) canvas.append(smartPanel(it, x + 16, y));
@@ -1768,14 +1954,7 @@
 			} else if (action.edit) {
 				const link = el('button', 'smart-link', T(action.label));
 				link.dataset.edit = action.edit;
-				link.addEventListener('click', () => {
-					// The grid's own editor for it, as VS's "Edit Items…" opens the collection editor.
-					state.smartOpen = null;
-					refreshSelection();
-					if (state.tab !== 'properties') { state.tab = 'properties'; remember(); renderInspector(); }
-					const button = document.querySelector(`#inspector .row[data-prop="${CSS.escape(action.edit)}"] button.mini`);
-					if (button) { button.scrollIntoView({ block: 'center' }); button.click(); }
-				});
+				link.addEventListener('click', () => openPropertyEditor(it.id, action.edit));
 				line.append(link);
 			} else {
 				const r = rows && rows.find((row) => row.name === action.prop);
@@ -1819,6 +1998,43 @@
 			return wrap;
 		}
 		return input;
+	}
+
+	function imageThumb(preview) {
+		const image = el('img', 'thumb');
+		image.alt = '';
+		image.loading = 'lazy';
+		image.src = 'data:image/png;base64,' + preview;
+		return image;
+	}
+
+	function imageChoiceEditor(panel, r, commit) {
+		const list = el('div', 'image-choices');
+		for (const [i, choice] of (r.options || []).entries()) {
+			const title = r.items?.[i] || T('(none)');
+			const button = el('button', 'image-option');
+			button.title = title;
+			const selected = choice.toLowerCase() === String(r.value || '').toLowerCase();
+			button.classList.toggle('on', selected);
+			button.setAttribute('aria-pressed', String(selected));
+			const thumb = el('span', 'image-option-icon');
+			if (r.previews?.[i]) thumb.append(imageThumb(r.previews[i]));
+			button.append(thumb, el('span', 'image-option-label', title));
+			button.addEventListener('click', () => commit(choice));
+			button.addEventListener('keydown', (event) => {
+				const target = event.key === 'ArrowDown' ? button.nextElementSibling
+					: event.key === 'ArrowUp' ? button.previousElementSibling
+					: event.key === 'Home' ? list.firstElementChild
+					: event.key === 'End' ? list.lastElementChild : null;
+				if (event.key.startsWith('Arrow') || event.key === 'Home' || event.key === 'End') {
+					event.preventDefault();
+					event.stopPropagation();
+					target?.focus();
+				}
+			});
+			list.append(button);
+		}
+		panel.append(list);
 	}
 
 	/** Anchor as VS edits it: a box with a bar to each side, each bar on or off. */
@@ -1955,6 +2171,52 @@
 		return T('{0} ({1}) — project class', m[1].slice(dot + 1), dot > 0 ? m[1].slice(0, dot) : '');
 	}
 
+	function shortcutEditor(value, r, commit) {
+		const initial = r.value === '(none)' ? T('(none)') : r.value;
+		const input = textInput(initial, (v) => commit(!v.trim() || v === T('(none)') ? '(none)' : v.trim()));
+		const record = el('button', 'mini', '⌨');
+		record.title = T('Record shortcut');
+		record.setAttribute('aria-label', record.title);
+		record.addEventListener('click', () => {
+			const controller = new AbortController();
+			const options = { signal: controller.signal, capture: true };
+			const previous = input.value;
+			const hint = T('Press a shortcut. Esc cancels, Backspace clears.');
+			input.readOnly = true;
+			input.value = '';
+			input.placeholder = T('Press keys…');
+			input.title = hint;
+			input.setAttribute('aria-label', hint);
+			record.classList.add('on');
+			showHelp(r.label || r.name, hint);
+			function stop() {
+				controller.abort();
+				input.readOnly = false;
+				input.value = previous;
+				input.placeholder = '';
+				input.removeAttribute('title');
+				input.removeAttribute('aria-label');
+				record.classList.remove('on');
+				showHelp(r.label || r.name, r.description || '');
+			}
+			input.addEventListener('blur', stop, options);
+			input.addEventListener('keydown', (e) => {
+				const keys = interaction.shortcut(e);
+				e.stopImmediatePropagation();
+				if (keys !== '' || e.key !== 'Tab') e.preventDefault();
+				if (keys === null) return;
+				stop();
+				if (keys) {
+					input.value = keys === '(none)' ? T('(none)') : keys;
+					input.blur();
+					commit(keys);
+				}
+			}, options);
+			input.focus();
+		});
+		value.append(input, record);
+	}
+
 	function textInput(val, commit) {
 		const input = el('input');
 		input.type = 'text';
@@ -2015,15 +2277,15 @@
 	function editComponents(id, r, row) {
 		const next = row.nextSibling;
 		if (next && next.classList && next.classList.contains('coll-editor')) { next.remove(); return; }
-		const lines = (r.items || []).map((text, i) => ({ id: (r.itemIds || [])[i] || '', text, separator: text === '-' && !!(r.itemIds || [])[i], type: (r.itemTypes || [])[i] }));
+		const lines = (r.items || []).map((text, i) => ({ id: (r.itemIds || [])[i] || '', text, separator: (r.itemTypes || [])[i] === 'ToolStripSeparator', type: (r.itemTypes || [])[i] }));
 		const strip = r.type === 'ToolStripItemCollection';
 		const types = r.newTypes || [];
 		const box = el('div', 'coll-editor');
 		const list = el('div', 'coll-list');
 		// A new strip item says its type ("+ToolStripComboBox"); "-" typed as a caption is a separator, as before.
 		const newId = (l) => {
-			if (!strip || !l.type) return '';
-			if (l.type === types[0] && l.text.trim() === '-') return types.includes('ToolStripSeparator') ? '+ToolStripSeparator' : '';
+			if (!types.length || !l.type) return '';
+			if (strip && l.type === types[0] && l.text.trim() === '-') return types.includes('ToolStripSeparator') ? '+ToolStripSeparator' : '';
 			return '+' + l.type;
 		};
 		const ok = () => {
@@ -2033,9 +2295,9 @@
 			list.textContent = '';
 			lines.forEach((line, i) => {
 				const n = el('div', 'coll-row');
-				if (strip) {
+				if (types.length) {
 					// The kind of item, as VS's Items Collection Editor shows it; a new one's is picked here.
-					const short = (t) => (t || '').replace(/^ToolStrip/, '') || t;
+					const short = (t) => (t || '').replace(/^ToolStrip/, '').replace(/^DataGrid(.+)Column$/, '$1') || t;
 					if (line.id) {
 						const label = el('span', 'item-type', short(line.type));
 						label.title = line.type || '';
@@ -2186,11 +2448,11 @@
 	let pickNext = 1;
 
 	/** Asks the extension for files (a picture, or several; an icon); resolves to their paths, [] when cancelled. */
-	function pickFiles(many, icon) {
+	function pickFiles(many, icon, cursor = false) {
 		const requestId = pickNext++;
 		return new Promise((resolve) => {
 			pickRequests.set(requestId, resolve);
-			post({ type: 'pickFiles', requestId, many, icon: !!icon });
+			post({ type: 'pickFiles', requestId, many, icon: !!icon, cursor });
 		});
 	}
 
@@ -2255,18 +2517,38 @@
 				current = move(current, after - size);
 			},
 		};
-		const field = (label, input) => { const l = el('label', 'tree-field'); const s = el('span', '', label); s.title = label; l.append(s, input); return l; };
+		const field = (label, input) => {
+			const l = el('label', 'tree-field');
+			const s = el('span', '', label);
+			s.title = label;
+			(input.querySelector('select') || input).setAttribute('aria-label', label);
+			l.append(s, input);
+			return l;
+		};
 		const imageSelect = (key) => {
+			const stateImage = key === 'stateImage';
+			const images = (stateImage ? r.treeStateImages : r.treeImages) || [];
+			const previews = (stateImage ? r.statePreviews : r.previews) || [];
 			const s = el('select');
 			const add = (value, text) => { const o = el('option', '', text); o.value = value; s.append(o); };
-			add('', T('(default)'));
-			for (const img of r.treeImages || []) add(img, img);
+			add('', stateImage ? T('(none)') : T('(default)'));
+			if (!stateImage) add('#-2', T('(none)'));
+			for (const img of images) add(img, img.startsWith('##') ? img.slice(1) : img);
 			const n = nodes[current];
-			if (n[key] && !(r.treeImages || []).includes(n[key])) add(n[key], n[key]);
+			if (n[key] && n[key] !== '#-2' && !images.includes(n[key])) add(n[key], n[key]);
 			s.value = n[key] || '';
 			s.dataset.field = key;
-			s.addEventListener('change', () => { n[key] = s.value; drawList(); });
-			return s;
+			const field = el('span', 'tree-image-select');
+			const thumb = el('span', 'tree-image-icon');
+			const refresh = () => {
+				const index = /^#\d+$/.test(s.value) ? Number(s.value.slice(1)) : images.indexOf(s.value);
+				thumb.replaceChildren();
+				if (previews[index]) thumb.append(imageThumb(previews[index]));
+			};
+			s.addEventListener('change', () => { n[key] = s.value; refresh(); drawList(); });
+			refresh();
+			field.append(thumb, s);
+			return field;
 		};
 		const text = (key) => {
 			const input = el('input');
@@ -2293,7 +2575,7 @@
 			nodes.forEach((n, i) => {
 				const item = el('div', 'tree-node' + (i === current ? ' on' : ''));
 				item.style.paddingLeft = (4 + n.depth * 16) + 'px';
-				const index = n.image && n.image.startsWith('#') ? Number(n.image.slice(1)) : (r.treeImages || []).indexOf(n.image);
+				const index = /^#\d+$/.test(n.image) ? Number(n.image.slice(1)) : (r.treeImages || []).indexOf(n.image);
 				const preview = (r.previews || [])[index];
 				if (preview) { const t = el('img', 'thumb'); t.src = 'data:image/png;base64,' + preview; t.alt = ''; item.append(t); }
 				item.append(document.createTextNode(n.text || '(' + n.name + ')'));

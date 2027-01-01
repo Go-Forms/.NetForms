@@ -6,7 +6,7 @@ namespace System.Windows.Forms;
 
 [DefaultEvent("CheckedChanged")]
 [DefaultProperty("Checked")]
-public class RadioButton : ButtonBase
+public partial class RadioButton : ButtonBase
 {
     private const int CircleSize = 13;
 
@@ -46,6 +46,7 @@ public class RadioButton : ButtonBase
             Invalidate();
             if (value && _autoCheck) UncheckSiblings();
             OnCheckedChanged(EventArgs.Empty);
+            AccessibilityNotifyClients(AccessibleEvents.StateChange, -1);
         }
     }
 
@@ -67,7 +68,9 @@ public class RadioButton : ButtonBase
         get => _checkAlign;
         set
         {
+            if (_checkAlign == value) return;
             _checkAlign = value;
+            AdjustSizeToPreferred();
             Invalidate();
         }
     }
@@ -83,6 +86,7 @@ public class RadioButton : ButtonBase
         {
             if (_appearance == value) return;
             _appearance = value;
+            AdjustSizeToPreferred();
             OnAppearanceChanged(EventArgs.Empty);
             Invalidate();
         }
@@ -96,7 +100,7 @@ public class RadioButton : ButtonBase
     {
         var parent = Parent;
         if (parent == null) return;
-        foreach (var sibling in parent.Controls)
+        foreach (Control sibling in parent.Controls)
         {
             if (sibling != this && sibling is RadioButton rb && rb._autoCheck && rb._checked)
             {
@@ -123,14 +127,9 @@ public class RadioButton : ButtonBase
         base.OnEnter(e);
     }
 
-    public override Size GetPreferredSize(Size proposedSize)
-    {
-        var text = TextRenderer.MeasureText(Text, Font, proposedSize, CreateTextFormatFlags() & ~TextFormatFlags.WordBreak);
-        if (_appearance == Appearance.Button) return base.GetPreferredSize(proposedSize);
-        // As CheckBox, one pixel narrower (decision 110): the measured text + 18 across, + 4 down; no text 14x13.
-        if (string.IsNullOrEmpty(Text)) return new Size(14 + Padding.Horizontal, 13 + Padding.Vertical);
-        return new Size(text.Width + 18 + Padding.Horizontal, text.Height + 4 + Padding.Vertical);
-    }
+    public override Size GetPreferredSize(Size proposedSize) => _appearance == Appearance.Button
+        ? base.GetPreferredSize(proposedSize)
+        : MeasureCheck(proposedSize, _checkAlign, radio: true);
 
     protected override void OnPaint(PaintEventArgs pevent)
     {
@@ -149,20 +148,13 @@ public class RadioButton : ButtonBase
             Color border = !enabled ? Theme.ButtonBorderDisabled : down || hot ? Theme.ButtonBorderHot : Theme.ButtonBorder;
             using (var b = new SolidBrush(face)) g.FillRectangle(b, rect);
             using (var p = new Pen(border)) g.DrawRectangle(p, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
-            TextRenderer.DrawText(g, Text, Font, rect, enabled ? ForeColor : Theme.DisabledText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            CompatibleText.Draw(g, Text, Font, DrawButtonImage(g, rect, face), enabled ? ForeColor : Theme.DisabledText, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding, UseCompatibleTextRendering);
             base.OnPaint(pevent);
             return;
         }
 
-        bool onRight = _checkAlign is ContentAlignment.TopRight or ContentAlignment.MiddleRight or ContentAlignment.BottomRight;
-        int cx = onRight ? client.Right - CircleSize : client.X;
-        int cy = _checkAlign switch
-        {
-            ContentAlignment.TopLeft or ContentAlignment.TopCenter or ContentAlignment.TopRight => client.Y,
-            ContentAlignment.BottomLeft or ContentAlignment.BottomCenter or ContentAlignment.BottomRight => client.Bottom - CircleSize,
-            _ => client.Y + (client.Height - CircleSize) / 2,
-        };
-        var circle = new Rectangle(cx, cy, CircleSize, CircleSize);
+        var alignment = RtlTranslateContent(_checkAlign);
+        var circle = Align(client, new Size(CircleSize, CircleSize), alignment);
 
         Color fill = !enabled ? Theme.ButtonFaceDisabled : pressed ? Theme.CheckFillPressed : hot ? Theme.ButtonFaceHot : Theme.CheckFill;
         Color borderColor = !enabled ? Theme.ButtonBorderDisabled : hot || pressed ? Theme.CheckBorderHot : FlatStyle == FlatStyle.Flat ? ForeColor : Theme.CheckBorder;
@@ -176,14 +168,12 @@ public class RadioButton : ButtonBase
         }
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.Default;
 
-        var textRect = onRight
-            ? new Rectangle(client.X, client.Y, Math.Max(0, client.Width - CircleSize - CheckBox.BoxTextGap), client.Height)
-            : new Rectangle(circle.Right + CheckBox.BoxTextGap, client.Y, Math.Max(0, client.Right - circle.Right - CheckBox.BoxTextGap), client.Height);
-        TextRenderer.DrawText(g, Text, Font, textRect, enabled ? ForeColor : Theme.DisabledText, CreateTextFormatFlags() | TextFormatFlags.NoPadding);
+        var textRect = DrawButtonImage(g, CheckContentRectangle(client, circle, alignment), BackColor);
+        CompatibleText.Draw(g, Text, Font, textRect, enabled ? ForeColor : Theme.DisabledText, CreateTextFormatFlags() | TextFormatFlags.NoPadding, UseCompatibleTextRendering);
 
         if (Focused && ShowFocusCues && !string.IsNullOrEmpty(Text))
         {
-            var textSize = TextRenderer.MeasureText(Text, Font, textRect.Size, CreateTextFormatFlags() | TextFormatFlags.NoPadding);
+            var textSize = MeasureFocusText(textRect.Size);
             var focus = new Rectangle(textRect.X - 1, textRect.Y + (textRect.Height - textSize.Height) / 2 - 1, Math.Min(textRect.Width, textSize.Width) + 2, textSize.Height + 2);
             ControlPaint.DrawFocusRectangle(g, focus, ForeColor, BackColor);
         }

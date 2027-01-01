@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Windows.Forms;
@@ -27,10 +28,33 @@ public sealed partial class DesignSurface
     private void SetImage(object target, string name, string? path)
     {
         var pd = FindProperty(target, name) ?? throw new DesignerEditException($"'{target.GetType().Name}' has no property '{name}'.");
-        if (pd.IsReadOnly || !IsImageProperty(pd.PropertyType)) throw new DesignerEditException($"{name} is not a picture.");
+        if (pd.IsReadOnly || !IsImageProperty(pd.PropertyType) && pd.PropertyType != typeof(Cursor))
+            throw new DesignerEditException($"{name} is not a picture.");
         object? value = null;
-        if (!string.IsNullOrEmpty(path)) value = LoadPicture(path, pd.PropertyType == typeof(Icon));
-        try { pd.SetValue(target, value); }
+        if (!string.IsNullOrEmpty(path))
+        {
+            if (pd.PropertyType == typeof(Cursor))
+            {
+                try { value = new Cursor(path); }
+                catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException)
+                {
+                    throw new DesignerEditException($"Cannot load cursor '{Path.GetFileName(path)}': {ex.Message}");
+                }
+            }
+            else value = LoadPicture(path, pd.PropertyType == typeof(Icon));
+        }
+        try
+        {
+            pd.SetValue(target, value);
+            // Image can be a computed view of an ImageList entry. Clearing that
+            // picture in the designer must also clear the reference to the entry.
+            if (value == null && name == "Image")
+            {
+                if (target is ButtonBase button) button.ImageIndex = -1;
+                else if (target is Label label) label.ImageIndex = -1;
+                else if (target is ToolStripItem item) item.ImageIndex = -1;
+            }
+        }
         catch (Exception ex) { throw new DesignerEditException($"{name} cannot be set: {Unwrap(ex).Message}", ex); }
     }
 
@@ -86,7 +110,24 @@ public sealed partial class DesignSurface
         foreach (var (key, image) in pictures) list.Images.Add(key, image);
     }
 
-    /// <summary>The grid's row for a picture: its size as the value, a thumbnail, the image editor.</summary>
+    /// <summary>A system cursor name or a preview of the embedded cursor.</summary>
+    private static void CursorRow(DesignerPropertyRow row, Cursor cursor)
+    {
+        row.Editor = "cursor";
+        var converter = TypeDescriptor.GetConverter(typeof(Cursor));
+        row.Options = converter.GetStandardValues()!.Cast<Cursor>()
+            .Select(c => converter.ConvertToInvariantString(c)!).ToList();
+        if (!cursor.IsCustom)
+        {
+            row.Value = converter.ConvertToInvariantString(cursor);
+            return;
+        }
+        row.Value = "";
+        using var bitmap = new Bitmap(cursor.Size.Width, cursor.Size.Height);
+        using (var graphics = Graphics.FromImage(bitmap)) cursor.Draw(graphics, new Rectangle(Point.Empty, cursor.Size));
+        row.Preview = Thumbnail(bitmap);
+    }
+
     private static void ImageRow(DesignerPropertyRow row, object? value)
     {
         row.Editor = "image";
@@ -115,6 +156,41 @@ public sealed partial class DesignSurface
         row.ItemIds = Enumerable.Range(0, list.Images.Count).Select(i => "#" + i).ToList();
         row.Previews = Enumerable.Range(0, list.Images.Count).Select(i => Thumbnail(list.Images[i]) ?? "").ToList();
         row.Modified = list.Images.Count > 0;
+    }
+
+    // The converter also runs in PropertyGrid, where it has a descriptor context.
+    // The webview needs both the actual property value and a picture beside it.
+    private static bool ImageChoiceRow(DesignerPropertyRow row, object target, PropertyDescriptor pd, object? value)
+    {
+        if (pd.IsReadOnly || pd.Converter is not (ImageIndexConverter or ImageKeyConverter)) return false;
+        if (RelatedImages.Find(target, pd) is not { } list || list.Images.Count == 0) return false;
+        bool index = pd.PropertyType == typeof(int);
+        row.Editor = "imageChoice";
+        row.Value = System.Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+        var keys = list.Images.Keys;
+        row.Options = new List<string>();
+        row.Items = new List<string>();
+        row.Previews = new List<string>();
+        if (!index || target is not TreeView)
+        {
+            row.Options.Add(index ? "-1" : "");
+            row.Items.Add("");
+            row.Previews.Add("");
+        }
+        var included = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < list.Images.Count; i++)
+        {
+            var key = i < keys.Count ? keys[i] : null;
+            string number = i.ToString(CultureInfo.InvariantCulture);
+            if (!index && (string.IsNullOrEmpty(key) || !included.Add(key))) continue;
+            string choice = index ? number : key!;
+            var preview = Thumbnail(list.Images[i]) ?? "";
+            row.Options.Add(choice);
+            row.Items.Add(index && !string.IsNullOrEmpty(key) ? number + " · " + key : choice);
+            row.Previews.Add(preview);
+            if (string.Equals(choice, row.Value, StringComparison.OrdinalIgnoreCase)) row.Preview = preview;
+        }
+        return true;
     }
 
     /// <summary>A PNG of the picture scaled to fit <see cref="ThumbnailSize"/>, base64; null when it cannot be drawn.</summary>

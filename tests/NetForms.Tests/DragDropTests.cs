@@ -230,6 +230,11 @@ public class DragDropTests
         Assert.False(text.GetDataPresent(DataFormats.Text, autoConvert: false));
         Assert.Contains(DataFormats.UnicodeText, text.GetFormats());
         Assert.Equal(new[] { "System.String" }, text.GetFormats(autoConvert: false));
+        // The text helpers in .NET 10 ask for the original Unicode payload. GetData
+        // also accepts the text that was synthesized from a System.String entry.
+        Assert.False(text.ContainsText());
+        Assert.Equal(string.Empty, text.GetText());
+        text.SetText("hello", TextDataFormat.Text);
         Assert.True(text.ContainsText());
         Assert.Equal("hello", text.GetText());
 

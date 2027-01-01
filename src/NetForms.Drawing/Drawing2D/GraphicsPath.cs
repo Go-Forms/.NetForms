@@ -4,7 +4,7 @@ using SkiaSharp;
 
 namespace System.Drawing.Drawing2D;
 
-public enum PathPointType : byte
+public enum PathPointType
 {
     Start = 0,
     Line = 1,
@@ -21,7 +21,7 @@ public enum PathPointType : byte
 /// figure semantics: AddLine/AddArc/AddBezier/AddCurve continue the open figure, the
 /// shape adders (rectangle, ellipse, polygon) each add a closed figure of their own.
 /// </summary>
-public sealed class GraphicsPath : ICloneable, IDisposable
+public sealed partial class GraphicsPath : MarshalByRefObject, ICloneable, IDisposable
 {
     private SKPath _path;
     private bool _figureOpen;
@@ -35,21 +35,47 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public GraphicsPath(PointF[] pts, byte[] types) : this(pts, types, FillMode.Alternate) { }
 
-    public GraphicsPath(Point[] pts, byte[] types) : this(ToPointF(pts), types, FillMode.Alternate) { }
+    public GraphicsPath(Point[] pts, byte[] types) : this(pts, types, FillMode.Alternate) { }
 
-    public GraphicsPath(PointF[] pts, byte[] types, FillMode fillMode) : this(fillMode)
+    public GraphicsPath(Point[] pts, byte[] types, FillMode fillMode)
+        : this(ToPointF(pts), types, fillMode) { }
+
+    public GraphicsPath(PointF[] pts, byte[] types, FillMode fillMode)
+        : this((pts ?? throw new ArgumentNullException(nameof(pts))).AsSpan(),
+            (types ?? throw new ArgumentNullException(nameof(types))).AsSpan(), fillMode) { }
+
+    public GraphicsPath(ReadOnlySpan<Point> pts, ReadOnlySpan<byte> types, FillMode fillMode = FillMode.Alternate)
+        : this(ToPointF(pts).AsSpan(), types, fillMode) { }
+
+    public GraphicsPath(ReadOnlySpan<PointF> pts, ReadOnlySpan<byte> types, FillMode fillMode = FillMode.Alternate)
+        : this(fillMode)
     {
-        ArgumentNullException.ThrowIfNull(pts);
-        ArgumentNullException.ThrowIfNull(types);
-        if (pts.Length != types.Length) throw new ArgumentException("Point and type arrays must have the same length.");
+        if (pts.Length != types.Length || pts.IsEmpty)
+            throw new ArgumentException("Point and type sequences must have the same nonzero length.");
+        LoadData(pts, types);
+    }
+
+    internal void LoadData(ReadOnlySpan<PointF> pts, ReadOnlySpan<byte> types)
+    {
+        var mode = FillMode;
+        Reset();
+        FillMode = mode;
+        if (pts.IsEmpty) return;
+        for (int j = 0; j < types.Length; j++)
+        {
+            byte flags = (byte)(types[j] & 0x30);
+            if (j == 0) flags |= (byte)(types[j] & 7);
+            if (flags != 0) (_tags ??= new())[j] = flags;
+        }
         int i = 0;
         while (i < pts.Length)
         {
-            var t = (PathPointType)(types[i] & (byte)PathPointType.PathTypeMask);
+            var t = i == 0 ? PathPointType.Start : (PathPointType)(types[i] & (byte)PathPointType.PathTypeMask);
             bool close = (types[i] & (byte)PathPointType.CloseSubpath) != 0;
             switch (t)
             {
                 case PathPointType.Start:
+                    if (i > 0 && (types[i - 1] & 7) == 0) { Reset(); FillMode = mode; return; }
                     _path.MoveTo(pts[i].X, pts[i].Y);
                     i++;
                     break;
@@ -63,6 +89,7 @@ public sealed class GraphicsPath : ICloneable, IDisposable
                         _path.CubicTo(pts[i].X, pts[i].Y, pts[i + 1].X, pts[i + 1].Y, pts[i + 2].X, pts[i + 2].Y);
                         close = (types[i + 2] & (byte)PathPointType.CloseSubpath) != 0;
                     }
+                    else { Reset(); FillMode = mode; return; }
                     i += 3;
                     break;
                 default:
@@ -87,10 +114,11 @@ public sealed class GraphicsPath : ICloneable, IDisposable
     public FillMode FillMode
     {
         get => _path.FillType == SKPathFillType.Winding ? FillMode.Winding : FillMode.Alternate;
-        set => _path.FillType = ToSK(value);
+        set { InvalidateHitPath(); _path.FillType = ToSK(value); }
     }
 
-    public int PointCount => GetData().points.Count;
+    public int PointCount => (_path.SegmentMasks & (SKPathSegmentMask.Quad | SKPathSegmentMask.Conic)) == 0
+        ? _path.PointCount : GetData().points.Count;
 
     public PointF[] PathPoints => GetData().points.ToArray();
 
@@ -110,6 +138,7 @@ public sealed class GraphicsPath : ICloneable, IDisposable
     /// <summary>Move to <paramref name="p"/>, or continue the current figure with a line if one is open.</summary>
     private void Begin(PointF p)
     {
+        InvalidateHitPath();
         if (_figureOpen && !_path.IsEmpty)
         {
             var last = _path.LastPoint;
@@ -126,6 +155,7 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void CloseFigure()
     {
+        InvalidateHitPath();
         if (_figureOpen)
         {
             _path.Close();
@@ -135,6 +165,7 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void CloseAllFigures()
     {
+        InvalidateHitPath();
         // Close every open contour by rebuilding the path.
         var rebuilt = new SKPath { FillType = _path.FillType };
         using var it = _path.CreateRawIterator();
@@ -166,11 +197,14 @@ public sealed class GraphicsPath : ICloneable, IDisposable
     public void Reset()
     {
         _path.Reset();
+        FillMode = FillMode.Alternate;
+        _tags = null;
         _figureOpen = false;
     }
 
     public PointF GetLastPoint()
     {
+        if (_path.IsEmpty) return PointF.Empty;
         var p = _path.LastPoint;
         return new PointF(p.X, p.Y);
     }
@@ -189,12 +223,19 @@ public sealed class GraphicsPath : ICloneable, IDisposable
         _path.LineTo(pt2.X, pt2.Y);
     }
 
-    public void AddLines(Point[] points) => AddLines(ToPointF(points));
+    public void AddLines(params Point[] points) => AddLines(Required(points));
+    public void AddLines(params PointF[] points) => AddLines(Required(points));
 
-    public void AddLines(PointF[] points)
+    public void AddLines(params ReadOnlySpan<Point> points)
     {
-        ArgumentNullException.ThrowIfNull(points);
-        if (points.Length == 0) return;
+        if (points.IsEmpty) throw new ArgumentException("At least one point is required.", nameof(points));
+        Begin(points[0]);
+        for (int i = 1; i < points.Length; i++) _path.LineTo(points[i].X, points[i].Y);
+    }
+
+    public void AddLines(params ReadOnlySpan<PointF> points)
+    {
+        if (points.IsEmpty) throw new ArgumentException("At least one point is required.", nameof(points));
         Begin(points[0]);
         for (int i = 1; i < points.Length; i++) _path.LineTo(points[i].X, points[i].Y);
     }
@@ -207,20 +248,8 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void AddArc(float x, float y, float width, float height, float startAngle, float sweepAngle) => AddArc(new RectangleF(x, y, width, height), startAngle, sweepAngle);
 
-    public void AddArc(RectangleF rect, float startAngle, float sweepAngle)
-    {
-        var oval = SkiaConvert.ToSK(rect);
-        // ArcTo with forceMoveTo=false connects from the current point, like GDI+.
-        if (!_figureOpen || _path.IsEmpty)
-        {
-            _path.ArcTo(oval, startAngle, sweepAngle, true);
-            _figureOpen = true;
-        }
-        else
-        {
-            _path.ArcTo(oval, startAngle, sweepAngle, false);
-        }
-    }
+    public void AddArc(RectangleF rect, float startAngle, float sweepAngle) =>
+        AppendArc(rect, startAngle, sweepAngle, pie: false);
 
     public void AddBezier(Point pt1, Point pt2, Point pt3, Point pt4) => AddBezier((PointF)pt1, pt2, pt3, pt4);
 
@@ -236,12 +265,14 @@ public sealed class GraphicsPath : ICloneable, IDisposable
         _path.CubicTo(pt2.X, pt2.Y, pt3.X, pt3.Y, pt4.X, pt4.Y);
     }
 
-    public void AddBeziers(Point[] points) => AddBeziers(ToPointF(points));
+    public void AddBeziers(params Point[] points) => AddBeziers(Required(points));
+    public void AddBeziers(params PointF[] points) => AddBeziers(Required(points));
+    public void AddBeziers(params ReadOnlySpan<Point> points) => AddBeziers(ToPointF(points));
 
-    public void AddBeziers(PointF[] points)
+    public void AddBeziers(params ReadOnlySpan<PointF> points)
     {
-        ArgumentNullException.ThrowIfNull(points);
-        if (points.Length < 4) throw new ArgumentException("At least four points are required.", nameof(points));
+        if (points.Length < 4 || (points.Length - 1) % 3 != 0)
+            throw new ArgumentException("A chain of cubic curves requires 3n + 1 points.");
         Begin(points[0]);
         for (int i = 1; i + 2 < points.Length; i += 3)
         {
@@ -249,37 +280,39 @@ public sealed class GraphicsPath : ICloneable, IDisposable
         }
     }
 
-    public void AddCurve(Point[] points) => AddCurve(ToPointF(points), 0.5f);
+    public void AddCurve(params Point[] points) => AddCurve(Required(points), .5f);
+    public void AddCurve(params PointF[] points) => AddCurve(Required(points), .5f);
+    public void AddCurve(Point[] points, float tension) => AddCurve(Required(points), tension);
+    public void AddCurve(PointF[] points, float tension) => AddCurve(Required(points), tension);
+    public void AddCurve(ReadOnlySpan<Point> points) => AddCurve(points, .5f);
+    public void AddCurve(params ReadOnlySpan<PointF> points) => AddCurve(points, .5f);
+    public void AddCurve(ReadOnlySpan<Point> points, float tension) => AddCurve(ToPointF(points), tension);
 
-    public void AddCurve(PointF[] points) => AddCurve(points, 0.5f);
+    public void AddCurve(ReadOnlySpan<PointF> points, float tension) =>
+        AddCurveCore(points, 0, points.Length - 1, tension);
 
-    public void AddCurve(Point[] points, float tension) => AddCurve(ToPointF(points), tension);
+    public void AddCurve(Point[] points, int offset, int numberOfSegments, float tension) =>
+        AddCurveCore(ToPointF(points), offset, numberOfSegments, tension);
 
-    public void AddCurve(PointF[] points, float tension)
+    public void AddCurve(PointF[] points, int offset, int numberOfSegments, float tension) =>
+        AddCurveCore(Required(points), offset, numberOfSegments, tension);
+
+    internal void AddCurveCore(ReadOnlySpan<PointF> points, int offset, int numberOfSegments, float tension)
     {
-        ArgumentNullException.ThrowIfNull(points);
         if (points.Length < 2) throw new ArgumentException("At least two points are required.", nameof(points));
-        AddCurve(points, 0, points.Length - 1, tension);
+        AddBeziers(CardinalSpline.ToBeziers(points, offset, numberOfSegments, tension, closed: false));
     }
 
-    public void AddCurve(Point[] points, int offset, int numberOfSegments, float tension) => AddCurve(ToPointF(points), offset, numberOfSegments, tension);
+    public void AddClosedCurve(params Point[] points) => AddClosedCurve(Required(points), .5f);
+    public void AddClosedCurve(params PointF[] points) => AddClosedCurve(Required(points), .5f);
+    public void AddClosedCurve(Point[] points, float tension) => AddClosedCurve(Required(points), tension);
+    public void AddClosedCurve(PointF[] points, float tension) => AddClosedCurve(Required(points), tension);
+    public void AddClosedCurve(params ReadOnlySpan<Point> points) => AddClosedCurve(points, .5f);
+    public void AddClosedCurve(params ReadOnlySpan<PointF> points) => AddClosedCurve(points, .5f);
+    public void AddClosedCurve(ReadOnlySpan<Point> points, float tension) => AddClosedCurve(ToPointF(points), tension);
 
-    public void AddCurve(PointF[] points, int offset, int numberOfSegments, float tension)
+    public void AddClosedCurve(ReadOnlySpan<PointF> points, float tension)
     {
-        ArgumentNullException.ThrowIfNull(points);
-        var beziers = CardinalSpline.ToBeziers(points, offset, numberOfSegments, tension, closed: false);
-        AddBeziers(beziers);
-    }
-
-    public void AddClosedCurve(Point[] points) => AddClosedCurve(ToPointF(points), 0.5f);
-
-    public void AddClosedCurve(PointF[] points) => AddClosedCurve(points, 0.5f);
-
-    public void AddClosedCurve(Point[] points, float tension) => AddClosedCurve(ToPointF(points), tension);
-
-    public void AddClosedCurve(PointF[] points, float tension)
-    {
-        ArgumentNullException.ThrowIfNull(points);
         if (points.Length < 3) throw new ArgumentException("At least three points are required.", nameof(points));
         var beziers = CardinalSpline.ToBeziers(points, 0, points.Length, tension, closed: true);
         StartFigure();
@@ -293,19 +326,25 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void AddRectangle(RectangleF rect)
     {
+        InvalidateHitPath();
+        if (rect.Width <= 0 || rect.Height <= 0) return;
         _path.AddRect(SkiaConvert.ToSK(rect));
         _figureOpen = false;
     }
 
-    public void AddRectangles(Rectangle[] rects)
+    public void AddRectangles(params Rectangle[] rects) => AddRectangles(Required(rects));
+
+    public void AddRectangles(params ReadOnlySpan<Rectangle> rects)
     {
-        ArgumentNullException.ThrowIfNull(rects);
+        if (rects.IsEmpty) throw new ArgumentException("At least one rectangle is required.", nameof(rects));
         foreach (var r in rects) AddRectangle(r);
     }
 
-    public void AddRectangles(RectangleF[] rects)
+    public void AddRectangles(params RectangleF[] rects) => AddRectangles(Required(rects));
+
+    public void AddRectangles(params ReadOnlySpan<RectangleF> rects)
     {
-        ArgumentNullException.ThrowIfNull(rects);
+        if (rects.IsEmpty) throw new ArgumentException("At least one rectangle is required.", nameof(rects));
         foreach (var r in rects) AddRectangle(r);
     }
 
@@ -317,7 +356,19 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void AddEllipse(RectangleF rect)
     {
-        _path.AddOval(SkiaConvert.ToSK(rect));
+        InvalidateHitPath();
+        // GDI+ exposes four cubic segments (13 points), starting at the right
+        // extremity. Preserve those control points in PathData and RegionData.
+        const float k = .5522847f;
+        float rx = rect.Width / 2f, ry = rect.Height / 2f;
+        float x = rect.Left + rx, y = rect.Top + ry;
+        float dx = rx * k, dy = ry * k;
+        _path.MoveTo(rect.Right, y);
+        _path.CubicTo(rect.Right, y + dy, x + dx, rect.Bottom, x, rect.Bottom);
+        _path.CubicTo(x - dx, rect.Bottom, rect.Left, y + dy, rect.Left, y);
+        _path.CubicTo(rect.Left, y - dy, x - dx, rect.Top, x, rect.Top);
+        _path.CubicTo(x + dx, rect.Top, rect.Right, y - dy, rect.Right, y);
+        _path.Close();
         _figureOpen = false;
     }
 
@@ -325,42 +376,42 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void AddPie(int x, int y, int width, int height, float startAngle, float sweepAngle) => AddPie((float)x, y, width, height, startAngle, sweepAngle);
 
-    public void AddPie(float x, float y, float width, float height, float startAngle, float sweepAngle)
+    public void AddPie(float x, float y, float width, float height, float startAngle, float sweepAngle) =>
+        AppendArc(new RectangleF(x, y, width, height), startAngle, sweepAngle, pie: true);
+
+    public void AddPolygon(params Point[] points) => AddPolygon(Required(points));
+    public void AddPolygon(params PointF[] points) => AddPolygon(Required(points));
+
+    public void AddPolygon(params ReadOnlySpan<Point> points)
     {
+        if (points.Length < 3) throw new ArgumentException("At least three points are required.", nameof(points));
         StartFigure();
-        var oval = new SKRect(x, y, x + width, y + height);
-        _path.MoveTo(oval.MidX, oval.MidY);
-        _path.ArcTo(oval, startAngle, sweepAngle, false);
-        _path.Close();
-        _figureOpen = false;
+        AddLines(points[0] == points[^1] ? points[..^1] : points);
+        CloseFigure();
     }
 
-    public void AddPolygon(Point[] points) => AddPolygon(ToPointF(points));
-
-    public void AddPolygon(PointF[] points)
+    public void AddPolygon(params ReadOnlySpan<PointF> points)
     {
-        ArgumentNullException.ThrowIfNull(points);
         if (points.Length < 3) throw new ArgumentException("At least three points are required.", nameof(points));
-        var pts = new SKPoint[points.Length];
-        for (int i = 0; i < points.Length; i++) pts[i] = new SKPoint(points[i].X, points[i].Y);
-        _path.AddPoly(pts, close: true);
-        _figureOpen = false;
+        StartFigure();
+        AddLines(points[0] == points[^1] ? points[..^1] : points);
+        CloseFigure();
     }
 
     public void AddPath(GraphicsPath addingPath, bool connect)
     {
+        InvalidateHitPath();
         ArgumentNullException.ThrowIfNull(addingPath);
-        if (connect && _figureOpen && !addingPath._path.IsEmpty)
-        {
-            var first = addingPath._path[0];
-            Begin(new PointF(first.X, first.Y));
-            _path.AddPath(addingPath._path, SKPathAddMode.Extend);
-        }
-        else
-        {
-            _path.AddPath(addingPath._path, SKPathAddMode.Append);
-        }
+        if (ReferenceEquals(this, addingPath)) throw new InvalidOperationException("The path is already in use.");
+        if (addingPath._path.IsEmpty) return;
+        int n = addingPath._tags == null ? 0 : addingPath.PointCount;
+        _path.AddPath(addingPath._path, connect && _figureOpen ? SKPathAddMode.Extend : SKPathAddMode.Append);
         _figureOpen = addingPath._figureOpen;
+        if (addingPath._tags != null)
+        {
+            int offset = PointCount - n;
+            foreach (var (index, flags) in addingPath._tags) AddTag(offset + index, flags);
+        }
     }
 
     // --- text ----------------------------------------------------------------------
@@ -376,6 +427,7 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void AddString(string s, FontFamily family, int style, float emSize, RectangleF layoutRect, StringFormat? format)
     {
+        InvalidateHitPath();
         ArgumentNullException.ThrowIfNull(family);
         if (string.IsNullOrEmpty(s)) return;
         // emSize is in world units (pixels here).
@@ -443,25 +495,28 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public bool IsVisible(float x, float y) => IsVisible(new PointF(x, y));
 
-    public bool IsVisible(PointF point) => _path.Contains(point.X, point.Y);
+    public bool IsVisible(PointF point) => Contains(HitPath, point, null);
 
-    public bool IsVisible(Point point, Graphics? graphics) => IsVisible(point);
+    public bool IsVisible(Point pt, Graphics? graphics) => IsVisible((PointF)pt, graphics);
 
-    public bool IsVisible(PointF point, Graphics? graphics) => IsVisible(point);
+    public bool IsVisible(PointF pt, Graphics? graphics) => Contains(HitPath, pt, graphics);
 
     public bool IsOutlineVisible(Point point, Pen pen) => IsOutlineVisible((PointF)point, pen);
 
-    public bool IsOutlineVisible(PointF point, Pen pen)
+    public bool IsOutlineVisible(PointF point, Pen pen) => IsOutlineVisible(point, pen, null);
+
+    public bool IsOutlineVisible(PointF pt, Pen pen, Graphics? graphics)
     {
         ArgumentNullException.ThrowIfNull(pen);
         using var paint = new SKPaint();
         pen.ApplyTo(paint);
-        using var stroke = paint.GetFillPath(_path);
-        return stroke != null && stroke.Contains(point.X, point.Y);
+        using var stroke = pen.Outline(_path, paint);
+        return Contains(stroke, pt, graphics);
     }
 
     public void Transform(Matrix matrix)
     {
+        InvalidateHitPath();
         ArgumentNullException.ThrowIfNull(matrix);
         _path.Transform(matrix.Skia);
     }
@@ -472,8 +527,11 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void Flatten(Matrix? matrix, float flatness)
     {
+        InvalidateHitPath();
         if (matrix != null) Transform(matrix);
-        // Skia keeps curves exact; approximate GDI+ flattening by re-walking curves as line segments.
+        if ((_path.SegmentMasks & ~SKPathSegmentMask.Line) == 0) return;
+        _tags = null;
+        flatness = float.IsFinite(flatness) && flatness > 0 ? Math.Max(.01f, flatness) : .25f;
         var flat = new SKPath { FillType = _path.FillType };
         using var it = _path.CreateRawIterator();
         var pts = new SKPoint[4];
@@ -507,17 +565,32 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     private static SKPoint Lerp(SKPoint a, SKPoint b, float t) => new(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
 
-    private static void FlattenCubic(SKPath into, SKPoint p0, SKPoint p1, SKPoint p2, SKPoint p3, float flatness)
+    private static void FlattenCubic(SKPath into, SKPoint p0, SKPoint p1, SKPoint p2, SKPoint p3, float flatness, int depth = 0)
     {
-        float len = SKPoint.Distance(p0, p1) + SKPoint.Distance(p1, p2) + SKPoint.Distance(p2, p3);
-        int n = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(len / Math.Max(0.01f, flatness))));
-        for (int i = 1; i <= n; i++)
+        // Bisect only where the control polygon departs from its chord. Check
+        // projections too so that a collinear curve that doubles back is preserved.
+        float x = p3.X - p0.X, y = p3.Y - p0.Y, length2 = x * x + y * y;
+        bool NearChord(SKPoint p)
         {
-            float t = i / (float)n, u = 1 - t;
-            float x = u * u * u * p0.X + 3 * u * u * t * p1.X + 3 * u * t * t * p2.X + t * t * t * p3.X;
-            float y = u * u * u * p0.Y + 3 * u * u * t * p1.Y + 3 * u * t * t * p2.Y + t * t * t * p3.Y;
-            into.LineTo(x, y);
+            float dx = p.X - p0.X, dy = p.Y - p0.Y;
+            float t = length2 == 0 ? 0 : Math.Clamp((dx * x + dy * y) / length2, 0, 1);
+            dx -= t * x;
+            dy -= t * y;
+            return dx * dx + dy * dy <= flatness * flatness;
         }
+        if (depth >= 15 || !float.IsFinite(length2) || (NearChord(p1) && NearChord(p2)))
+        {
+            into.LineTo(MathF.Floor(p3.X * 16 + .5f) / 16, MathF.Floor(p3.Y * 16 + .5f) / 16);
+            return;
+        }
+        var a = Lerp(p0, p1, .5f);
+        var b = Lerp(p1, p2, .5f);
+        var c = Lerp(p2, p3, .5f);
+        var d = Lerp(a, b, .5f);
+        var e = Lerp(b, c, .5f);
+        var mid = Lerp(d, e, .5f);
+        FlattenCubic(into, p0, a, d, mid, flatness, depth + 1);
+        FlattenCubic(into, mid, e, c, p3, flatness, depth + 1);
     }
 
     public void Widen(Pen pen) => Widen(pen, null, 0.25f);
@@ -526,28 +599,44 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     public void Widen(Pen pen, Matrix? matrix, float flatness)
     {
+        InvalidateHitPath();
         ArgumentNullException.ThrowIfNull(pen);
         using var paint = new SKPaint();
         pen.ApplyTo(paint);
-        var widened = paint.GetFillPath(_path) ?? new SKPath();
+        var widened = pen.Outline(_path, paint);
         if (matrix != null) widened.Transform(matrix.Skia);
         _path.Dispose();
+        _tags = null;
         _path = widened;
         _figureOpen = false;
     }
 
     public void Reverse()
     {
+        InvalidateHitPath();
+        if (_tags != null)
+        {
+            int n = PointCount;
+            var old = _tags;
+            _tags = null;
+            foreach (var (index, flags) in old)
+                if (index + 2 <= n) AddTag(n - index - 2, (byte)(flags & 0x30));
+        }
         var reversed = new SKPath { FillType = _path.FillType };
         reversed.AddPathReverse(_path);
         _path.Dispose();
         _path = reversed;
+        _figureOpen = !_path.IsEmpty && (PathTypes[^1] & (byte)PathPointType.CloseSubpath) == 0;
     }
 
-    public object Clone() => new GraphicsPath(new SKPath(_path), _figureOpen);
+    public object Clone() => new GraphicsPath(new SKPath(_path), _figureOpen)
+    {
+        _tags = _tags == null ? null : new(_tags)
+    };
 
     public void Dispose()
     {
+        InvalidateHitPath();
         _path.Dispose();
         GC.SuppressFinalize(this);
     }
@@ -595,6 +684,9 @@ public sealed class GraphicsPath : ICloneable, IDisposable
                     break;
             }
         }
+        if (_tags != null)
+            foreach (var (i, flags) in _tags)
+                if ((uint)i < (uint)types.Count) types[i] |= flags;
         return (points, types);
     }
 
@@ -610,7 +702,11 @@ public sealed class GraphicsPath : ICloneable, IDisposable
 
     internal static PointF[] ToPointF(Point[] pts)
     {
-        ArgumentNullException.ThrowIfNull(pts);
+        return ToPointF(Required(pts));
+    }
+
+    internal static PointF[] ToPointF(ReadOnlySpan<Point> pts)
+    {
         var r = new PointF[pts.Length];
         for (int i = 0; i < pts.Length; i++) r[i] = pts[i];
         return r;
@@ -626,11 +722,11 @@ public sealed class PathData
 /// <summary>GDI+ cardinal splines (DrawCurve/AddCurve) as cubic Béziers.</summary>
 internal static class CardinalSpline
 {
-    public static PointF[] ToBeziers(PointF[] points, int offset, int segments, float tension, bool closed)
+    public static PointF[] ToBeziers(ReadOnlySpan<PointF> points, int offset, int segments, float tension, bool closed)
     {
         if (offset < 0 || offset >= points.Length) throw new ArgumentOutOfRangeException(nameof(offset));
+        if (!closed && (segments <= 0 || segments >= points.Length - offset)) throw new ArgumentOutOfRangeException(nameof(segments));
         int count = closed ? points.Length : segments + 1;
-        if (!closed && offset + count > points.Length) throw new ArgumentOutOfRangeException(nameof(segments));
         if (count < 2) return Array.Empty<PointF>();
 
         // tension 0 = straight lines, 0.5 = GDI+ default, 1 = very loose.
@@ -650,7 +746,7 @@ internal static class CardinalSpline
         return result.ToArray();
     }
 
-    private static PointF Pt(PointF[] points, int offset, int count, int i, bool closed)
+    private static PointF Pt(ReadOnlySpan<PointF> points, int offset, int count, int i, bool closed)
     {
         if (closed)
         {

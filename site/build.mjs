@@ -13,11 +13,39 @@ const repo = path.resolve(site, '..');
 const out = path.join(repo, '_site');
 const github = 'https://github.com/Go-Forms/.NetForms';
 
+// Keep the published counts tied to the same reference report that CI checks.
+const coverage = JSON.parse(fs.readFileSync(path.join(repo, 'docs/api/coverage.json'), 'utf8'));
+
+function coverageTable(lang) {
+	const ru = lang === 'ru';
+	const number = new Intl.NumberFormat(ru ? 'ru-RU' : 'en-US', { useGrouping: 'always' });
+	const percent = new Intl.NumberFormat(ru ? 'ru-RU' : 'en-US', { style: 'percent', maximumFractionDigits: 2 });
+	const rows = [
+		['types', ru ? 'Типы' : 'Types'],
+		['declared', ru ? 'Объявления' : 'Declarations'],
+	].map(([key, label]) => {
+		const { matched, total } = coverage.totals[key];
+		for (const field of ['matched', 'total']) {
+			const sum = coverage.assemblies.reduce((n, a) => n + a.counts[key][field], 0);
+			if (sum !== coverage.totals[key][field]) throw new Error(`Inconsistent ${key} ${field} in coverage.json`);
+		}
+		if (!Number.isSafeInteger(total) || !Number.isSafeInteger(matched) || total < 1 || matched < 0 || matched > total)
+			throw new Error(`Invalid ${key} in coverage.json`);
+		// Avoid reporting 100% when rounding a nearly complete set.
+		const ratio = matched === total ? 1 : Math.min(matched / total, 0.9999);
+		return `<tr><th scope="row">${label}</th><td>${number.format(matched)} ${ru ? 'из' : 'of'} ${number.format(total)}</td><td>${percent.format(ratio)}</td></tr>`;
+	});
+	return `<table class="coverage" id="coverage">
+<thead><tr><th scope="col">API .NET 10</th><th scope="col">${ru ? 'Совпадения' : 'Matches'}</th><th scope="col">${ru ? 'Покрытие' : 'Coverage'}</th></tr></thead>
+<tbody>${rows.join('\n')}</tbody>
+</table>`;
+}
+
 // Every documentation page: its Markdown source (repository path) and where it lands on the site.
 const sections = {
 	en: {
 		lang: 'en', home: '', docs: 'docs/',
-		title: 'Documentation', other: 'ru', otherLabel: 'RU',
+		title: 'Documentation', other: 'ru', otherLabel: 'Русский',
 		nav: [
 			['docs/README.md', 'docs/index.html', 'Overview'],
 			['docs/install.md', 'docs/install.html', 'Install and set up'],
@@ -28,11 +56,11 @@ const sections = {
 			['docs/control-libraries.md', 'docs/control-libraries.html', 'Control libraries in the designer'],
 			['docs/api/README.md', 'docs/api/index.html', 'API coverage'],
 		],
-		ui: { menu: 'Contents', edit: 'Edit this page on GitHub', start: 'Get started', site: 'Home', notice: '' },
+		ui: { menu: 'Contents' },
 	},
 	ru: {
 		lang: 'ru', home: 'ru/', docs: 'ru/docs/',
-		title: 'Документация', other: 'en', otherLabel: 'EN',
+		title: 'Документация', other: 'en', otherLabel: 'English',
 		nav: [
 			['docs/ru/README.md', 'ru/docs/index.html', 'Обзор'],
 			['docs/ru/install.md', 'ru/docs/install.html', 'Установка и настройка'],
@@ -44,7 +72,7 @@ const sections = {
 			['docs/api/README.md', 'docs/api/index.html', 'Покрытие API (англ.)'],
 			['docs/RELEASING.md', 'ru/docs/releasing.html', 'Выпуск версий (для разработчиков)'],
 		],
-		ui: { menu: 'Содержание', edit: 'Исправить страницу на GitHub', start: 'Начать', site: 'Главная', notice: '' },
+		ui: { menu: 'Содержание' },
 	},
 };
 
@@ -58,7 +86,14 @@ for (const f of fs.readdirSync(path.join(repo, 'docs', 'api'))) {
 const assets = new Map([['docs/images', 'docs/images']]);
 
 function slug(text) {
-	return text.toLowerCase().replace(/<[^>]+>/g, '').replace(/[^\p{L}\p{N}\- _]/gu, '').trim().replace(/ /g, '-');
+	return text.toLowerCase().replace(/[^\p{L}\p{N}\- _]/gu, '').trim().replace(/ /g, '-');
+}
+
+// Marked has already escaped punctuation in inline HTML. Decode it once before
+// generating fragment IDs and escaping the plain title for a different context.
+function headingText(html) {
+	const chars = { '&#39;': "'", '&quot;': '"', '&amp;': '&', '&lt;': '<', '&gt;': '>' };
+	return html.replace(/<[^>]+>/g, '').replace(/&(?:#39|quot|amp|lt|gt);/g, entity => chars[entity]);
 }
 
 function escapeHtml(s) {
@@ -85,6 +120,7 @@ function resolveLink(href, from, dst) {
 
 function render(src, dst, section) {
 	const markdown = fs.readFileSync(path.join(repo, src), 'utf8');
+	const overview = src === section.nav[0][0];
 	let title = '';
 	const toc = [];
 	const marked = new Marked({ gfm: true });
@@ -92,10 +128,11 @@ function render(src, dst, section) {
 		renderer: {
 			heading({ tokens, depth }) {
 				const html = this.parser.parseInline(tokens);
-				const id = slug(html);
-				if (depth === 1 && !title) title = html.replace(/<[^>]+>/g, '');
-				if (depth === 2) toc.push([id, html.replace(/<[^>]+>/g, '')]);
-				return `<h${depth} id="${id}"><a class="anchor" href="#${id}" aria-hidden="true">#</a>${html}</h${depth}>\n`;
+				const text = headingText(html);
+				const id = slug(text);
+				if (depth === 1 && !title) title = text;
+				if (depth === 2) toc.push([id, text]);
+				return `<h${depth} id="${id}">${html}</h${depth}>\n`;
 			},
 			link({ href, title: t, tokens }) {
 				return `<a href="${escapeHtml(resolveLink(href, src, dst))}"${t ? ` title="${escapeHtml(t)}"` : ''}>${this.parser.parseInline(tokens)}</a>`;
@@ -106,60 +143,59 @@ function render(src, dst, section) {
 			table(token) {
 				return `<div class="table-scroll">${Renderer.prototype.table.call(this, token)}</div>\n`;
 			},
+			codespan(token) {
+				if (!overview) return Renderer.prototype.codespan.call(this, token);
+				// Wrap between arguments on phones without changing what users copy.
+				const words = escapeHtml(token.text).split(' ').map(word =>
+					word.includes('-') ? `<span>${word}</span>` : word);
+				return `<code>${words.join(' ')}</code>`;
+			},
 			code({ text, lang }) {
 				return `<pre class="code"${lang ? ` data-lang="${escapeHtml(lang)}"` : ''}><code>${escapeHtml(text)}</code></pre>\n`;
 			},
 		},
 	});
-	const body = marked.parse(markdown);
+	const content = marked.parse(markdown);
+	const body = overview ? content.replace('<!-- api-coverage -->', coverageTable(section.lang)) : content;
+	if (overview && body === content) throw new Error(`Missing API coverage marker in ${src}`);
 	const up = path.posix.relative(path.posix.dirname(dst), '.') || '.';
 	const rel = (p) => path.posix.relative(path.posix.dirname(dst), p) || './';
-	const nav = section.nav.map(([s, d, label]) =>
+	const nav = section.nav.map(([, d, label]) =>
 		`<li><a href="${rel(d)}"${d === dst ? ' aria-current="page"' : ''}>${escapeHtml(label)}</a></li>`).join('\n');
 	const localToc = toc.length > 2
 		? `<nav class="toc" aria-label="${section.lang === 'ru' ? 'На этой странице' : 'On this page'}"><ul>${toc.map(([id, t]) => `<li><a href="#${id}">${escapeHtml(t)}</a></li>`).join('')}</ul></nav>`
 		: '';
 	const otherSection = sections[section.other];
-	const counterpart = otherSection.nav.find(([s]) => pageKey(s) === pageKey(src))?.[1] ?? otherSection.nav[0][1];
+	const counterpart = otherSection.nav.find(([s]) => pageKey(s) === pageKey(src) && s !== src)?.[1] ?? otherSection.nav[0][1];
+	const main = overview ? `<main class="overview">${body}</main>` : `<div class="wrap docs">
+  <nav class="docs-nav" aria-label="${section.ui.menu}">
+    <details open><summary>${section.ui.menu}</summary><ul>${nav}</ul></details>
+  </nav>
+  <main class="prose">${body}</main>
+  ${localToc}
+</div>`;
 	const html = `<!doctype html>
 <html lang="${section.lang}">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(title)} — NetForms</title>
 <link rel="icon" href="${up}/assets/favicon.png" type="image/png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=JetBrains+Mono:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="${up}/assets/site.css">
-</head>
-<body class="docs-page">
-<div class="wrap">
-<header class="topbar">
-  <a class="brand" href="${rel(section.home + 'index.html')}"><img src="${up}/assets/logo.svg" alt="" width="32" height="32">NetForms</a>
-  <nav class="nav" aria-label="${section.lang === 'ru' ? 'Главное меню' : 'Main'}">
-    <a href="${rel(section.home + 'index.html')}">${section.ui.site}</a>
-    <a href="${rel(section.nav[0][1])}">${section.title}</a>
-    <a href="${github}">GitHub</a>
-    <a class="lang" href="${rel(counterpart)}" hreflang="${section.other}" lang="${section.other}" data-lang-choice="${section.other}">${section.otherLabel}</a>
-  </nav>
-</header>
-<div class="docs">
-  <nav class="docs-nav" aria-label="${section.ui.menu}">
-    <details open><summary>${section.ui.menu}</summary><ul>${nav}</ul></details>
-  </nav>
-  <main class="prose">
-${body}
-    <p class="edit"><a href="${github}/blob/main/${src}">${section.ui.edit}</a></p>
-  </main>
-  ${localToc}
-</div>
-<footer>
-  <span>NetForms · MIT</span>
-  <nav aria-label="Footer"><a href="${github}">GitHub</a><a href="https://www.nuget.org/packages/NetForms">NuGet</a></nav>
-</footer>
-</div>
 <script src="${up}/assets/site.js" defer></script>
+</head>
+<body${overview ? '' : ' class="guide"'}>
+<header class="topbar">
+  <div class="wrap">
+    <a class="brand" href="${rel(section.home + 'index.html')}"><img src="${up}/assets/logo.svg" alt="" width="32" height="32">NetForms</a>
+    <nav aria-label="${section.lang === 'ru' ? 'Главное меню' : 'Main'}">
+      <a href="${rel(section.nav[0][1])}"${overview ? ' aria-current="page"' : ''}>${section.title}</a>
+      <a href="${github}">GitHub</a>
+      <a href="${rel(counterpart)}" hreflang="${section.other}" lang="${section.other}" data-lang-choice="${section.other}">${section.otherLabel}</a>
+    </nav>
+  </div>
+</header>
+${main}
 </body>
 </html>
 `;
@@ -173,17 +209,18 @@ function pageKey(src) {
 	return src.replace(/^docs\/ru\//, 'docs/');
 }
 
-function copyDir(from, to, skip = () => false) {
+function copyDir(from, to) {
 	fs.mkdirSync(to, { recursive: true });
 	for (const e of fs.readdirSync(from, { withFileTypes: true })) {
-		if (skip(e.name)) continue;
 		const a = path.join(from, e.name), b = path.join(to, e.name);
-		if (e.isDirectory()) copyDir(a, b, skip); else fs.copyFileSync(a, b);
+		if (e.isDirectory()) copyDir(a, b); else fs.copyFileSync(a, b);
 	}
 }
 
 fs.rmSync(out, { recursive: true, force: true });
-copyDir(site, out, (name) => ['node_modules', 'build.mjs', 'package.json', 'package-lock.json', 'README.md'].includes(name));
+// Publish only the public landing pages and assets, never build scripts or test fixtures.
+for (const dir of ['assets', 'ru']) copyDir(path.join(site, dir), path.join(out, dir));
+fs.copyFileSync(path.join(site, 'index.html'), path.join(out, 'index.html'));
 for (const [from, to] of assets) copyDir(path.join(repo, from), path.join(out, to));
 let count = 0;
 for (const [src, { dst, section }] of pages) {

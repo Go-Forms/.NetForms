@@ -12,7 +12,7 @@ type FromWebview =
 	| { type: 'apply'; ops: Op[]; select?: string[] }
 	| { type: 'undo' }
 	| { type: 'menu'; id: string }
-	| { type: 'pickFiles'; requestId: number; many: boolean; icon: boolean }
+	| { type: 'pickFiles'; requestId: number; many: boolean; icon: boolean; cursor?: boolean }
 	| { type: 'redo' }
 	| { type: 'properties'; id: string }
 	| { type: 'events'; id: string }
@@ -206,7 +206,8 @@ export class DesignerSession implements vscode.Disposable {
 					const uris = await vscode.window.showOpenDialog({
 						canSelectMany: m.many,
 						defaultUri: vscode.Uri.file(path.dirname(this.file)),
-						filters: m.icon ? { [vscode.l10n.t('Icons')]: ['ico'] } : { [vscode.l10n.t('Pictures')]: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico'] },
+						filters: m.cursor ? { [vscode.l10n.t('Cursors')]: ['cur'] } :
+							m.icon ? { [vscode.l10n.t('Icons')]: ['ico'] } : { [vscode.l10n.t('Pictures')]: ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico'] },
 						openLabel: vscode.l10n.t('Choose'),
 					});
 					this.post({ type: 'pickedFiles', requestId: m.requestId, paths: (uris || []).map((u) => u.fsPath) });
@@ -380,6 +381,7 @@ function html(webview: vscode.Webview, media: vscode.Uri): string {
   <div id="status"></div>
 </div>
 <script nonce="${nonce}" src="${uri('geometry.js')}"></script>
+<script nonce="${nonce}" src="${uri('interaction.js')}"></script>
 <script nonce="${nonce}" src="${uri('designer.js')}"></script>
 </body>
 </html>`;

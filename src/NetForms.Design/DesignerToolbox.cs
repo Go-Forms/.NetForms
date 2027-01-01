@@ -19,7 +19,7 @@ public static class DesignerToolbox
         {
             "Button", "CheckBox", "CheckedListBox", "ComboBox", "DateTimePicker", "Label", "LinkLabel", "ListBox",
             "ListView", "MaskedTextBox", "MonthCalendar", "NotifyIcon", "NumericUpDown", "PictureBox", "ProgressBar",
-            "RadioButton", "RichTextBox", "TextBox", "ToolTip", "TreeView",
+            "RadioButton", "RichTextBox", "TextBox", "ToolTip", "TreeView", "WebBrowser",
         }),
         ("Containers", new[] { "FlowLayoutPanel", "GroupBox", "Panel", "SplitContainer", "TabControl", "TableLayoutPanel" }),
         ("Menus & Toolbars", new[] { "ContextMenuStrip", "MenuStrip", "StatusStrip", "ToolStrip", "ToolStripContainer" }),

@@ -15,6 +15,23 @@ namespace System.Windows.Forms;
 public class FontDialog : CommonDialog
 {
     private Font? _font;
+    private int _minSize, _maxSize;
+    private Color _color;
+    protected static readonly object EventApply = new();
+
+    protected int Options =>
+        0x40001 | (AllowSimulations ? 0 : 0x1000) | (AllowVectorFonts ? 0 : 0x800) |
+        (AllowVerticalFonts ? 0 : 0x1000000) | (AllowScriptChange ? 0 : 0x400000) |
+        (FixedPitchOnly ? 0x4000 : 0) | (FontMustExist ? 0x10000 : 0) |
+        (ScriptsOnly ? 0x400 : 0) | (ShowApply ? 0x200 : 0) |
+        (ShowEffects ? 0x100 : 0) | (ShowHelp ? 4 : 0);
+
+    protected override IntPtr HookProc(IntPtr hWnd, int msg, IntPtr wparam, IntPtr lparam)
+    {
+        if (msg == 0x0111 && ((long)wparam & 0xFFFF) == 0x402) // WM_COMMAND, Apply
+            OnApply(EventArgs.Empty);
+        return base.HookProc(hWnd, msg, wparam, lparam);
+    }
 
     public FontDialog() => Reset();
 
@@ -22,7 +39,14 @@ public class FontDialog : CommonDialog
     [Description("The font selected in the dialog box.")]
     public Font Font
     {
-        get => _font ??= Control.DefaultFont;
+        get
+        {
+            Font font = _font ?? Control.DefaultFont;
+            float size = font.SizeInPoints;
+            if (size >= MinSize && (MaxSize == 0 || size <= MaxSize)) return font;
+            return new Font(font.FontFamily, size < MinSize ? MinSize : MaxSize, font.Style,
+                GraphicsUnit.Point, font.GdiCharSet, font.GdiVerticalFont);
+        }
         set => _font = value;
     }
 
@@ -31,7 +55,7 @@ public class FontDialog : CommonDialog
     [Category("Data")]
     [Description("The color selected in the dialog box.")]
     [DefaultValue(typeof(Color), "Black")]
-    public Color Color { get; set; } = Color.Black;
+    public Color Color { get => _color.IsEmpty ? Color.Black : _color; set => _color = value; }
 
     [Category("Behavior")]
     [Description("Controls whether to show a color choice.")]
@@ -91,17 +115,37 @@ public class FontDialog : CommonDialog
     [Category("Data")]
     [Description("The minimum point size that can be Selected (or zero to disable).")]
     [DefaultValue(0)]
-    public int MinSize { get; set; }
+    public int MinSize
+    {
+        get => _minSize;
+        set
+        {
+            _minSize = Math.Max(0, value);
+            if (_maxSize > 0 && _maxSize < _minSize) _maxSize = _minSize;
+        }
+    }
 
     [Category("Data")]
     [Description("The maximum point size that can be Selected (or zero to disable).")]
     [DefaultValue(0)]
-    public int MaxSize { get; set; }
+    public int MaxSize
+    {
+        get => _maxSize;
+        set
+        {
+            _maxSize = Math.Max(0, value);
+            if (_maxSize > 0 && _maxSize < _minSize) _minSize = _maxSize;
+        }
+    }
 
     [Description("Occurs when the user clicks the Apply button.")]
-    public event EventHandler? Apply;
+    public event EventHandler? Apply
+    {
+        add => Events.AddHandler(EventApply, value);
+        remove => Events.RemoveHandler(EventApply, value);
+    }
 
-    protected virtual void OnApply(EventArgs e) => Apply?.Invoke(this, e);
+    protected virtual void OnApply(EventArgs e) => (Events[EventApply] as EventHandler)?.Invoke(this, e);
 
     public override void Reset()
     {
@@ -110,15 +154,18 @@ public class FontDialog : CommonDialog
         ShowColor = false;
         ShowEffects = true;
         ShowApply = false;
+        ShowHelp = ScriptsOnly = false;
+        AllowSimulations = AllowVectorFonts = AllowVerticalFonts = AllowScriptChange = true;
         MinSize = 0;
         MaxSize = 0;
         FixedPitchOnly = false;
         FontMustExist = false;
     }
 
-    protected override bool RunDialog(IntPtr hwndOwner)
+    protected override bool RunDialog(IntPtr hWndOwner)
     {
         using var form = new FontPickerForm(this);
+        ConnectDialog(form);
         return form.ShowDialog(OwnerWindow) == DialogResult.OK;
     }
 
@@ -139,26 +186,32 @@ public class FontDialog : CommonDialog
         private readonly CheckBox _underline;
         private readonly Panel _sample;
         private Font _selected;
+        private Color _selectedColor;
+        private readonly Button? _apply;
+        private bool _ownsFont;
+        private static string S(string text) => SystemStrings.Get(text);
 
         public FontPickerForm(FontDialog owner)
         {
             _owner = owner;
             _selected = owner.Font;
+            _ownsFont = !ReferenceEquals(_selected, owner._font) && !ReferenceEquals(_selected, Control.DefaultFont);
+            _selectedColor = owner.Color;
 
-            Text = "Font";
+            Text = S("Font");
             FormBorderStyle = FormBorderStyle.FixedDialog;
             StartPosition = FormStartPosition.CenterParent;
             MaximizeBox = false;
             MinimizeBox = false;
             ClientSize = new Size(440, 330);
 
-            Controls.Add(new Label { Text = "&Font:", Location = new Point(12, 8), AutoSize = true });
-            Controls.Add(new Label { Text = "Font st&yle:", Location = new Point(212, 8), AutoSize = true });
-            Controls.Add(new Label { Text = "&Size:", Location = new Point(338, 8), AutoSize = true });
+            Controls.Add(new Label { Text = S("&Font:"), Location = new Point(12, 8), AutoSize = true });
+            Controls.Add(new Label { Text = S("Font st&yle:"), Location = new Point(212, 8), AutoSize = true });
+            Controls.Add(new Label { Text = S("&Size:"), Location = new Point(338, 8), AutoSize = true });
 
             _familyBox = new TextBox { Location = new Point(12, 26), Size = new Size(190, 23), Text = _selected.Name };
             _styleBox = new TextBox { Location = new Point(212, 26), Size = new Size(118, 23), Text = StyleName(_selected.Style) };
-            _sizeBox = new TextBox { Location = new Point(338, 26), Size = new Size(88, 23), Text = _selected.Size.ToString(System.Globalization.CultureInfo.CurrentCulture) };
+            _sizeBox = new TextBox { Location = new Point(338, 26), Size = new Size(88, 23), Text = _selected.SizeInPoints.ToString(System.Globalization.CultureInfo.CurrentCulture) };
             Controls.Add(_familyBox);
             Controls.Add(_styleBox);
             Controls.Add(_sizeBox);
@@ -171,7 +224,7 @@ public class FontDialog : CommonDialog
             Controls.Add(_sizes);
 
             foreach (var family in InstalledFamilies()) _families.Items.Add(family);
-            _styles.Items.AddRange(new object[] { "Regular", "Bold", "Italic", "Bold Italic" });
+            _styles.Items.AddRange(new object[] { S("Regular"), S("Bold"), S("Italic"), S("Bold Italic") });
             foreach (var size in s_sizes)
             {
                 if (owner.MinSize > 0 && size < owner.MinSize) continue;
@@ -179,16 +232,29 @@ public class FontDialog : CommonDialog
                 _sizes.Items.Add(size.ToString(System.Globalization.CultureInfo.CurrentCulture));
             }
 
-            _families.SelectedIndexChanged += (_, _) => Recompose();
-            _styles.SelectedIndexChanged += (_, _) => Recompose();
-            _sizes.SelectedIndexChanged += (_, _) => Recompose();
+            _families.SelectedIndexChanged += (_, _) => SetFromList(_families, _familyBox);
+            _styles.SelectedIndexChanged += (_, _) => SetFromList(_styles, _styleBox);
+            _sizes.SelectedIndexChanged += (_, _) => SetFromList(_sizes, _sizeBox);
 
-            _underline = new CheckBox { Text = "&Underline", Location = new Point(12, 190), AutoSize = true, Checked = _selected.Underline, Visible = owner.ShowEffects };
-            _strikeout = new CheckBox { Text = "Stri&keout", Location = new Point(112, 190), AutoSize = true, Checked = _selected.Strikeout, Visible = owner.ShowEffects };
+            _underline = new CheckBox { Text = S("&Underline"), Location = new Point(12, 190), AutoSize = true, Checked = _selected.Underline, Visible = owner.ShowEffects };
+            _strikeout = new CheckBox { Text = S("Stri&keout"), Location = new Point(156, 190), AutoSize = true, Checked = _selected.Strikeout, Visible = owner.ShowEffects };
             _underline.CheckedChanged += (_, _) => Recompose();
             _strikeout.CheckedChanged += (_, _) => Recompose();
             Controls.Add(_underline);
             Controls.Add(_strikeout);
+
+            if (owner.ShowColor)
+            {
+                var choose = new Button { Text = S("&Color..."), Location = new Point(338, 186), Size = new Size(88, 26) };
+                choose.Click += (_, _) =>
+                {
+                    using var picker = new ColorDialog { Color = _selectedColor };
+                    if (picker.ShowDialog(this) != DialogResult.OK) return;
+                    _selectedColor = picker.Color;
+                    _sample!.Invalidate();
+                };
+                Controls.Add(choose);
+            }
 
             _sample = new Panel
             {
@@ -200,11 +266,11 @@ public class FontDialog : CommonDialog
             _sample.Paint += PaintSample;
             Controls.Add(_sample);
 
-            var ok = new Button { Text = "OK", Size = new Size(80, 26), Location = new Point(ClientSize.Width - 176, ClientSize.Height - 36) };
-            var cancel = new Button { Text = "Cancel", Size = new Size(80, 26), Location = new Point(ClientSize.Width - 90, ClientSize.Height - 36) };
+            var ok = new Button { Text = S("OK"), Size = new Size(80, 26), Location = new Point(ClientSize.Width - 174, ClientSize.Height - 36) };
+            var cancel = new Button { Text = S("Cancel"), Size = new Size(80, 26), Location = new Point(ClientSize.Width - 90, ClientSize.Height - 36) };
             ok.Click += (_, _) =>
             {
-                _owner.Font = _selected;
+                if (!TryCommit()) return;
                 DialogResult = DialogResult.OK;
                 Close();
             };
@@ -216,18 +282,37 @@ public class FontDialog : CommonDialog
 
             if (owner.ShowApply)
             {
-                var apply = new Button { Text = "&Apply", Size = new Size(80, 26), Location = new Point(ClientSize.Width - 262, ClientSize.Height - 36) };
-                apply.Click += (_, _) => { _owner.Font = _selected; _owner.OnApply(EventArgs.Empty); };
-                Controls.Add(apply);
+                _apply = new Button { Text = S("&Apply"), Size = new Size(108, 26), Location = new Point(ClientSize.Width - 288, ClientSize.Height - 36) };
+                _apply.Click += (_, _) =>
+                {
+                    if (TryCommit()) _owner.HookProc(Handle, 0x0111, (IntPtr)0x402, IntPtr.Zero);
+                };
+                Controls.Add(_apply);
+            }
+
+            if (owner.ShowHelp)
+            {
+                var help = new Button { Text = S("&Help"), Size = new Size(88, 26), Location = new Point(12, ClientSize.Height - 36) };
+                help.Click += (_, _) => _owner.OnHelpRequest(EventArgs.Empty);
+                Controls.Add(help);
             }
 
             SelectCurrent();
+            _familyBox.TextChanged += (_, _) => Recompose();
+            _styleBox.TextChanged += (_, _) => Recompose();
+            _sizeBox.TextChanged += (_, _) => Recompose();
+            Recompose();
         }
 
         private IEnumerable<string> InstalledFamilies()
         {
             var names = new List<string>();
-            foreach (var family in FontFamily.Families) names.Add(family.Name);
+            foreach (var family in FontFamily.Families)
+            {
+                if (!_owner.AllowVerticalFonts && family.Name.StartsWith('@')) continue;
+                if (_owner.FixedPitchOnly && !FontResolver.Resolve(family.Name, FontStyle.Regular).IsFixedPitch) continue;
+                names.Add(family.Name);
+            }
             names.Sort(StringComparer.CurrentCultureIgnoreCase);
             return names;
         }
@@ -236,8 +321,9 @@ public class FontDialog : CommonDialog
         {
             int family = _families.FindStringExact(_selected.Name);
             if (family >= 0) _families.SelectedIndex = family;
+            else if (_owner.FixedPitchOnly && _families.Items.Count > 0) _families.SelectedIndex = 0;
             _styles.SelectedIndex = _styles.Items.IndexOf(StyleName(_selected.Style));
-            int size = _sizes.Items.IndexOf(_selected.Size.ToString(System.Globalization.CultureInfo.CurrentCulture));
+            int size = _sizes.Items.IndexOf(_selected.SizeInPoints.ToString(System.Globalization.CultureInfo.CurrentCulture));
             if (size >= 0) _sizes.SelectedIndex = size;
         }
 
@@ -245,40 +331,60 @@ public class FontDialog : CommonDialog
         {
             bool bold = (style & FontStyle.Bold) != 0;
             bool italic = (style & FontStyle.Italic) != 0;
-            return bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular";
+            return S(bold && italic ? "Bold Italic" : bold ? "Bold" : italic ? "Italic" : "Regular");
         }
 
-        private void Recompose()
+        private static void SetFromList(ListBox list, TextBox box)
         {
-            string family = _families.SelectedItem as string ?? _selected.Name;
-            string styleName = _styles.SelectedItem as string ?? "Regular";
-            float size = _selected.Size;
-            if (_sizes.SelectedItem is string text && float.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.CurrentCulture, out float parsed))
-            {
-                size = parsed;
-            }
+            if (list.SelectedItem is string value) box.Text = value;
+        }
 
-            var style = styleName switch
-            {
-                "Bold" => FontStyle.Bold,
-                "Italic" => FontStyle.Italic,
-                "Bold Italic" => FontStyle.Bold | FontStyle.Italic,
-                _ => FontStyle.Regular,
-            };
+        private bool TryCommit()
+        {
+            if (!Recompose()) return false;
+            _owner.Font = _selected;
+            _ownsFont = false;
+            if (_owner.ShowColor) _owner.Color = _selectedColor;
+            return true;
+        }
+
+        private bool Recompose()
+        {
+            string family = _familyBox.Text.Trim();
+            int styleIndex = _styles.FindStringExact(_styleBox.Text.Trim());
+            bool valid = float.TryParse(_sizeBox.Text, Globalization.NumberStyles.Float, Globalization.CultureInfo.CurrentCulture, out float size)
+                && float.IsFinite(size) && size > 0 && size >= _owner.MinSize && (_owner.MaxSize == 0 || size <= _owner.MaxSize)
+                && styleIndex >= 0 && family.Length > 0 && (_owner.AllowVerticalFonts || !family.StartsWith('@'))
+                && (!(_owner.FontMustExist || _owner.FixedPitchOnly) || _families.FindStringExact(family) >= 0);
+            if (AcceptButton is Button ok) ok.Enabled = valid;
+            if (_apply != null) _apply.Enabled = valid;
+            if (!valid) return false;
+
+            // The first four FontStyle values are Regular, Bold, Italic, Bold | Italic.
+            var style = (FontStyle)styleIndex;
             if (_underline.Checked) style |= FontStyle.Underline;
             if (_strikeout.Checked) style |= FontStyle.Strikeout;
-
-            _selected = new Font(family, size, style);
-            _familyBox.Text = family;
-            _styleBox.Text = styleName;
-            _sizeBox.Text = size.ToString(System.Globalization.CultureInfo.CurrentCulture);
+            if (!_selected.Name.Equals(family, StringComparison.OrdinalIgnoreCase) || _selected.SizeInPoints != size || _selected.Style != style)
+            {
+                var previous = _selected;
+                _selected = new Font(family, size, style, GraphicsUnit.Point, previous.GdiCharSet, family.StartsWith('@'));
+                if (_ownsFont) previous.Dispose();
+                _ownsFont = true;
+            }
             _sample.Invalidate();
+            return true;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && _ownsFont) _selected.Dispose();
+            base.Dispose(disposing);
         }
 
         private void PaintSample(object? sender, PaintEventArgs e)
         {
             var rect = _sample.ClientRectangle;
-            TextRenderer.DrawText(e.Graphics, "AaBbYyZz", _selected, rect, _owner.ShowColor ? _owner.Color : SystemColors.ControlText,
+            TextRenderer.DrawText(e.Graphics, "AaBbYyZz", _selected, rect, _owner.ShowColor ? _selectedColor : SystemColors.ControlText,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
         }
     }

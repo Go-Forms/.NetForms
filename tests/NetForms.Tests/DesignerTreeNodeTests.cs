@@ -57,7 +57,7 @@ public sealed class DesignerTreeNodeTests
 
         // Read back: the same tree.
         var again = s.GetProperties("treeView1").Single(r => r.Name == "Nodes").TreeNodes!;
-        Assert.Equal(new[] { ("Root", 0, "rootNode"), ("Child", 1, "Child"), ("Second", 0, "Second"), ("Third", 1, "Node0") }, again.Select(n => (n.Text, n.Depth, n.Name)));
+        Assert.Equal(new[] { ("Root", 0, "rootNode"), ("Child", 1, "Child"), ("Second", 0, "Second"), ("Third", 1, "Node0") }, again.Select(n => (n.Text, n.Depth, n.Name!)));
         Assert.Equal(("#1", "open", "home"), (again[2].Image, again[2].SelectedImage, again[0].Tag));
     }
 

@@ -63,6 +63,61 @@ public sealed class DesignerImageTests : IDisposable
     private static DesignerOp SetImage(string id, string prop, string path) => new() { Op = "setImage", Id = id, Prop = prop, Value = path };
 
     [Fact]
+    public void CursorFileIsEmbeddedReopenedAndCanBeReplacedByName()
+    {
+        var path = CopyHelloForms();
+        var file = Path.Combine(_dir, "test.cur");
+        var data = CursorTests.MakeCursor();
+        File.WriteAllBytes(file, data);
+        using (var surface = DesignSurface.Open(path))
+        {
+            surface.AutoSave = true;
+            var row = surface.GetProperties("button1").Single(r => r.Name == "Cursor");
+            Assert.Equal("cursor", row.Editor);
+            Assert.Contains("Hand", row.Options!);
+            surface.Apply([SetImage("button1", "Cursor", file)]);
+            Assert.Contains("resources.GetObject(\"button1.Cursor\")", surface.Source);
+            Assert.DoesNotContain(_dir, surface.Source);
+        }
+        File.Delete(file);
+        using var again = DesignSurface.Open(path);
+        var prop = again.GetProperties("button1").Single(r => r.Name == "Cursor");
+        Assert.NotEmpty(prop.Preview!);
+        var cursor = ((Control)again.Model.Find("button1")!.Instance).Cursor;
+        Assert.Equal(new Point(3, 5), cursor.HotSpot);
+        Assert.Equal(data, cursor.Source);
+        again.Apply([new DesignerOp { Op = "setProp", Id = "button1", Prop = "Cursor", Value = "Hand" }]);
+        Assert.Contains("Cursors.Hand", again.Source);
+        Assert.DoesNotContain("resources.GetObject(\"button1.Cursor\")", again.Source);
+        again.Undo();
+        Assert.NotEmpty(again.GetProperties("button1").Single(r => r.Name == "Cursor").Preview!);
+    }
+
+    [Fact]
+    public void NewBrowserCanBeConfiguredInTheSameBatchWithoutFetchingItsUrl()
+    {
+        var path = CopyHelloForms();
+        const string url = "https://example.invalid/preview";
+        using (var surface = DesignSurface.Open(path))
+        {
+            surface.AutoSave = true;
+            surface.Apply([
+                new DesignerOp { Op = "add", Type = "System.Windows.Forms.WebBrowser", Id = "page" },
+                new DesignerOp { Op = "setProp", Id = "page", Prop = "Url", Value = url }
+            ]);
+            var page = Assert.IsType<WebBrowser>(surface.Model.Find("page")!.Instance);
+            Assert.False(page.IsBusy);
+            Assert.Null(page.Document);
+            Assert.Contains(url, surface.Source);
+        }
+        using var again = DesignSurface.Open(path);
+        var restored = Assert.IsType<WebBrowser>(again.Model.Find("page")!.Instance);
+        Assert.Equal(url, restored.Url?.AbsoluteUri);
+        Assert.False(restored.IsBusy);
+        Assert.Null(restored.Document);
+    }
+
+    [Fact]
     public void APictureFromAFileGoesToTheResxAndReadsBack()
     {
         var path = CopyHelloForms();
@@ -143,6 +198,90 @@ public sealed class DesignerImageTests : IDisposable
         Assert.Single(list.Images);
         Assert.Equal("first", list.Images.Keys[0]);
         Assert.Equal(Color.Blue.ToArgb(), ((Bitmap)list.Images[0]).GetPixel(8, 8).ToArgb());
+    }
+
+    [Fact]
+    public void ImageKeysAndIndicesShowThumbnailsAndSaveReferencesInsteadOfDuplicateBitmaps()
+    {
+        var path = CopyHelloForms();
+        using (var surface = DesignSurface.Open(path))
+        {
+            surface.AutoSave = true;
+            surface.Apply([
+                new DesignerOp { Op = "add", Type = "System.Windows.Forms.ImageList" },
+                new DesignerOp { Op = "setImages", Id = "imageList1", Values = ["red", "blue"],
+                    Ids = [Png("red.png", 16, Color.Red), Png("blue.png", 16, Color.Blue)] },
+                new DesignerOp { Op = "setProp", Id = "button1", Prop = "ImageList", Value = "imageList1" },
+                new DesignerOp { Op = "setProp", Id = "label1", Prop = "ImageList", Value = "imageList1" },
+                new DesignerOp { Op = "setProp", Id = "button1", Prop = "ImageKey", Value = "blue" },
+                new DesignerOp { Op = "setProp", Id = "label1", Prop = "ImageIndex", Value = "0" },
+            ]);
+            var key = surface.GetProperties("button1").Single(r => r.Name == "ImageKey");
+            var index = surface.GetProperties("label1").Single(r => r.Name == "ImageIndex");
+            Assert.Equal("imageChoice", key.Editor);
+            Assert.Equal(["", "red", "blue"], key.Options);
+            Assert.Equal(["-1", "0", "1"], index.Options);
+            Assert.Equal("0 · red", index.Items![1]);
+            Assert.NotEmpty(key.Preview!);
+            Assert.Equal(key.Previews![2], key.Preview);
+            Assert.Equal(key.Previews[1], index.Preview);
+            Assert.NotEqual(index.Preview, key.Preview);
+            Assert.Contains("button1.ImageKey = \"blue\";", surface.Source);
+            Assert.Contains("label1.ImageIndex = 0;", surface.Source);
+            Assert.DoesNotContain("button1.Image =", surface.Source);
+            Assert.DoesNotContain("button1.Image", surface.ResxSource);
+            Assert.DoesNotContain("label1.Image", surface.ResxSource);
+        }
+        using var again = DesignSurface.Open(path);
+        var button = (Button)again.Model.Find("button1")!.Instance;
+        var label = (Label)again.Model.Find("label1")!.Instance;
+        Assert.Same(button.ImageList, label.ImageList);
+        Assert.Equal(Color.Blue.ToArgb(), ((Bitmap)button.Image!).GetPixel(8, 8).ToArgb());
+        Assert.Equal(Color.Red.ToArgb(), ((Bitmap)label.Image!).GetPixel(8, 8).ToArgb());
+        again.Apply([new DesignerOp { Op = "setProp", Id = "button1", Prop = "ImageIndex", Value = "0" }]);
+        Assert.DoesNotContain("button1.ImageKey", again.Source);
+        Assert.Contains("button1.ImageIndex = 0;", again.Source);
+        Assert.True(again.Undo());
+        Assert.Contains("button1.ImageKey = \"blue\";", again.Source);
+        again.Apply([SetImage("button1", "Image", ""), SetImage("label1", "Image", "")]);
+        foreach (var id in new[] { "button1", "label1" })
+        {
+            Assert.Contains(id + ".ImageList =", again.Source);
+            Assert.DoesNotContain(id + ".ImageKey =", again.Source);
+            Assert.DoesNotContain(id + ".ImageIndex =", again.Source);
+            Assert.Null(again.GetProperties(id).Single(r => r.Name == "Image").Preview);
+        }
+    }
+
+    [Fact]
+    public void TreeEditorUsesTheStateImageListAndDistinguishesLiteralHashKeys()
+    {
+        var path = CopyHelloForms();
+        using (var surface = DesignSurface.Open(path))
+        {
+            surface.AutoSave = true;
+            surface.Apply([
+                new DesignerOp { Op = "add", Type = "System.Windows.Forms.ImageList" },
+                new DesignerOp { Op = "add", Type = "System.Windows.Forms.ImageList" },
+                new DesignerOp { Op = "add", Type = "System.Windows.Forms.TreeView" },
+                new DesignerOp { Op = "setImages", Id = "imageList1", Values = ["#5"], Ids = [Png("ico.png", 16, Color.Red)] },
+                new DesignerOp { Op = "setImages", Id = "imageList2", Values = ["done"], Ids = [Png("done.png", 16, Color.Green)] },
+                new DesignerOp { Op = "setProp", Id = "treeView1", Prop = "ImageList", Value = "imageList1" },
+                new DesignerOp { Op = "setProp", Id = "treeView1", Prop = "StateImageList", Value = "imageList2" },
+                new DesignerOp { Op = "setTreeNodes", Id = "treeView1",
+                    Value = """[{"text":"Work","image":"##5","selectedImage":"#-2","stateImage":"done"}]""" },
+            ]);
+            var row = surface.GetProperties("treeView1").Single(p => p.Name == "Nodes");
+            Assert.Equal(["##5"], row.TreeImages);
+            Assert.Equal(["done"], row.TreeStateImages);
+            Assert.NotEqual(row.Previews![0], row.StatePreviews![0]);
+            var data = Assert.Single(row.TreeNodes!);
+            Assert.Equal(("##5", "#-2", "done"), (data.Image, data.SelectedImage, data.StateImage));
+        }
+        using var again = DesignSurface.Open(path);
+        var tree = (TreeView)again.Model.Find("treeView1")!.Instance;
+        var node = tree.Nodes[0];
+        Assert.Equal(("#5", -2, "done"), (node.ImageKey, node.SelectedImageIndex, node.StateImageKey));
     }
 
     [Fact]

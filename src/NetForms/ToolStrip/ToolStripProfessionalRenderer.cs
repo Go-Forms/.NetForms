@@ -35,7 +35,7 @@ public class ProfessionalColorTable
     public virtual Color CheckPressedBackground => Theme.MenuCheckBackground;
 
     public virtual Color GripDark => Theme.StripGrip;
-    public virtual Color GripLight => Color.White;
+    public virtual Color GripLight => Application.IsDarkModeEnabled ? SystemColors.ControlLight : Color.White;
 
     public virtual Color ImageMarginGradientBegin => Theme.MenuImageMargin;
     public virtual Color ImageMarginGradientMiddle => Theme.MenuImageMargin;
@@ -56,8 +56,9 @@ public class ProfessionalColorTable
     public virtual Color MenuBorder => Theme.MenuBorder;
 
     public virtual Color SeparatorDark => Theme.StripSeparator;
-    public virtual Color SeparatorLight => Color.White;
+    public virtual Color SeparatorLight => Application.IsDarkModeEnabled ? SystemColors.ControlLight : Color.White;
 
+    public virtual Color StatusStripBorder => ToolStripBorder;
     public virtual Color StatusStripGradientBegin => Theme.StatusStripBackground;
     public virtual Color StatusStripGradientEnd => Theme.StatusStripBackground;
 
@@ -87,20 +88,62 @@ public static class ProfessionalColors
     internal static ProfessionalColorTable ColorTable => s_table;
 
     public static Color ButtonSelectedHighlight => s_table.ButtonSelectedHighlight;
+    public static Color ButtonSelectedHighlightBorder => s_table.ButtonSelectedHighlightBorder;
     public static Color ButtonPressedHighlight => s_table.ButtonPressedHighlight;
+    public static Color ButtonPressedHighlightBorder => s_table.ButtonPressedHighlightBorder;
     public static Color ButtonCheckedHighlight => s_table.ButtonCheckedHighlight;
+    public static Color ButtonCheckedHighlightBorder => s_table.ButtonCheckedHighlightBorder;
+    public static Color ButtonPressedBorder => s_table.ButtonPressedBorder;
+    public static Color ButtonSelectedBorder => s_table.ButtonSelectedBorder;
+    public static Color ButtonCheckedGradientBegin => s_table.ButtonCheckedGradientBegin;
+    public static Color ButtonCheckedGradientMiddle => s_table.ButtonCheckedGradientMiddle;
+    public static Color ButtonCheckedGradientEnd => s_table.ButtonCheckedGradientEnd;
+    public static Color ButtonSelectedGradientBegin => s_table.ButtonSelectedGradientBegin;
+    public static Color ButtonSelectedGradientMiddle => s_table.ButtonSelectedGradientMiddle;
+    public static Color ButtonSelectedGradientEnd => s_table.ButtonSelectedGradientEnd;
+    public static Color ButtonPressedGradientBegin => s_table.ButtonPressedGradientBegin;
+    public static Color ButtonPressedGradientMiddle => s_table.ButtonPressedGradientMiddle;
+    public static Color ButtonPressedGradientEnd => s_table.ButtonPressedGradientEnd;
     public static Color CheckBackground => s_table.CheckBackground;
+    public static Color CheckSelectedBackground => s_table.CheckSelectedBackground;
+    public static Color CheckPressedBackground => s_table.CheckPressedBackground;
     public static Color GripDark => s_table.GripDark;
     public static Color GripLight => s_table.GripLight;
-    public static Color MenuBorder => s_table.MenuBorder;
-    public static Color MenuItemBorder => s_table.MenuItemBorder;
+    public static Color ImageMarginGradientBegin => s_table.ImageMarginGradientBegin;
+    public static Color ImageMarginGradientMiddle => s_table.ImageMarginGradientMiddle;
+    public static Color ImageMarginGradientEnd => s_table.ImageMarginGradientEnd;
+    public static Color ImageMarginRevealedGradientBegin => s_table.ImageMarginRevealedGradientBegin;
+    public static Color ImageMarginRevealedGradientMiddle => s_table.ImageMarginRevealedGradientMiddle;
+    public static Color ImageMarginRevealedGradientEnd => s_table.ImageMarginRevealedGradientEnd;
+    public static Color MenuStripGradientBegin => s_table.MenuStripGradientBegin;
+    public static Color MenuStripGradientEnd => s_table.MenuStripGradientEnd;
     public static Color MenuItemSelected => s_table.MenuItemSelected;
+    public static Color MenuItemSelectedGradientBegin => s_table.MenuItemSelectedGradientBegin;
+    public static Color MenuItemSelectedGradientEnd => s_table.MenuItemSelectedGradientEnd;
+    public static Color MenuItemPressedGradientBegin => s_table.MenuItemPressedGradientBegin;
+    public static Color MenuItemPressedGradientMiddle => s_table.MenuItemPressedGradientMiddle;
+    public static Color MenuItemPressedGradientEnd => s_table.MenuItemPressedGradientEnd;
+    public static Color MenuItemBorder => s_table.MenuItemBorder;
+    public static Color MenuBorder => s_table.MenuBorder;
     public static Color SeparatorDark => s_table.SeparatorDark;
     public static Color SeparatorLight => s_table.SeparatorLight;
+    public static Color StatusStripBorder => s_table.StatusStripBorder;
+    public static Color StatusStripGradientBegin => s_table.StatusStripGradientBegin;
+    public static Color StatusStripGradientEnd => s_table.StatusStripGradientEnd;
     public static Color ToolStripBorder => s_table.ToolStripBorder;
     public static Color ToolStripDropDownBackground => s_table.ToolStripDropDownBackground;
     public static Color ToolStripGradientBegin => s_table.ToolStripGradientBegin;
+    public static Color ToolStripGradientMiddle => s_table.ToolStripGradientMiddle;
     public static Color ToolStripGradientEnd => s_table.ToolStripGradientEnd;
+    public static Color ToolStripContentPanelGradientBegin => s_table.ToolStripContentPanelGradientBegin;
+    public static Color ToolStripContentPanelGradientEnd => s_table.ToolStripContentPanelGradientEnd;
+    public static Color ToolStripPanelGradientBegin => s_table.ToolStripPanelGradientBegin;
+    public static Color ToolStripPanelGradientEnd => s_table.ToolStripPanelGradientEnd;
+    public static Color OverflowButtonGradientBegin => s_table.OverflowButtonGradientBegin;
+    public static Color OverflowButtonGradientMiddle => s_table.OverflowButtonGradientMiddle;
+    public static Color OverflowButtonGradientEnd => s_table.OverflowButtonGradientEnd;
+    public static Color RaftingContainerGradientBegin => s_table.RaftingContainerGradientBegin;
+    public static Color RaftingContainerGradientEnd => s_table.RaftingContainerGradientEnd;
 }
 
 /// <summary>

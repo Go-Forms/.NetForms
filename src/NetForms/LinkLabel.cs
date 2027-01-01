@@ -3,8 +3,17 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 
 namespace System.Windows.Forms;
+
+public enum LinkState
+{
+    Normal = 0,
+    Hover = 1,
+    Active = 2,
+    Visited = 4,
+}
 
 public enum LinkBehavior
 {
@@ -32,7 +41,7 @@ public class LinkLabelLinkClickedEventArgs : EventArgs
 
 /// <summary>A label whose whole text (by default) or given ranges of it act as hyperlinks.</summary>
 [DefaultEvent("LinkClicked")]
-public class LinkLabel : Label
+public class LinkLabel : Label, IButtonControl
 {
     private readonly LinkCollection _links;
     private Color _linkColor = Theme.LinkText;
@@ -42,18 +51,81 @@ public class LinkLabel : Label
     private LinkBehavior _linkBehavior = LinkBehavior.SystemDefault;
     private Link? _hoverLink;
     private Link? _pressedLink;
-    private Link? _wholeTextLink;
+    private readonly List<Link> _linkItems = new();
+    private int[]? _textElements;
 
     public LinkLabel()
     {
         _links = new LinkCollection(this);
+        _linkItems.Add(new Link(0, -1) { Owner = this });
         SetStyle(ControlStyles.Selectable, true);
         // A link label with no text has nothing to tab to; WinForms turns TabStop on as soon as
         // there is a link to visit (see OnTextChanged / the LinkCollection).
         TabStop = false;
     }
 
-    protected override Cursor DefaultCursor => Cursors.Hand;
+    DialogResult IButtonControl.DialogResult
+    {
+        get;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(DialogResult));
+            field = value;
+        }
+    }
+
+    void IButtonControl.NotifyDefault(bool value) { }
+
+    void IButtonControl.PerformClick() => ActivateLink(MouseButtons.Left);
+
+    private Link? _focusedLink;
+
+    private bool CanActivate(Link? link) =>
+        link is { Enabled: true, Length: > 0 } && link.Owner == this && (uint)link.Start < (uint)TextElements.Length;
+
+    private Link? CurrentLink => CanActivate(_focusedLink) ? _focusedLink : _linkItems.Find(CanActivate);
+
+    private bool ActivateLink(MouseButtons button)
+    {
+        if (CurrentLink is not { } link) return false;
+        OnLinkClicked(new LinkLabelLinkClickedEventArgs(link, button));
+        return true;
+    }
+
+    protected override void OnGotFocus(EventArgs e)
+    {
+        _focusedLink = (ModifierKeys & Keys.Shift) == 0 ? CurrentLink : _linkItems.FindLast(CanActivate);
+        base.OnGotFocus(e);
+        Invalidate();
+    }
+
+    protected override void OnLostFocus(EventArgs e)
+    {
+        _focusedLink = null;
+        _pressedLink = null;
+        base.OnLostFocus(e);
+        Invalidate();
+    }
+
+    protected override bool ProcessDialogKey(Keys keyData)
+    {
+        var key = keyData & Keys.KeyCode;
+        if ((keyData & (Keys.Alt | Keys.Control)) == 0 && key is Keys.Tab or Keys.Left or Keys.Right or Keys.Up or Keys.Down)
+        {
+            bool forward = key == Keys.Tab ? (keyData & Keys.Shift) == 0 : key is Keys.Right or Keys.Down;
+            int step = forward ? 1 : -1;
+            int start = CurrentLink is { } current ? _linkItems.IndexOf(current) : forward ? -1 : _linkItems.Count;
+            for (int i = start + step; (uint)i < (uint)_linkItems.Count; i += step)
+            {
+                if (!CanActivate(_linkItems[i])) continue;
+                _focusedLink = _linkItems[i];
+                FindForm()?.ShowFocusCuesFromKeyboard();
+                Invalidate();
+                return true;
+            }
+        }
+        return base.ProcessDialogKey(keyData);
+    }
 
     private Cursor? _overrideCursor;
 
@@ -72,7 +144,7 @@ public class LinkLabel : Label
         }
     }
 
-    internal override Cursor EffectiveCursor => _overrideCursor ?? Cursor;
+    internal override Cursor EffectiveCursor => _overrideCursor ?? (_hoverLink is { Enabled: true } ? Cursors.Hand : Cursor);
 
     /// <summary>The link at (<paramref name="x"/>, <paramref name="y"/>) in client coordinates, or null.</summary>
     protected Link? PointInLink(int x, int y) => LinkAt(new Point(x, y));
@@ -112,24 +184,38 @@ public class LinkLabel : Label
     [Category("Behavior")]
     [Description("Determines the underline behavior of the hyperlink.")]
     [DefaultValue(LinkBehavior.SystemDefault)]
-    public LinkBehavior LinkBehavior { get => _linkBehavior; set { _linkBehavior = value; Invalidate(); } }
+    public LinkBehavior LinkBehavior
+    {
+        get => _linkBehavior;
+        set
+        {
+            if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(LinkBehavior));
+            _linkBehavior = value;
+            Invalidate();
+        }
+    }
 
     [Category("Behavior")]
     [Description("Portion of the text in the label to render as a hyperlink.")]
     [Localizable(true)]
     public LinkArea LinkArea
     {
-        get => _links.Count == 0 ? new LinkArea(0, Text.Length) : new LinkArea(_links[0].Start, _links[0].Length);
+        get => _links.Count == 0 ? default : new LinkArea(_links[0].Start, _links[0].Length);
         set
         {
+            if (value.Start < 0 || value.Length < -1) throw new ArgumentOutOfRangeException(nameof(LinkArea));
             _links.Clear();
-            _links.Add(value.Start, value.Length);
+            if (!value.IsEmpty)
+            {
+                _linkItems.Add(new Link(value.Start, value.Length) { Owner = this });
+                UpdateLinks();
+            }
         }
     }
 
     /// <summary>The implicit single link over the whole text is not written.</summary>
     internal bool ShouldSerializeLinkArea() =>
-        _links.Count > 0 && !(_links.Count == 1 && _links[0].Start == 0 && _links[0].Length == Text.Length);
+        _links.Count != 1 || _links[0].Start != 0 || _links[0].RawLength != -1;
 
     [Category("Appearance")]
     [Description("Determines if the hyperlink should be rendered as visited.")]
@@ -139,65 +225,120 @@ public class LinkLabel : Label
         get => _links.Count > 0 && _links[0].Visited;
         set
         {
-            if (_links.Count == 0) _links.Add(0, Text.Length);
+            if (_links.Count == 0) _links.Add(0, 0);
             _links[0].Visited = value;
         }
     }
 
     protected virtual void OnLinkClicked(LinkLabelLinkClickedEventArgs e) => LinkClicked?.Invoke(this, e);
 
-    /// <summary>
-    /// WinForms' UpdateSelectability: a link label is a tab stop exactly while there is something
-    /// to visit, which is why a freshly constructed one reports TabStop false.
-    /// </summary>
+    /// <summary>Link ranges count text elements. Convert to UTF-16 offsets only when slicing the string.</summary>
+    private int[] TextElements => _textElements ??= StringInfo.ParseCombiningCharacters(Text);
+    private int TextOffset(long element) => element < 0 ? 0 : element < TextElements.Length ? TextElements[element] : Text.Length;
+
     protected override void OnTextChanged(EventArgs e)
     {
+        _layout = null;
+        _textElements = null;
         base.OnTextChanged(e);
-        TabStop = Text.Length > 0;
+        UpdateSelectability();
     }
 
-    /// <summary>The effective links: explicit ones, or the whole text when none were defined.</summary>
-    private IEnumerable<Link> EffectiveLinks()
+    private void UpdateSelectability()
     {
-        if (_links.Count > 0) return _links;
-        if (_wholeTextLink == null || _wholeTextLink.Length != Text.Length) _wholeTextLink = new Link(0, Text.Length) { Owner = this };
-        return new[] { _wholeTextLink };
+        TabStop = _linkItems.Exists(link => link.Start >= 0 && link.Start < TextElements.Length && link.Length > 0);
     }
 
-    private Link? LinkAt(Point p)
+    private void UpdateLinks()
     {
-        int index = CharIndexAt(p);
-        if (index < 0) return null;
-        foreach (var link in EffectiveLinks())
+        _layout = null;
+        _linkItems.Sort((left, right) => left.Start.CompareTo(right.Start));
+        long end = 0;
+        foreach (var link in _linkItems)
         {
-            if (link.Enabled && index >= link.Start && index < link.Start + link.Length) return link;
+            if (link.Start < end || link.Length < 0)
+                throw new InvalidOperationException("Link ranges cannot overlap.");
+            end = (long)link.Start + link.Length;
         }
+        if (_focusedLink?.Owner != this) _focusedLink = null;
+        if (_hoverLink?.Owner != this) _hoverLink = null;
+        if (_pressedLink?.Owner != this) _pressedLink = null;
+        UpdateSelectability();
+        Invalidate();
+    }
+
+    // The positions used for pointing, painting and focus must come from the same layout.
+    private readonly record struct Run(TextLayout.Line Line, Link? Link, RectangleF Bounds);
+    private RectangleF _textBounds;
+    private readonly List<Run> _runs = new();
+    private (Font Font, Rectangle Bounds, TextFormatFlags Flags)? _layout;
+
+    private List<Run> LayoutRuns()
+    {
+        var flags = CreateTextFormatFlags();
+        var bounds = LabelContentBounds;
+        var font = Font;
+        if (_layout is { } cached && ReferenceEquals(cached.Font, font) && cached.Flags == flags && cached.Bounds == bounds)
+            return _runs;
+
+        _runs.Clear();
+        var raw = Text;
+        int[]? offsets = (flags & TextFormatFlags.NoPrefix) == 0 && raw.Contains('&') ? new int[raw.Length + 1] : null;
+        string text = TextRenderer.PrepareText(raw, flags, offsets);
+        int DisplayOffset(long element)
+        {
+            int index = TextOffset(element);
+            return offsets?[index] ?? index;
+        }
+
+        var lines = TextRenderer.LayoutLines(text, font, bounds, flags, out var inner);
+        _textBounds = inner;
+        float height = TextLayout.LineHeight(font);
+        int current = 0;
+        foreach (var line in lines)
+        {
+            if (line.Y >= inner.Bottom) break;
+            if (line.Text.Length == 0 || line.Y + height <= inner.Top) continue;
+            int pos = 0;
+            float x = line.X;
+            while (pos < line.Text.Length)
+            {
+                Link? active = null;
+                int next = line.Text.Length;
+                if (current < _linkItems.Count)
+                {
+                    var link = _linkItems[current];
+                    int start = DisplayOffset(link.Start) - line.Start;
+                    int end = DisplayOffset((long)link.Start + link.Length) - line.Start;
+                    if (end <= pos || end <= start)
+                    {
+                        current++;
+                        continue;
+                    }
+                    if (start > pos) next = Math.Min(next, start);
+                    else
+                    {
+                        next = Math.Min(next, end);
+                        active = link;
+                    }
+                }
+                string part = line.Text[pos..next];
+                float width = next == line.Text.Length ? line.X + line.Width - x : TextLayout.MeasureWidth(font, part);
+                var run = new TextLayout.Line(part, width, line.Start + pos, x, line.Y);
+                _runs.Add(new Run(run, active, RectangleF.Intersect(inner, new RectangleF(x, line.Y, width, height))));
+                x += width;
+                pos = next;
+            }
+        }
+        _layout = (font, bounds, flags);
+        return _runs;
+    }
+
+    private Link? LinkAt(Point point)
+    {
+        foreach (var run in LayoutRuns())
+            if (run.Link != null && run.Bounds.Contains(point.X, point.Y)) return run.Link;
         return null;
-    }
-
-    /// <summary>Character index under a point, for the single-line case (links wrap with the text as a whole).</summary>
-    private int CharIndexAt(Point p)
-    {
-        var text = Text;
-        if (text.Length == 0) return -1;
-        var flags = CreateTextFormatFlags() | TextFormatFlags.NoPadding;
-        var pad = Padding;
-        var rect = new Rectangle(pad.Left, pad.Top, Math.Max(0, Width - pad.Horizontal), Math.Max(0, Height - pad.Vertical));
-        var size = TextRenderer.MeasureText(text, Font, rect.Size, flags);
-        if (!new Rectangle(rect.Location, size).Contains(p)) return -1;
-        // Walk the string for the widest prefix that ends before p.X.
-        int lineHeight = Font.Height;
-        int line = Math.Max(0, (p.Y - rect.Y) / Math.Max(1, lineHeight));
-        var lines = TextLayout.Break(text, Font, (flags & TextFormatFlags.WordBreak) != 0 ? rect.Width : 0, (flags & TextFormatFlags.WordBreak) != 0);
-        if (line >= lines.Count) return -1;
-        int offset = 0;
-        for (int i = 0; i < line; i++) offset += lines[i].Text.Length + 1;
-        var lineText = lines[line].Text;
-        for (int n = 1; n <= lineText.Length; n++)
-        {
-            if (TextLayout.MeasureWidth(Font, lineText.Substring(0, n)) >= p.X - rect.X) return offset + n - 1;
-        }
-        return -1;
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -206,6 +347,7 @@ public class LinkLabel : Label
         if (!ReferenceEquals(link, _hoverLink))
         {
             _hoverLink = link;
+            TopLevelForm?.UpdateCursor();
             Invalidate();
         }
         base.OnMouseMove(e);
@@ -216,6 +358,7 @@ public class LinkLabel : Label
         if (_hoverLink != null)
         {
             _hoverLink = null;
+            TopLevelForm?.UpdateCursor();
             Invalidate();
         }
         base.OnMouseLeave(e);
@@ -223,8 +366,14 @@ public class LinkLabel : Label
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
-        _pressedLink = LinkAt(e.Location);
-        if (_pressedLink != null && CanFocus) Focus();
+        _hoverLink = LinkAt(e.Location);
+        _pressedLink = _hoverLink is { Enabled: true } ? _hoverLink : null;
+        if (_pressedLink != null)
+        {
+            if (CanFocus) Focus();
+            _focusedLink = _pressedLink;
+        }
+        TopLevelForm?.UpdateCursor();
         Invalidate();
         base.OnMouseDown(e);
     }
@@ -234,7 +383,7 @@ public class LinkLabel : Label
         var pressed = _pressedLink;
         _pressedLink = null;
         Invalidate();
-        if (pressed != null && ReferenceEquals(LinkAt(e.Location), pressed))
+        if (CanActivate(pressed) && ReferenceEquals(LinkAt(e.Location), pressed))
         {
             OnLinkClicked(new LinkLabelLinkClickedEventArgs(pressed, e.Button));
         }
@@ -243,95 +392,90 @@ public class LinkLabel : Label
 
     protected override void OnKeyUp(KeyEventArgs e)
     {
-        if (e.KeyCode is Keys.Return or Keys.Space)
+        // Enter was already routed to IButtonControl by the form on key down.
+        if (e.KeyCode == Keys.Space)
         {
-            foreach (var link in EffectiveLinks())
-            {
-                if (link.Enabled)
-                {
-                    OnLinkClicked(new LinkLabelLinkClickedEventArgs(link, MouseButtons.None));
-                    e.Handled = true;
-                    break;
-                }
-            }
+            if (ActivateLink(MouseButtons.None)) e.Handled = true;
         }
         base.OnKeyUp(e);
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        // Links are painted per range: a single range covering the whole text is the common case.
-        var g = e.Graphics;
-        var pad = Padding;
-        var rect = new Rectangle(pad.Left, pad.Top, Math.Max(0, Width - pad.Horizontal), Math.Max(0, Height - pad.Vertical));
-        var flags = CreateTextFormatFlags();
-        var text = Text;
-        var links = new List<Link>(EffectiveLinks());
-        bool underline = _linkBehavior != LinkBehavior.NeverUnderline && (_linkBehavior != LinkBehavior.HoverUnderline || _hoverLink != null);
+    private LinkState StateOf(Link link) =>
+        ReferenceEquals(link, _pressedLink) ? LinkState.Active :
+        ReferenceEquals(link, _hoverLink) ? LinkState.Hover :
+        link.Visited ? LinkState.Visited : LinkState.Normal;
 
-        if (links.Count == 1 && links[0].Start == 0 && links[0].Length >= text.Length)
+    internal override void DrawLabelText(Graphics g, Rectangle rect)
+    {
+        var runs = LayoutRuns();
+        if (runs.Count == 0) return;
+        var font = Font;
+        using var underlined = !font.Underline && _linkBehavior != LinkBehavior.NeverUnderline
+            ? new Font(font, font.Style | FontStyle.Underline) : null;
+        using var paint = new SkiaSharp.SKPaint { IsAntialias = true };
+        var focus = Focused && ShowFocusCues ? CurrentLink : null;
+        var canvas = g.Canvas;
+        int saved = canvas.Save();
+        try
         {
-            var link = links[0];
-            using var font = underline ? new Font(Font, Font.Style | FontStyle.Underline) : new Font(Font, Font.Style);
-            TextRenderer.DrawText(g, text, font, rect, LinkColorFor(link), flags);
-        }
-        else
-        {
-            // Mixed text: draw plain text, then re-draw the link ranges in link colour on top (single-line layout).
-            var color = Enabled ? ForeColor : Theme.DisabledText;
-            TextRenderer.DrawText(g, text, Font, rect, color, flags);
-            foreach (var link in links)
+            canvas.ClipRect(SkiaConvert.ToSK(_textBounds));
+            foreach (var run in runs)
             {
-                int start = Math.Clamp(link.Start, 0, text.Length);
-                int end = Math.Clamp(link.Start + link.Length, 0, text.Length);
-                if (end <= start) continue;
-                float x0 = TextLayout.MeasureWidth(Font, text.Substring(0, start));
-                float x1 = TextLayout.MeasureWidth(Font, text.Substring(0, end));
-                var linkRect = new Rectangle(rect.X + (int)Math.Floor(x0) + PaddingLeft(), rect.Y, (int)Math.Ceiling(x1 - x0) + 1, rect.Height);
-                using var bg = new SolidBrush(BackColor);
-                g.FillRectangle(bg, linkRect.X, linkRect.Y, linkRect.Width, Math.Min(rect.Height, Font.Height));
-                using var font = underline ? new Font(Font, Font.Style | FontStyle.Underline) : new Font(Font, Font.Style);
-                TextRenderer.DrawText(g, text.Substring(start, end - start), font, linkRect, LinkColorFor(link), (flags & ~TextFormatFlags.HorizontalCenter & ~TextFormatFlags.Right) | TextFormatFlags.NoPadding | TextFormatFlags.NoClipping);
+                var currentFont = font;
+                var color = Enabled ? ForeColor : Theme.DisabledText;
+                if (run.Link is { } link)
+                {
+                    var state = StateOf(link);
+                    color = !Enabled || !link.Enabled ? _disabledLinkColor :
+                        state == LinkState.Active ? _activeLinkColor :
+                        link.Visited ? _visitedLinkColor : _linkColor;
+                    if (underlined != null && (_linkBehavior != LinkBehavior.HoverUnderline ||
+                        state is LinkState.Active or LinkState.Hover)) currentFont = underlined;
+                }
+                paint.Color = SkiaConvert.ToSK(color);
+                TextLayout.DrawLine(canvas, run.Line, currentFont, paint);
+                if (focus != null && run.Link == focus && !run.Bounds.IsEmpty)
+                    ControlPaint.DrawFocusRectangle(g, Rectangle.Ceiling(run.Bounds), ForeColor, BackColor);
             }
         }
-
-        if (Focused && ShowFocusCues)
-        {
-            var size = TextRenderer.MeasureText(text, Font, rect.Size, flags);
-            ControlPaint.DrawFocusRectangle(g, new Rectangle(rect.X, rect.Y, Math.Min(rect.Width, size.Width), Math.Min(rect.Height, size.Height)), ForeColor, BackColor);
-        }
+        finally { canvas.RestoreToCount(saved); }
     }
 
-    private int PaddingLeft() => (int)Math.Ceiling(Font.SizeInPixels / 6f);
-
-    private Color LinkColorFor(Link link)
-    {
-        if (!Enabled || !link.Enabled) return _disabledLinkColor;
-        if (ReferenceEquals(link, _pressedLink)) return _activeLinkColor;
-        if (link.Visited) return _visitedLinkColor;
-        return _linkColor;
-    }
-
+    [TypeConverter(typeof(LinkConverter))]
     public class Link
     {
         public Link() { }
 
-        public Link(int start, int length)
-        {
-            Start = start;
-            Length = length;
-        }
-
+        public Link(int start, int length) => (Start, Length) = (start, length);
         public Link(int start, int length, object? linkData) : this(start, length) => LinkData = linkData;
 
         internal LinkLabel? Owner { get; set; }
+        internal int RawLength { get; private set; }
 
-        public int Start { get; set; }
-        public int Length { get; set; }
+        public int Start
+        {
+            get;
+            set { field = value; Owner?.UpdateLinks(); }
+        }
+
+        public int Length
+        {
+            get => RawLength == -1 ? Owner == null ? 0 : Math.Max(0, Owner.TextElements.Length - Start) : RawLength;
+            set { RawLength = value; Owner?.UpdateLinks(); }
+        }
+
         public object? LinkData { get; set; }
-        public bool Enabled { get; set; } = true;
-        public bool Visited { get; set; }
-        public string? Name { get; set; }
+        public bool Enabled
+        {
+            get;
+            set { field = value; Owner?.Invalidate(); }
+        } = true;
+        public bool Visited
+        {
+            get;
+            set { field = value; Owner?.Invalidate(); }
+        }
+        public string? Name { get; set; } = string.Empty;
         public string? Description { get; set; }
         public object? Tag { get; set; }
     }
@@ -339,28 +483,56 @@ public class LinkLabel : Label
     public class LinkCollection : IList<Link>, IList
     {
         private readonly LinkLabel _owner;
-        private readonly List<Link> _items = new();
+        private List<Link> Items => _owner._linkItems;
 
-        public LinkCollection(LinkLabel owner) => _owner = owner;
+        public LinkCollection(LinkLabel owner) => _owner = owner ?? throw new ArgumentNullException(nameof(owner));
 
-        public int Count => _items.Count;
+        public int Count => Items.Count;
         public bool IsReadOnly => false;
+        public bool LinksAdded { get; private set; }
 
-        public Link this[int index]
+        public virtual Link this[int index]
         {
-            get => _items[index];
+            get => Items[index];
             set
             {
-                _items[index] = value;
-                _owner.Invalidate();
+                ArgumentNullException.ThrowIfNull(value);
+                if (ReferenceEquals(value, Items[index])) return;
+                Items[index].Owner = null;
+                value.Owner = _owner;
+                Items[index] = value;
+                _owner.UpdateLinks();
             }
+        }
+
+        public virtual Link? this[string? key]
+        {
+            get
+            {
+                int index = IndexOfKey(key);
+                return index >= 0 ? Items[index] : null;
+            }
+        }
+
+        public virtual bool ContainsKey(string? key) => IndexOfKey(key) >= 0;
+
+        public virtual int IndexOfKey(string? key)
+        {
+            if (string.IsNullOrEmpty(key)) return -1;
+            return Items.FindIndex(link => string.Equals(link.Name, key, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public virtual void RemoveByKey(string? key)
+        {
+            int index = IndexOfKey(key);
+            if (index >= 0) RemoveAt(index);
         }
 
         public Link Add(int start, int length) => Add(start, length, null);
 
         public Link Add(int start, int length, object? linkData)
         {
-            var link = new Link(start, length, linkData) { Owner = _owner };
+            var link = new Link(start, length, linkData);
             Add(link);
             return link;
         }
@@ -368,39 +540,59 @@ public class LinkLabel : Label
         public int Add(Link value)
         {
             ArgumentNullException.ThrowIfNull(value);
+            if (Items.Count == 1 && Items[0] is { Start: 0, RawLength: -1 }) Clear();
             value.Owner = _owner;
-            _items.Add(value);
-            _owner.Invalidate();
-            return _items.Count - 1;
+            Items.Add(value);
+            if (value.Length != 0) LinksAdded = true;
+            _owner.UpdateLinks();
+            return Items.IndexOf(value);
         }
 
         void ICollection<Link>.Add(Link item) => Add(item);
 
-        public void Clear()
+        public virtual void Clear()
         {
-            _items.Clear();
-            _owner.Invalidate();
+            foreach (var link in Items) link.Owner = null;
+            Items.Clear();
+            _owner.UpdateLinks();
         }
 
-        public bool Contains(Link link) => _items.Contains(link);
-        public int IndexOf(Link link) => _items.IndexOf(link);
-        public void Insert(int index, Link value) { _items.Insert(index, value); _owner.Invalidate(); }
-        public bool Remove(Link value) { bool r = _items.Remove(value); _owner.Invalidate(); return r; }
-        public void RemoveAt(int index) { _items.RemoveAt(index); _owner.Invalidate(); }
-        public void CopyTo(Link[] array, int index) => _items.CopyTo(array, index);
-        public IEnumerator<Link> GetEnumerator() => _items.GetEnumerator();
-        IEnumerator IEnumerable.GetEnumerator() => _items.GetEnumerator();
+        public bool Contains(Link link) => Items.Contains(link);
+        public int IndexOf(Link link) => Items.IndexOf(link);
+        public void Insert(int index, Link value)
+        {
+            if ((uint)index > (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
+            Add(value);
+        }
 
+        public void Remove(Link value)
+        {
+            if (!Items.Remove(value)) return;
+            value.Owner = null;
+            _owner.UpdateLinks();
+        }
+
+        bool ICollection<Link>.Remove(Link item)
+        {
+            if (!Contains(item)) return false;
+            Remove(item);
+            return true;
+        }
+
+        public void RemoveAt(int index) => Remove(Items[index]);
+        public void CopyTo(Link[] array, int index) => Items.CopyTo(array, index);
+        public IEnumerator GetEnumerator() => Items.GetEnumerator();
+        IEnumerator<Link> IEnumerable<Link>.GetEnumerator() => Items.GetEnumerator();
         bool IList.IsFixedSize => false;
         bool ICollection.IsSynchronized => false;
         object ICollection.SyncRoot => this;
-        object? IList.this[int index] { get => _items[index]; set => this[index] = (Link)value!; }
+        object? IList.this[int index] { get => Items[index]; set => this[index] = (Link)value!; }
         int IList.Add(object? value) => Add((Link)value!);
         bool IList.Contains(object? value) => value is Link l && Contains(l);
         int IList.IndexOf(object? value) => value is Link l ? IndexOf(l) : -1;
         void IList.Insert(int index, object? value) => Insert(index, (Link)value!);
         void IList.Remove(object? value) { if (value is Link l) Remove(l); }
-        void ICollection.CopyTo(Array array, int index) => ((ICollection)_items).CopyTo(array, index);
+        void ICollection.CopyTo(Array array, int index) => ((ICollection)Items).CopyTo(array, index);
     }
 
     // Members WinForms hides or re-defaults on this control; TypeDescriptor reads them
@@ -435,9 +627,14 @@ public class LinkLabel : Label
         add => base.TabStopChanged += value;
         remove => base.TabStopChanged -= value;
     }
+
+    // Preserve the parameter names exposed to callers of this WinForms type.
+    protected override void OnPaintBackground(PaintEventArgs e) => base.OnPaintBackground(e);
+    protected override void WndProc(ref Message msg) => base.WndProc(ref msg);
 }
 
-public struct LinkArea : IEquatable<LinkArea>
+[TypeConverter(typeof(LinkArea.LinkAreaConverter))]
+public partial struct LinkArea : IEquatable<LinkArea>
 {
     public LinkArea(int start, int length)
     {
@@ -447,12 +644,13 @@ public struct LinkArea : IEquatable<LinkArea>
 
     public int Start { get; set; }
     public int Length { get; set; }
+    [Browsable(false)]
     public readonly bool IsEmpty => Length == 0 && Start == 0;
 
     public readonly bool Equals(LinkArea other) => Start == other.Start && Length == other.Length;
-    public override readonly bool Equals(object? obj) => obj is LinkArea a && Equals(a);
+    public override readonly bool Equals(object? o) => o is LinkArea a && Equals(a);
     public override readonly int GetHashCode() => HashCode.Combine(Start, Length);
-    public static bool operator ==(LinkArea a, LinkArea b) => a.Equals(b);
-    public static bool operator !=(LinkArea a, LinkArea b) => !a.Equals(b);
+    public static bool operator ==(LinkArea linkArea1, LinkArea linkArea2) => linkArea1.Equals(linkArea2);
+    public static bool operator !=(LinkArea linkArea1, LinkArea linkArea2) => !linkArea1.Equals(linkArea2);
     public override readonly string ToString() => $"{{Start={Start}, Length={Length}}}";
 }

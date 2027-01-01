@@ -3,12 +3,19 @@ using SkiaSharp;
 
 namespace System.Drawing;
 
-public sealed class FontFamily : IDisposable
+public sealed class FontFamily : MarshalByRefObject, IDisposable
 {
     public FontFamily(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         Name = name;
+    }
+
+    public FontFamily(string name, Text.FontCollection? fontCollection) : this(name)
+    {
+        if (fontCollection == null) return;
+        var family = Array.Find(fontCollection.Families, f => string.Equals(f.Name, name, StringComparison.OrdinalIgnoreCase));
+        Name = family?.Name ?? throw new ArgumentException("The font collection has no such family.", nameof(name));
     }
 
     public FontFamily(Text.GenericFontFamilies genericFamily)
@@ -35,25 +42,25 @@ public sealed class FontFamily : IDisposable
 
     public bool IsStyleAvailable(FontStyle style) => true;
 
-    /// <summary>Line spacing in font design units for 2048 units per em, as GDI+ reports.</summary>
+    /// <summary>Line spacing in this typeface's own design units.</summary>
     public int GetLineSpacing(FontStyle style)
     {
-        using var f = new SKFont(FontResolver.Resolve(Name, style), 2048f);
+        using var f = new SKFont(FontResolver.Resolve(Name, style), GetEmHeight(style));
         var m = f.Metrics;
         return (int)Math.Round(m.Descent - m.Ascent + m.Leading);
     }
 
-    public int GetEmHeight(FontStyle style) => 2048;
+    public int GetEmHeight(FontStyle style) => FontResolver.Resolve(Name, style).UnitsPerEm is > 0 and var units ? units : 2048;
 
     public int GetCellAscent(FontStyle style)
     {
-        using var f = new SKFont(FontResolver.Resolve(Name, style), 2048f);
+        using var f = new SKFont(FontResolver.Resolve(Name, style), GetEmHeight(style));
         return (int)Math.Round(-f.Metrics.Ascent);
     }
 
     public int GetCellDescent(FontStyle style)
     {
-        using var f = new SKFont(FontResolver.Resolve(Name, style), 2048f);
+        using var f = new SKFont(FontResolver.Resolve(Name, style), GetEmHeight(style));
         return (int)Math.Round(f.Metrics.Descent);
     }
 

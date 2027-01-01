@@ -3,6 +3,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
+using System.Runtime.Serialization;
 using System.Windows.Forms.Layout;
 
 namespace System.Windows.Forms;
@@ -104,9 +106,9 @@ public class RowStyle : TableLayoutStyle
 public abstract class TableLayoutStyleCollection : IList
 {
     private readonly List<TableLayoutStyle> _items = new();
-    private readonly TableLayoutPanel _owner;
+    private readonly TableLayoutPanel? _owner;
 
-    internal TableLayoutStyleCollection(TableLayoutPanel owner) => _owner = owner;
+    internal TableLayoutStyleCollection(TableLayoutPanel? owner) => _owner = owner;
 
     public int Count => _items.Count;
     public bool IsReadOnly => false;
@@ -122,7 +124,7 @@ public abstract class TableLayoutStyleCollection : IList
             ArgumentNullException.ThrowIfNull(value);
             value.Owner = _owner;
             _items[index] = value;
-            _owner.PerformLayout(_owner, "Styles");
+            _owner?.PerformLayout(_owner, "Styles");
         }
     }
 
@@ -137,7 +139,7 @@ public abstract class TableLayoutStyleCollection : IList
         ArgumentNullException.ThrowIfNull(style);
         style.Owner = _owner;
         _items.Add(style);
-        _owner.PerformLayout(_owner, "Styles");
+        _owner?.PerformLayout(_owner, "Styles");
         return _items.Count - 1;
     }
 
@@ -148,14 +150,14 @@ public abstract class TableLayoutStyleCollection : IList
         ArgumentNullException.ThrowIfNull(style);
         style.Owner = _owner;
         _items.Insert(index, style);
-        _owner.PerformLayout(_owner, "Styles");
+        _owner?.PerformLayout(_owner, "Styles");
     }
 
     void IList.Insert(int index, object? value) => Insert(index, (TableLayoutStyle)value!);
 
     public void Remove(TableLayoutStyle style)
     {
-        if (_items.Remove(style)) _owner.PerformLayout(_owner, "Styles");
+        if (_items.Remove(style)) _owner?.PerformLayout(_owner, "Styles");
     }
 
     void IList.Remove(object? value) => Remove((TableLayoutStyle)value!);
@@ -163,13 +165,13 @@ public abstract class TableLayoutStyleCollection : IList
     public void RemoveAt(int index)
     {
         _items.RemoveAt(index);
-        _owner.PerformLayout(_owner, "Styles");
+        _owner?.PerformLayout(_owner, "Styles");
     }
 
     public void Clear()
     {
         _items.Clear();
-        _owner.PerformLayout(_owner, "Styles");
+        _owner?.PerformLayout(_owner, "Styles");
     }
 
     public bool Contains(TableLayoutStyle style) => _items.Contains(style);
@@ -182,7 +184,7 @@ public abstract class TableLayoutStyleCollection : IList
 
 public class TableLayoutColumnStyleCollection : TableLayoutStyleCollection
 {
-    internal TableLayoutColumnStyleCollection(TableLayoutPanel owner) : base(owner) { }
+    internal TableLayoutColumnStyleCollection(TableLayoutPanel? owner) : base(owner) { }
 
     public new ColumnStyle this[int index]
     {
@@ -199,7 +201,7 @@ public class TableLayoutColumnStyleCollection : TableLayoutStyleCollection
 
 public class TableLayoutRowStyleCollection : TableLayoutStyleCollection
 {
-    internal TableLayoutRowStyleCollection(TableLayoutPanel owner) : base(owner) { }
+    internal TableLayoutRowStyleCollection(TableLayoutPanel? owner) : base(owner) { }
 
     public new RowStyle this[int index]
     {
@@ -228,10 +230,10 @@ public struct TableLayoutPanelCellPosition : IEquatable<TableLayoutPanelCellPosi
     public int Row { get; set; }
 
     public readonly bool Equals(TableLayoutPanelCellPosition other) => Column == other.Column && Row == other.Row;
-    public override readonly bool Equals(object? obj) => obj is TableLayoutPanelCellPosition p && Equals(p);
+    public override readonly bool Equals(object? other) => other is TableLayoutPanelCellPosition p && Equals(p);
     public override readonly int GetHashCode() => HashCode.Combine(Column, Row);
-    public static bool operator ==(TableLayoutPanelCellPosition a, TableLayoutPanelCellPosition b) => a.Equals(b);
-    public static bool operator !=(TableLayoutPanelCellPosition a, TableLayoutPanelCellPosition b) => !a.Equals(b);
+    public static bool operator ==(TableLayoutPanelCellPosition p1, TableLayoutPanelCellPosition p2) => p1.Equals(p2);
+    public static bool operator !=(TableLayoutPanelCellPosition p1, TableLayoutPanelCellPosition p2) => !p1.Equals(p2);
     public override readonly string ToString() => Column + "," + Row;
 }
 
@@ -260,31 +262,161 @@ internal sealed class TableCellInfo
     public int RowSpan = 1;
 }
 
-/// <summary>Per-control table settings; the panel implements them, this is WinForms' API shape.</summary>
-public sealed class TableLayoutSettings : LayoutSettings
+/// <summary>Live layout settings are attached to a panel. Settings read from
+/// localized resources instead store the cell assignments by component name.</summary>
+[TypeConverter(typeof(TableLayoutSettingsTypeConverter))]
+[Serializable]
+public sealed class TableLayoutSettings : LayoutSettings, ISerializable
 {
-    private readonly TableLayoutPanel _owner;
+    private TableLayoutSettings(SerializationInfo info, StreamingContext context)
+    {
+        var settings = (TableLayoutSettings)new TableLayoutSettingsTypeConverter()
+            .ConvertFromInvariantString(info.GetString("SerializedString")!)!;
+        _cells = settings._cells;
+        _columns = settings._columns;
+        _rows = settings._rows;
+    }
 
-    internal TableLayoutSettings(TableLayoutPanel owner) => _owner = owner;
+    void ISerializable.GetObjectData(SerializationInfo info, StreamingContext context)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        info.AddValue("SerializedString", new TableLayoutSettingsTypeConverter().ConvertToInvariantString(this));
+    }
+
+    private readonly TableLayoutPanel? _owner;
+    private readonly Dictionary<object, TableCellInfo>? _cells;
+
+    private readonly ToolStrip? _strip;
+    private int _columnCount;
+    private int _rowCount;
+    private TableLayoutPanelGrowStyle _growStyle = TableLayoutPanelGrowStyle.AddRows;
+
+    internal TableLayoutSettings(Control? owner)
+    {
+        _owner = owner as TableLayoutPanel;
+        _strip = owner as ToolStrip;
+        if (_owner == null) _cells = new();
+    }
 
     public override LayoutEngine LayoutEngine => TableLayout.Instance;
+    public int ColumnCount
+    {
+        get => _owner?.ColumnCount ?? _columnCount;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            if (_owner != null) _owner.ColumnCount = value;
+            else if (_columnCount != value) { _columnCount = value; _strip?.ItemsChanged(); }
+        }
+    }
 
-    public int ColumnCount { get => _owner.ColumnCount; set => _owner.ColumnCount = value; }
-    public int RowCount { get => _owner.RowCount; set => _owner.RowCount = value; }
-    public TableLayoutColumnStyleCollection ColumnStyles => _owner.ColumnStyles;
-    public TableLayoutRowStyleCollection RowStyles => _owner.RowStyles;
-    public TableLayoutPanelGrowStyle GrowStyle { get => _owner.GrowStyle; set => _owner.GrowStyle = value; }
+    public int RowCount
+    {
+        get => _owner?.RowCount ?? _rowCount;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            if (_owner != null) _owner.RowCount = value;
+            else if (_rowCount != value) { _rowCount = value; _strip?.ItemsChanged(); }
+        }
+    }
 
-    public int GetColumn(object control) => _owner.GetColumn((Control)control);
-    public void SetColumn(object control, int column) => _owner.SetColumn((Control)control, column);
-    public int GetRow(object control) => _owner.GetRow((Control)control);
-    public void SetRow(object control, int row) => _owner.SetRow((Control)control, row);
-    public int GetColumnSpan(object control) => _owner.GetColumnSpan((Control)control);
-    public void SetColumnSpan(object control, int value) => _owner.SetColumnSpan((Control)control, value);
-    public int GetRowSpan(object control) => _owner.GetRowSpan((Control)control);
-    public void SetRowSpan(object control, int value) => _owner.SetRowSpan((Control)control, value);
-    public TableLayoutPanelCellPosition GetCellPosition(object control) => _owner.GetCellPosition((Control)control);
-    public void SetCellPosition(object control, TableLayoutPanelCellPosition cellPosition) => _owner.SetCellPosition((Control)control, cellPosition);
+    public TableLayoutPanelGrowStyle GrowStyle
+    {
+        get => _owner?.GrowStyle ?? _growStyle;
+        set
+        {
+            if (_owner != null) _owner.GrowStyle = value;
+            else if (_growStyle != value) { _growStyle = value; _strip?.ItemsChanged(); }
+        }
+    }
+    public TableLayoutColumnStyleCollection ColumnStyles =>
+        _owner?.ColumnStyles ?? (_columns ??= new TableLayoutColumnStyleCollection(null));
+    public TableLayoutRowStyleCollection RowStyles =>
+        _owner?.RowStyles ?? (_rows ??= new TableLayoutRowStyleCollection(null));
+
+    private TableLayoutColumnStyleCollection? _columns;
+    private TableLayoutRowStyleCollection? _rows;
+
+    private static Control AsControl(object control) => control as Control
+        ?? throw new NotSupportedException("An attached layout requires a Control.");
+
+    private TableCellInfo Cell(object control)
+    {
+        ArgumentNullException.ThrowIfNull(control);
+        if (!_cells!.TryGetValue(control, out var info)) _cells[control] = info = new();
+        return info;
+    }
+
+    public int GetColumn(object control) => _owner?.GetColumn(AsControl(control)) ?? Cell(control).Column;
+    public int GetRow(object control) => _owner?.GetRow(AsControl(control)) ?? Cell(control).Row;
+    public int GetColumnSpan(object control) => _owner?.GetColumnSpan(AsControl(control)) ?? Cell(control).ColumnSpan;
+    public int GetRowSpan(object control) => _owner?.GetRowSpan(AsControl(control)) ?? Cell(control).RowSpan;
+
+    public void SetColumn(object control, int column)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(column, -1);
+        if (_owner != null) _owner.SetColumn(AsControl(control), column);
+        else Cell(control).Column = column;
+    }
+
+    public void SetRow(object control, int row)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(row, -1);
+        if (_owner != null) _owner.SetRow(AsControl(control), row);
+        else Cell(control).Row = row;
+    }
+
+    public void SetColumnSpan(object control, int value)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+        if (_owner != null) _owner.SetColumnSpan(AsControl(control), value);
+        else Cell(control).ColumnSpan = value;
+    }
+
+    public void SetRowSpan(object control, int value)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+        if (_owner != null) _owner.SetRowSpan(AsControl(control), value);
+        else Cell(control).RowSpan = value;
+    }
+
+    public TableLayoutPanelCellPosition GetCellPosition(object control) => new(GetColumn(control), GetRow(control));
+
+    public void SetCellPosition(object control, TableLayoutPanelCellPosition cellPosition)
+    {
+        if (_owner != null) _owner.SetCellPosition(AsControl(control), cellPosition);
+        else
+        {
+            SetColumn(control, cellPosition.Column);
+            SetRow(control, cellPosition.Row);
+        }
+    }
+
+    internal IEnumerable<object> ControlKeys => _owner != null ? _owner.Controls.Cast<object>() : _cells!.Keys;
+
+    internal void ApplyTo(TableLayoutPanel panel)
+    {
+        if (_owner != null || _strip != null) throw new NotSupportedException("Only deserialized table settings can be assigned.");
+        panel.SuspendLayout();
+        try
+        {
+            foreach (Control child in panel.Controls)
+            {
+                if (!_cells!.TryGetValue(child.Name, out var cell)) continue;
+                panel.SetCellPosition(child, new TableLayoutPanelCellPosition(cell.Column, cell.Row));
+                panel.SetColumnSpan(child, cell.ColumnSpan);
+                panel.SetRowSpan(child, cell.RowSpan);
+            }
+            panel.ColumnStyles.Clear();
+            panel.RowStyles.Clear();
+            foreach (ColumnStyle style in ColumnStyles) panel.ColumnStyles.Add(style);
+            foreach (RowStyle style in RowStyles) panel.RowStyles.Add(style);
+            _columns = null;
+            _rows = null;
+        }
+        finally { panel.ResumeLayout(); }
+    }
 }
 
 /// <summary>
@@ -305,6 +437,7 @@ public sealed class TableLayoutSettings : LayoutSettings
 [ProvideProperty("Column", typeof(Control))]
 [ProvideProperty("CellPosition", typeof(Control))]
 [DefaultProperty("ColumnCount")]
+[Docking(DockingBehavior.Never)]
 public class TableLayoutPanel : Panel, IExtenderProvider
 {
     bool IExtenderProvider.CanExtend(object obj) => obj is Control control && control.Parent == this;
@@ -336,7 +469,15 @@ public class TableLayoutPanel : Panel, IExtenderProvider
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    public TableLayoutSettings LayoutSettings => _settings;
+    public TableLayoutSettings LayoutSettings
+    {
+        get => _settings;
+        set
+        {
+            if (value == null) throw new NotSupportedException("Table settings cannot be null.");
+            value.ApplyTo(this);
+        }
+    }
 
     [Category("Appearance")]
     [Description("Occurs when a cell needs repainting.")]
@@ -645,7 +786,7 @@ internal sealed class TableLayout : LayoutEngine
     {
         var grid = new Grid { Columns = Math.Max(1, panel.ColumnCount), Rows = Math.Max(1, panel.RowCount) };
         var children = new List<Control>();
-        foreach (var c in panel.Controls) if (c.VisibleOwn) children.Add(c);
+        foreach (Control c in panel.Controls) if (c.VisibleOwn) children.Add(c);
 
         void Occupy(Control control, int col, int row)
         {
@@ -847,7 +988,7 @@ internal sealed class TableLayout : LayoutEngine
         rowStart[0] = display.Y + border;
         for (int i = 0; i < rows.Length; i++) rowStart[i + 1] = rowStart[i] + rows[i] + border;
 
-        foreach (var child in panel.Controls)
+        foreach (Control child in panel.Controls)
         {
             var pos = panel.GetPositionFromControl(child);
             if (pos.Column < 0 || !child.VisibleOwn) continue;

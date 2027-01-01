@@ -13,8 +13,10 @@
     <Project Path="src/NetForms.ExtraControls/NetForms.ExtraControls.csproj" />
     <Project Path="src/NetForms.Drawing.Common/NetForms.Drawing.Common.csproj" />
     <Project Path="src/NetForms.Platform.Avalonia/NetForms.Platform.Avalonia.csproj" />
+    <Project Path="src/NetForms.Platform.Avalonia.Desktop/NetForms.Platform.Avalonia.Desktop.csproj" />
     <Project Path="src/NetForms.Platform/NetForms.Platform.csproj" />
     <Project Path="src/NetForms/NetForms.csproj" />
+    <Project Path="src/NetForms.WindowsForms.Design/NetForms.WindowsForms.Design.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/NetForms.ApiDiff/NetForms.ApiDiff.csproj" />

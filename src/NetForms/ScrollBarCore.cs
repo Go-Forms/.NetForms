@@ -54,7 +54,7 @@ internal sealed class ScrollBarCore
     public int Value
     {
         get => _value;
-        set => _value = Math.Clamp(value, _minimum, MaxValue);
+        set => _value = Math.Clamp(value, _minimum, ValueLimit);
     }
 
     public int SmallChange
@@ -70,9 +70,13 @@ internal sealed class ScrollBarCore
     }
 
     /// <summary>The largest reachable value: Maximum − LargeChange + 1, as in Win32.</summary>
-    public int MaxValue => Math.Max(_minimum, _maximum - Math.Max(1, _largeChange) + 1);
+    public int MaxValue => (int)Math.Max(_minimum, (long)_maximum - Math.Max(1, _largeChange) + 1);
 
-    private void Clamp() => _value = Math.Clamp(_value, _minimum, MaxValue);
+    // A standalone ScrollBar accepts Maximum from code even when a whole
+    // page would no longer fit there. The thumb itself stops at MaxValue.
+    private int ValueLimit => _owner is ScrollBar ? _maximum : MaxValue;
+
+    private void Clamp() => _value = Math.Clamp(_value, _minimum, ValueLimit);
 
     private int Length => Vertical ? Bounds.Height : Bounds.Width;
     private int ArrowSize => Math.Min(Thickness, Length / 2);
@@ -82,9 +86,9 @@ internal sealed class ScrollBarCore
     {
         get
         {
-            int range = _maximum - _minimum + 1;
+            long range = (long)_maximum - _minimum + 1;
             if (range <= 0 || TrackLength <= 0) return 0;
-            int len = (int)((long)TrackLength * Math.Max(1, _largeChange) / range);
+            int len = (int)((long)TrackLength * Math.Min(range, Math.Max(1, _largeChange)) / range);
             return Math.Clamp(len, Math.Min(MinThumb, TrackLength), TrackLength);
         }
     }
@@ -94,9 +98,9 @@ internal sealed class ScrollBarCore
         get
         {
             int travel = TrackLength - ThumbLength;
-            int range = MaxValue - _minimum;
+            long range = (long)MaxValue - _minimum;
             if (travel <= 0 || range <= 0) return 0;
-            return (int)((long)travel * (_value - _minimum) / range);
+            return (int)(travel * Math.Min(range, (long)_value - _minimum) / range);
         }
     }
 
@@ -138,7 +142,7 @@ internal sealed class ScrollBarCore
 
     private void Change(int delta, ScrollEventType type)
     {
-        int newValue = Math.Clamp(_value + delta, _minimum, MaxValue);
+        int newValue = (int)Math.Clamp((long)_value + delta, _minimum, MaxValue);
         if (newValue != _value) _setValue(newValue, type);
     }
 
@@ -171,7 +175,7 @@ internal sealed class ScrollBarCore
             if (travel > 0)
             {
                 int pos = (Vertical ? p.Y - Bounds.Y : p.X - Bounds.X) - ArrowSize - _dragOffset;
-                int newValue = _minimum + (int)Math.Round((double)Math.Clamp(pos, 0, travel) * (MaxValue - _minimum) / travel);
+                int newValue = (int)(_minimum + Math.Round((double)Math.Clamp(pos, 0, travel) * ((long)MaxValue - _minimum) / travel));
                 if (newValue != _value) _setValue(newValue, ScrollEventType.ThumbTrack);
             }
             return;

@@ -13,7 +13,6 @@ namespace System.Windows.Forms;
 public class UserControl : ContainerControl
 {
     private BorderStyle _borderStyle = BorderStyle.None;
-    private AutoSizeMode _autoSizeMode = AutoSizeMode.GrowOnly;
     private bool _loaded;
 
     public UserControl()
@@ -48,17 +47,23 @@ public class UserControl : ContainerControl
     [Browsable(true)]
     public AutoSizeMode AutoSizeMode
     {
-        get => _autoSizeMode;
+        get => GetAutoSizeMode();
         set
         {
             if (!Enum.IsDefined(value)) throw new InvalidEnumArgumentException(nameof(value), (int)value, typeof(AutoSizeMode));
-            if (_autoSizeMode == value) return;
-            _autoSizeMode = value;
+            if (GetAutoSizeMode() == value) return;
+            SetAutoSizeMode(value);
             if (AutoSize) AdjustSizeToPreferred();
         }
     }
 
-    internal override AutoSizeMode AutoSizeModeCore => _autoSizeMode;
+    internal override AutoSizeMode AutoSizeModeCore => GetAutoSizeMode();
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        Size extra = Padding.Size + new Size(2 * BorderSize, 2 * BorderSize);
+        return ConstrainPreferredSize(System.Windows.Forms.Layout.DefaultLayout.GetPreferredContentSize(this) + extra);
+    }
 
     private int BorderSize => _borderStyle == BorderStyle.None ? 0 : _borderStyle == BorderStyle.FixedSingle ? 1 : 2;
 

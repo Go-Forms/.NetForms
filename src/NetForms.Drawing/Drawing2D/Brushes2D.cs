@@ -5,39 +5,39 @@ namespace System.Drawing.Drawing2D;
 
 public sealed class LinearGradientBrush : Brush
 {
-    private PointF _p1, _p2;
     private Color _c1, _c2;
-    private Matrix _transform = new();
+    private Matrix _transform;
+    private GradientStops _stops = new();
+    private WrapMode _wrap;
 
     public LinearGradientBrush(Point point1, Point point2, Color color1, Color color2)
         : this((PointF)point1, point2, color1, color2) { }
 
     public LinearGradientBrush(PointF point1, PointF point2, Color color1, Color color2)
     {
-        _p1 = point1;
-        _p2 = point2;
+        if (point1 == point2) throw new System.Runtime.InteropServices.ExternalException("The gradient endpoints must be distinct.");
         _c1 = color1;
         _c2 = color2;
-        Rectangle = RectangleF.FromLTRB(Math.Min(point1.X, point2.X), Math.Min(point1.Y, point2.Y), Math.Max(point1.X, point2.X), Math.Max(point1.Y, point2.Y));
+        float dx = point2.X - point1.X, dy = point2.Y - point1.Y;
+        float w = Math.Abs(dx == 0 ? dy : dx);
+        float h = Math.Abs(dy == 0 ? dx : dy);
+        Rectangle = new RectangleF((point1.X + point2.X - w) / 2, (point1.Y + point2.Y - h) / 2, w, h);
+        _transform = Orientation(Rectangle, Math.Atan2(dy, dx), false);
     }
 
     public LinearGradientBrush(Rectangle rect, Color color1, Color color2, LinearGradientMode linearGradientMode)
         : this((RectangleF)rect, color1, color2, linearGradientMode) { }
 
     public LinearGradientBrush(RectangleF rect, Color color1, Color color2, LinearGradientMode linearGradientMode)
-    {
-        if (rect.Width == 0 || rect.Height == 0) throw new ArgumentException("Rectangle must have a non-zero size.", nameof(rect));
-        Rectangle = rect;
-        _c1 = color1;
-        _c2 = color2;
-        (_p1, _p2) = linearGradientMode switch
+        : this(rect, color1, color2, linearGradientMode switch
         {
-            LinearGradientMode.Vertical => (new PointF(rect.Left, rect.Top), new PointF(rect.Left, rect.Bottom)),
-            LinearGradientMode.ForwardDiagonal => (new PointF(rect.Left, rect.Top), new PointF(rect.Right, rect.Bottom)),
-            LinearGradientMode.BackwardDiagonal => (new PointF(rect.Right, rect.Top), new PointF(rect.Left, rect.Bottom)),
-            _ => (new PointF(rect.Left, rect.Top), new PointF(rect.Right, rect.Top)),
-        };
-    }
+            LinearGradientMode.Horizontal => 0f,
+            LinearGradientMode.Vertical => 90f,
+            LinearGradientMode.ForwardDiagonal => 45f,
+            LinearGradientMode.BackwardDiagonal => 135f,
+            _ => throw new System.ComponentModel.InvalidEnumArgumentException(nameof(linearGradientMode),
+                (int)linearGradientMode, typeof(LinearGradientMode))
+        }, true) { }
 
     public LinearGradientBrush(Rectangle rect, Color color1, Color color2, float angle)
         : this((RectangleF)rect, color1, color2, angle, false) { }
@@ -54,20 +54,29 @@ public sealed class LinearGradientBrush : Brush
         Rectangle = rect;
         _c1 = color1;
         _c2 = color2;
-        double rad = angle * Math.PI / 180.0;
-        float cx = rect.Left + rect.Width / 2f, cy = rect.Top + rect.Height / 2f;
-        // Half-length of the gradient axis: the projection of the rectangle onto the angle.
-        float half = (float)(Math.Abs(rect.Width * Math.Cos(rad)) + Math.Abs(rect.Height * Math.Sin(rad))) / 2f;
-        float dx = (float)(Math.Cos(rad) * half), dy = (float)(Math.Sin(rad) * half);
-        _p1 = new PointF(cx - dx, cy - dy);
-        _p2 = new PointF(cx + dx, cy + dy);
+        _transform = Orientation(rect, angle * Math.PI / 180, isAngleScaleable);
+    }
+
+    // GDI+ stores the orientation in the brush transform. ResetTransform therefore
+    // returns even a vertical gradient to the original horizontal colour ramp.
+    private static Matrix Orientation(RectangleF r, double angle, bool scalable)
+    {
+        var (s, c) = Math.SinCos(angle);
+        double w = r.Width, h = r.Height;
+        double x = r.Left + w * .5, y = r.Top + h * .5;
+        double u = scalable ? Math.Abs(s) + Math.Abs(c) : Math.Abs(w * c) + Math.Abs(h * s);
+        double v = scalable ? u : Math.Abs(w * s) + Math.Abs(h * c);
+        double a = c * u * (scalable ? 1 : 1 / w), b = s * u * (scalable ? h : 1) / w;
+        double d = -s * v * (scalable ? w : 1) / h, e = c * v * (scalable ? 1 : 1 / h);
+        return new Matrix((float)a, (float)b, (float)d, (float)e,
+            (float)(x - x * a - y * d), (float)(y - x * b - y * e));
     }
 
     public RectangleF Rectangle { get; }
 
     public Color[] LinearColors
     {
-        get => new[] { _c1, _c2 };
+        get => [Color.FromArgb(_c1.ToArgb()), Color.FromArgb(_c2.ToArgb())];
         set
         {
             ArgumentNullException.ThrowIfNull(value);
@@ -77,41 +86,51 @@ public sealed class LinearGradientBrush : Brush
         }
     }
 
+    public WrapMode WrapMode { get => _wrap; set => _wrap = GradientStops.CheckWrap(value, allowClamp: false); }
+    public bool GammaCorrection { get; set; }
+    public Blend? Blend { get => _stops.Blend; set { _stops.Blend = value; } }
+    public ColorBlend InterpolationColors { get => _stops.Colors; set { _stops.Colors = value; } }
+    public void SetSigmaBellShape(float focus) => SetSigmaBellShape(focus, 1);
+    public void SetSigmaBellShape(float focus, float scale) => _stops.Shape(focus, scale, bell: true);
+    public void SetBlendTriangularShape(float focus) => SetBlendTriangularShape(focus, 1);
+    public void SetBlendTriangularShape(float focus, float scale) => _stops.Shape(focus, scale, bell: false);
+
     public Matrix Transform
     {
         get => _transform.Clone();
-        set => _transform = (value ?? throw new ArgumentNullException(nameof(value))).Clone();
+        set => _transform = GradientStops.CopyTransform(value);
     }
 
-    public WrapMode WrapMode { get; set; } = WrapMode.Tile;
-
-    public bool GammaCorrection { get; set; }
-
     public void ResetTransform() => _transform.Reset();
-
-    public void TranslateTransform(float dx, float dy) => _transform.Translate(dx, dy);
-
+    public void MultiplyTransform(Matrix matrix) => MultiplyTransform(matrix, MatrixOrder.Prepend);
+    public void MultiplyTransform(Matrix matrix, MatrixOrder order) => _transform.Multiply(matrix, order);
+    public void TranslateTransform(float dx, float dy) => TranslateTransform(dx, dy, MatrixOrder.Prepend);
     public void TranslateTransform(float dx, float dy, MatrixOrder order) => _transform.Translate(dx, dy, order);
+    public void ScaleTransform(float sx, float sy) => ScaleTransform(sx, sy, MatrixOrder.Prepend);
+    public void ScaleTransform(float sx, float sy, MatrixOrder order) => _transform.Scale(sx, sy, order);
+    public void RotateTransform(float angle) => RotateTransform(angle, MatrixOrder.Prepend);
+    public void RotateTransform(float angle, MatrixOrder order) => _transform.Rotate(angle, order);
 
-    public void ScaleTransform(float sx, float sy) => _transform.Scale(sx, sy);
-
-    public void RotateTransform(float angle) => _transform.Rotate(angle);
-
-    public override object Clone() => new LinearGradientBrush(_p1, _p2, _c1, _c2) { _transform = _transform.Clone(), WrapMode = WrapMode };
+    public override object Clone() => new LinearGradientBrush(Rectangle, _c1, _c2, 0f)
+    {
+        _transform = _transform.Clone(),
+        _stops = _stops.Copy(),
+        WrapMode = WrapMode,
+        GammaCorrection = GammaCorrection
+    };
 
     internal override void ApplyTo(SKPaint paint)
     {
         paint.Style = SKPaintStyle.Fill;
         paint.Color = SKColors.Black;
-        var tile = WrapMode switch
-        {
-            WrapMode.TileFlipX or WrapMode.TileFlipY or WrapMode.TileFlipXY => SKShaderTileMode.Mirror,
-            WrapMode.Clamp => SKShaderTileMode.Clamp,
-            _ => SKShaderTileMode.Repeat,
-        };
-        paint.Shader = SKShader.CreateLinearGradient(
-            new SKPoint(_p1.X, _p1.Y), new SKPoint(_p2.X, _p2.Y),
-            new[] { SkiaConvert.ToSK(_c1), SkiaConvert.ToSK(_c2) }, null, tile, _transform.Skia);
+        var (colors, positions) = _stops.LinearStops(_c1, _c2, GammaCorrection);
+        var tile = WrapMode is WrapMode.TileFlipX or WrapMode.TileFlipXY ? SKShaderTileMode.Mirror : SKShaderTileMode.Repeat;
+        // Skia samples at half-pixel centres. GDI+ evaluates this ramp at integer coordinates.
+        var transform = SKMatrix.Concat(SKMatrix.CreateTranslation(.5f, .5f), _transform.Skia);
+        using var shader = SKShader.CreateLinearGradient(
+            new SKPoint(Rectangle.Left, Rectangle.Top), new SKPoint(Rectangle.Right, Rectangle.Top),
+            colors, positions, tile, transform);
+        paint.Shader = shader;
     }
 }
 

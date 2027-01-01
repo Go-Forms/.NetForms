@@ -10,8 +10,7 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="SkiaSharp" />
-    <!-- Unconditional: an application built on Windows runs on Linux too (framework-dependent). -->
-    <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
+    <!-- Linux native assets belong to the desktop host, not Android/browser. -->
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="NetForms" />

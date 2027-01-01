@@ -79,13 +79,13 @@ public class TreeViewTests
 
             Assert.Same(root2, child0.Parent);
             Assert.DoesNotContain(child0, root.Nodes);
-            Assert.Equal(1, root.Nodes.Count);
+            Assert.Single(root.Nodes);
             Assert.Same(tree, child0.TreeView);
 
             child0.Remove();
             Assert.Null(child0.Parent);
             Assert.Null(child0.TreeView);
-            Assert.Equal(0, root2.Nodes.Count);
+            Assert.Empty(root2.Nodes);
         }
     }
 

@@ -20,6 +20,7 @@ namespace NetForms.Design.Serialization;
 public sealed class ResxResources : ComponentResourceManager
 {
     private readonly ResourceSet _set;
+    private readonly string[] _keys;
 
     /// <summary>The path of the .resx that was read.</summary>
     public string Path { get; }
@@ -27,9 +28,14 @@ public sealed class ResxResources : ComponentResourceManager
     /// <summary>Whether the form is localizable (<c>$this.Localizable</c> metadata): its properties live in the .resx.</summary>
     public bool Localizable { get; }
 
+    internal IReadOnlyCollection<string> Names => _keys;
+
     private ResxResources(string path, Dictionary<string, object?> values, bool localizable)
     {
         Path = path;
+        // ComponentResourceManager applies keys in ordinal order. In particular Size must
+        // be assigned before SplitterDistance, otherwise a resize moves the splitter.
+        _keys = values.Keys.Order(StringComparer.Ordinal).ToArray();
         Localizable = localizable;
         _set = new ResourceSet(new Reader(values));
     }
@@ -87,13 +93,15 @@ public sealed class ResxResources : ComponentResourceManager
         ArgumentNullException.ThrowIfNull(value);
         ArgumentNullException.ThrowIfNull(objectName);
         var properties = TypeDescriptor.GetProperties(value);
-        foreach (DictionaryEntry entry in _set)
+        string prefix = objectName + ".";
+        int first = Array.BinarySearch(_keys, prefix, StringComparer.Ordinal);
+        for (int i = first < 0 ? ~first : first; i < _keys.Length; i++)
         {
-            var key = (string)entry.Key;
-            if (!key.StartsWith(objectName + ".", StringComparison.Ordinal)) continue;
-            var property = properties[key[(objectName.Length + 1)..]];
+            string key = _keys[i];
+            if (!key.StartsWith(prefix, StringComparison.Ordinal)) break;
+            var property = properties[key[prefix.Length..]];
             if (property == null || property.IsReadOnly) continue;
-            property.SetValue(value, Materialize(entry.Value));
+            property.SetValue(value, GetObject(key));
         }
     }
 
@@ -128,98 +136,23 @@ public sealed class ResxResources : ComponentResourceManager
 
         private object? Make()
         {
-            if (_mimeType.Contains("binary.base64", StringComparison.Ordinal)) return FromBinaryFormatted();
-            if (_mimeType.Contains("soap.base64", StringComparison.Ordinal))
-                throw new NotSupportedException($"The resource '{_name}' in {System.IO.Path.GetFileName(_resxPath)} is SOAP-serialized; .NET cannot read it any more.");
-            if (_type == null && _mimeType.Length == 0) return _text;
-
-            var type = _type == null ? null : Resolve(_type);
-            if (type == typeof(FileRefMarker))
-                return FromFileRef();
-            if (_type != null && type == null)
-                throw new NotSupportedException($"The resource '{_name}' has a type the designer does not know: {_type}.");
-
-            if (_mimeType.Contains("bytearray.base64", StringComparison.Ordinal))
+            string? typeName = ResXResourceReader.ExpandAlias(_type, _aliases);
+            var value = new ResXValue(typeName, _mimeType, _text);
+            if (value.IsFile)
             {
-                var bytes = Convert.FromBase64String(_text);
-                return type == null || type == typeof(byte[]) ? bytes : ConvertBytes(type, bytes);
+                var file = ResXFileRef.Parse(_text, System.IO.Path.GetDirectoryName(_resxPath));
+                return file.Read(Resolve(file.TypeName));
             }
-            if (type == typeof(string) || type == null) return _text;
-            var converter = TypeDescriptor.GetConverter(type);
-            return converter.CanConvertFrom(typeof(string)) ? converter.ConvertFromInvariantString(_text)
-                : throw new NotSupportedException($"The resource '{_name}' ({type.FullName}) cannot be made from its text.");
+            return value.Decode(Resolve);
         }
 
-        /// <summary>
-        /// A BinaryFormatter record (ImageList.ImageStream): read the way the built application reads it -
-        /// pre-serialized into .resources and back through System.Resources.Extensions, which rebuilds
-        /// [Serializable] types from the NRBF records without BinaryFormatter (decision 123).
-        /// </summary>
-        private object? FromBinaryFormatted()
+        private Type Resolve(string typeName)
         {
-            var bytes = Convert.FromBase64String(_text);
-            try
-            {
-                string typeName = System.Formats.Nrbf.NrbfDecoder.Decode(new MemoryStream(bytes)).TypeName.AssemblyQualifiedName;
-                using var resources = new MemoryStream();
-                using (var writer = new System.Resources.Extensions.PreserializedResourceWriter(resources))
-                {
-#pragma warning disable SYSLIB0011 // only copies the bytes, as MSBuild's GenerateResource does
-                    writer.AddBinaryFormattedResource(_name, bytes, typeName);
-#pragma warning restore SYSLIB0011
-                    writer.Generate();
-                }
-                using var reader = new System.Resources.Extensions.DeserializingResourceReader(new MemoryStream(resources.ToArray()));
-                var e = reader.GetEnumerator();
-                return e.MoveNext() ? e.Value : null;
-            }
-            catch (Exception ex) when (ex is not NotSupportedException)
-            {
-                throw new NotSupportedException($"The resource '{_name}' in {System.IO.Path.GetFileName(_resxPath)} is BinaryFormatter-serialized " +
-                    $"and cannot be read without BinaryFormatter: {ex.Message}", ex);
-            }
-        }
-
-        /// <summary><c>ResXFileRef</c>: "path;type[;encoding]", the path relative to the .resx.</summary>
-        private object? FromFileRef()
-        {
-            var parts = _text.Split(';');
-            var file = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_resxPath) ?? "", parts[0].Trim());
-            var type = parts.Length > 1 ? Resolve(parts[1].Trim()) : null;
-            if (type == typeof(string))
-            {
-                var encoding = parts.Length > 2 ? System.Text.Encoding.GetEncoding(parts[2].Trim()) : System.Text.Encoding.UTF8;
-                return File.ReadAllText(file, encoding);
-            }
-            var bytes = File.ReadAllBytes(file);
-            return type == null || type == typeof(byte[]) ? bytes : ConvertBytes(type, bytes);
-        }
-
-        private object? ConvertBytes(Type type, byte[] bytes)
-        {
-            var converter = TypeDescriptor.GetConverter(type);
-            if (converter.CanConvertFrom(typeof(byte[]))) return converter.ConvertFrom(bytes);
-            if (type == typeof(MemoryStream) || type == typeof(Stream)) return new MemoryStream(bytes);
-            throw new NotSupportedException($"The resource '{_name}' ({type.FullName}) cannot be made from bytes.");
-        }
-
-        /// <summary>"System.Drawing.Bitmap, System.Drawing" (the part after the comma may be an alias of an assembly element).</summary>
-        private Type? Resolve(string typeName)
-        {
-            var comma = typeName.IndexOf(',');
-            var full = (comma < 0 ? typeName : typeName[..comma]).Trim();
-            return full switch
-            {
-                "System.String" => typeof(string),
-                "System.Byte[]" => typeof(byte[]),
-                "System.Resources.ResXFileRef" => typeof(FileRefMarker),
-                _ => _resolve(full) ?? Type.GetType(full),
-            };
+            var full = typeName.Split(',', 2)[0].Trim();
+            return _resolve(full) ?? Type.GetType(full) ?? throw new NotSupportedException(
+                $"The resource '{_name}' has a type the designer does not know: {typeName}.");
         }
     }
-
-    /// <summary>Stands for System.Resources.ResXFileRef (a WinForms type): its FullName is all that is asked.</summary>
-    private sealed class FileRefMarker { }
 
     private sealed class Reader : IResourceReader
     {

@@ -35,8 +35,8 @@ public enum TreeViewHitTestLocations
     StateImage = 64,
     AboveClientArea = 256,
     BelowClientArea = 512,
-    LeftOfClientArea = 1024,
-    RightOfClientArea = 2048,
+    LeftOfClientArea = 2048,
+    RightOfClientArea = 1024,
 }
 
 /// <summary>One node of a <see cref="TreeView"/>: a label, an optional image and its children.</summary>
@@ -114,52 +114,81 @@ public class TreeNode : MarshalByRefObject, ICloneable, ISerializable
     [Browsable(false)]
     public TreeView? TreeView { get; internal set; }
 
+    private TreeImage _normalImage = new(-1);
+    private TreeImage _selectedImage = new(-1);
+    private TreeImage _stateImage = new(-1);
+
     [Category("Behavior")]
     [Description("The ImageList index value of the image displayed when the tree node is in the unselected state.")]
     [DefaultValue(-1)]
     [Localizable(true)]
-    public int ImageIndex { get; set; } = -1;
+    [RelatedImageList("TreeView.ImageList")]
+    [TypeConverter(typeof(TreeViewImageIndexConverter))]
+    public int ImageIndex
+    {
+        get => _normalImage.Index(TreeView?.ImageList);
+        set { _normalImage.SetIndex(value); TreeView?.Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("Identifies the image to display on the node when it is not selected.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string ImageKey { get; set; } = string.Empty;
+    [RelatedImageList("TreeView.ImageList")]
+    [TypeConverter(typeof(TreeViewImageKeyConverter))]
+    public string ImageKey
+    {
+        get => _normalImage.Key;
+        set { _normalImage.SetKey(value); TreeView?.Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The key in the image-list value that represents the image to display when the tree node is in the selected state.")]
     [DefaultValue(-1)]
     [Localizable(true)]
-    public int SelectedImageIndex { get; set; } = -1;
+    [RelatedImageList("TreeView.ImageList")]
+    [TypeConverter(typeof(TreeViewImageIndexConverter))]
+    public int SelectedImageIndex
+    {
+        get => _selectedImage.Index(TreeView?.ImageList);
+        set { _selectedImage.SetIndex(value); TreeView?.Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The key in the ImageList value that represents the image to display when the tree node is in the selected state.")]
     [DefaultValue("")]
     [Localizable(true)]
-    public string SelectedImageKey { get; set; } = string.Empty;
+    [RelatedImageList("TreeView.ImageList")]
+    [TypeConverter(typeof(TreeViewImageKeyConverter))]
+    public string SelectedImageKey
+    {
+        get => _selectedImage.Key;
+        set { _selectedImage.SetKey(value); TreeView?.Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The index in the StateImageList displayed when CheckBoxes is set to false on the TreeView.")]
     [DefaultValue(-1)]
     [Localizable(true)]
-    public int StateImageIndex { get; set; } = -1;
+    [RelatedImageList("TreeView.StateImageList")]
+    [TypeConverter(typeof(NoneExcludedImageIndexConverter))]
+    public int StateImageIndex
+    {
+        get => _stateImage.Index(TreeView?.StateImageList);
+        set { _stateImage.SetIndex(value, state: true); TreeView?.Invalidate(); }
+    }
 
     [Category("Behavior")]
     [Description("The key of the image in the StateImageList displayed when CheckBoxes is set to false on the TreeView.")]
     [DefaultValue("")]
     [Localizable(true)]
+    [RelatedImageList("TreeView.StateImageList")]
+    [TypeConverter(typeof(ImageKeyConverter))]
     public string StateImageKey
     {
-        get => _stateImageKey;
-        set
-        {
-            _stateImageKey = value ?? string.Empty;
-            if (_stateImageKey.Length > 0) StateImageIndex = -1;
-            TreeView?.Invalidate();
-        }
+        get => _stateImage.Key;
+        set { _stateImage.SetKey(value); TreeView?.Invalidate(); }
     }
-
-    private string _stateImageKey = string.Empty;
 
     [Category("Behavior")]
     [Description("The shortcut menu associated with this tree node.")]
@@ -279,7 +308,6 @@ public class TreeNode : MarshalByRefObject, ICloneable, ISerializable
         get => _checked;
         set
         {
-            if (_checked == value) return;
             if (TreeView != null) TreeView.SetNodeChecked(this, value, TreeViewAction.Unknown);
             else _checked = value;
         }
@@ -384,18 +412,15 @@ public class TreeNode : MarshalByRefObject, ICloneable, ISerializable
         return count;
     }
 
-    public object Clone()
+    public virtual object Clone()
     {
         var copy = new TreeNode(_text)
         {
             Name = Name,
             Tag = Tag,
-            ImageIndex = ImageIndex,
-            ImageKey = ImageKey,
-            SelectedImageIndex = SelectedImageIndex,
-            SelectedImageKey = SelectedImageKey,
-            StateImageIndex = StateImageIndex,
-            StateImageKey = StateImageKey,
+            _normalImage = _normalImage,
+            _selectedImage = _selectedImage,
+            _stateImage = _stateImage,
             ToolTipText = ToolTipText,
             ContextMenuStrip = ContextMenuStrip,
             NodeFont = NodeFont,
@@ -442,9 +467,9 @@ public class TreeNode : MarshalByRefObject, ICloneable, ISerializable
                 case "BackColor": _backColor = (Color)entry.Value!; break;
             }
         }
-        if (imageKey != null) ImageKey = imageKey; else if (imageIndex != -1) ImageIndex = imageIndex;
-        if (selectedImageKey != null) SelectedImageKey = selectedImageKey; else if (selectedImageIndex != -1) SelectedImageIndex = selectedImageIndex;
-        if (stateImageKey != null) StateImageKey = stateImageKey; else if (stateImageIndex != -1) StateImageIndex = stateImageIndex;
+        if (!string.IsNullOrEmpty(imageKey)) ImageKey = imageKey; else if (imageIndex != -1) ImageIndex = imageIndex;
+        if (!string.IsNullOrEmpty(selectedImageKey)) SelectedImageKey = selectedImageKey; else if (selectedImageIndex != -1) SelectedImageIndex = selectedImageIndex;
+        if (!string.IsNullOrEmpty(stateImageKey)) StateImageKey = stateImageKey; else if (stateImageIndex != -1) StateImageIndex = stateImageIndex;
         for (int i = 0; i < childCount; i++)
         {
             if (serializationInfo.GetValue("children" + i, typeof(TreeNode)) is TreeNode child) Nodes.Add(child);
@@ -468,7 +493,8 @@ public class TreeNode : MarshalByRefObject, ICloneable, ISerializable
         if (!_backColor.IsEmpty) si.AddValue("BackColor", _backColor);
         si.AddValue("ChildCount", Nodes.Count);
         for (int i = 0; i < Nodes.Count; i++) si.AddValue("children" + i, Nodes[i], typeof(TreeNode));
-        if (Tag != null && Tag.GetType().IsSerializable) si.AddValue("UserData", Tag, Tag.GetType());
+        if (Tag is { } tag && tag.GetType().IsDefined(typeof(SerializableAttribute), inherit: false))
+            si.AddValue("UserData", tag, tag.GetType());
     }
 
     void ISerializable.GetObjectData(SerializationInfo si, StreamingContext context) => Serialize(si, context);
@@ -564,7 +590,7 @@ public class TreeNodeCollection : IList, IList<TreeNode>
 
     void ICollection<TreeNode>.Add(TreeNode item) => Add(item);
 
-    public virtual void AddRange(TreeNode[] nodes)
+    public virtual void AddRange(params TreeNode[] nodes)
     {
         ArgumentNullException.ThrowIfNull(nodes);
         Tree?.BeginUpdate();

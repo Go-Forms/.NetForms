@@ -7,8 +7,15 @@ namespace NetForms.Tests;
 /// A platform without windows: lets tests show a Form, drive its IWindowHost directly
 /// (mouse, keys, resize) and paint it into a bitmap, all without Avalonia.
 /// </summary>
-internal sealed class TestPlatform : IPlatform
+internal class TestPlatform : IPlatform
 {
+    public bool SupportsNestedMessageLoops { get; set; } = true;
+    public IPlatformInputLanguages? InputLanguages { get; set; }
+    public PlatformPowerStatus PowerStatus { get; set; } = PlatformPowerStatus.Unknown;
+    public PlatformPowerStatus GetPowerStatus() => PowerStatus;
+    public Func<bool, bool, bool, bool>? SuspendHandler { get; set; }
+    public bool SetSuspendState(bool hibernate, bool force, bool disableWakeEvent) =>
+        SuspendHandler?.Invoke(hibernate, force, disableWakeEvent) ?? false;
     public static TestPlatform Install()
     {
         if (Application.Platform is TestPlatform existing) return existing;
@@ -27,6 +34,8 @@ internal sealed class TestPlatform : IPlatform
     public string? SaveFileResult { get; set; }
 
     public string? FolderResult { get; set; }
+    public string[]? FolderResults { get; set; }
+    public Action<FileDialogOptions>? ConfigureFileSelection { get; set; }
 
     /// <summary>The options each picker was asked with, so a test can assert on them.</summary>
     public List<FileDialogOptions> FileDialogCalls { get; } = new();
@@ -36,12 +45,14 @@ internal sealed class TestPlatform : IPlatform
     public string[]? ShowOpenFileDialog(IPlatformWindow? owner, FileDialogOptions options)
     {
         FileDialogCalls.Add(options);
+        ConfigureFileSelection?.Invoke(options);
         return OpenFileResult;
     }
 
     public string? ShowSaveFileDialog(IPlatformWindow? owner, FileDialogOptions options)
     {
         FileDialogCalls.Add(options);
+        ConfigureFileSelection?.Invoke(options);
         return SaveFileResult;
     }
 
@@ -49,6 +60,12 @@ internal sealed class TestPlatform : IPlatform
     {
         FolderDialogCalls.Add(options);
         return FolderResult;
+    }
+
+    public string[]? ShowFolderDialogs(IPlatformWindow? owner, FolderDialogOptions options)
+    {
+        var single = ShowFolderDialog(owner, options);
+        return FolderResults ?? (single == null ? null : new[] { single });
     }
 
     public void Initialize() { }
@@ -70,9 +87,16 @@ internal sealed class TestPlatform : IPlatform
         handler?.Invoke();
     }
     public void ExitMessageLoop() { }
+    public Action? RestartHandler { get; set; }
+    public Action? PrepareRestart() => RestartHandler;
     public void DoEvents() { }
     public bool IsUIThread => true;
-    public void Post(Action action) => action();
+    public Action<Action>? OnPost { get; set; }
+    public void Post(Action action)
+    {
+        if (OnPost != null) OnPost(action);
+        else action();
+    }
 
     public List<TestTimer> Timers { get; } = new();
 
@@ -93,10 +117,14 @@ internal sealed class TestPlatform : IPlatform
     }
 
     public string? ClipboardText { get; set; }
+    public IPlatformClipboard? Clipboard { get; set; }
     public string? GetClipboardText() => ClipboardText;
     public void SetClipboardText(string text) => ClipboardText = text;
 
-    public ScreenInfo[] GetScreens() => new[] { new ScreenInfo("test", new Rectangle(0, 0, 1920, 1080), new Rectangle(0, 0, 1920, 1040), true, 32) };
+    public PlatformColors Colors { get; set; }
+    public IPlatformDesktop? Desktop { get; set; }
+    public ScreenInfo[] Screens { get; set; } = [new ScreenInfo("test", new Rectangle(0, 0, 1920, 1080), new Rectangle(0, 0, 1920, 1040), true, 32)];
+    public ScreenInfo[] GetScreens() => (ScreenInfo[])Screens.Clone();
 }
 
 internal sealed class TestTimer : IPlatformTimer
@@ -137,12 +165,26 @@ internal sealed class TestWindow : IPlatformWindow
     public bool CanMinimize { get; set; } = true;
     public bool CanMaximize { get; set; } = true;
     public bool TopMost { get; set; }
+    public double Opacity { get; set; } = 1d;
     public bool ShowActivated { get; set; } = true;
     public string CursorName { get; private set; } = "Default";
     public bool IsModal { get; private set; }
     public bool IsVisible { get; private set; }
     public bool IsActive { get; private set; }
     public double Scaling => 1.0;
+    public IntPtr NativeHandle { get; set; }
+    public WindowFrameAppearance Appearance { get; private set; }
+    public byte[]? IconImage { get; private set; }
+    public void SetIcon(byte[]? iconPng) => IconImage = iconPng;
+    public WindowCaptureMode CaptureMode { get; private set; }
+    public bool SupportsCaptureMode { get; set; }
+    public void SetFrameAppearance(WindowFrameAppearance appearance) => Appearance = appearance;
+    public bool TrySetCaptureMode(WindowCaptureMode mode)
+    {
+        if (mode != WindowCaptureMode.Allow && !SupportsCaptureMode) return false;
+        CaptureMode = mode;
+        return true;
+    }
     public int InvalidateCount { get; private set; }
     public List<Rectangle> Invalidated { get; } = new();
 
@@ -182,7 +224,14 @@ internal sealed class TestWindow : IPlatformWindow
 
     public void SetCapture(bool capture) { }
 
-    public void SetCursor(string cursorName) => CursorName = cursorName;
+    public byte[]? CursorPng { get; private set; }
+    public Point CursorHotSpot { get; private set; }
+    public void SetCursor(string cursorName) { CursorName = cursorName; CursorPng = null; }
+    public void SetCursor(byte[] png, Point hotSpot)
+    {
+        CursorPng = png;
+        CursorHotSpot = hotSpot;
+    }
 
     public void Dispose() { }
 
