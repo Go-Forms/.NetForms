@@ -188,7 +188,7 @@ internal sealed partial class FormSurface : AvaloniaControl
                 foreach (var item in transfer.GetItems(format))
                 {
                     var value = item.TryGetRaw(format);
-                    string? content = value is byte[] bytes ? TransferFormats.Decode(name, bytes) : value as string;
+                    string? content = value is byte[] bytes ? TransferFormats.Decode(name, bytes, format.Identifier) : value as string;
                     if (content == null) continue;
                     (extra ??= new())[name] = content;
                     break;

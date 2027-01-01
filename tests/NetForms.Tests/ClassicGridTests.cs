@@ -170,7 +170,8 @@ public sealed class ClassicGridTests
         Assert.Equal(1, clicks);
         Assert.True(grid.IsSelected(1));
         using var paint = window.Paint();
-        Assert.Equal(style.SelectionBackColor.ToArgb(), paint.GetPixel(p.X, p.Y).ToArgb());
+        Assert.Equal(SystemColors.ActiveCaption, style.SelectionBackColor);
+        Assert.Equal(HermeticRendering.WindowsDefaultPalette[KnownColor.ActiveCaption].ToArgb(), paint.GetPixel(p.X, p.Y).ToArgb());
     }
 
     [Fact]
@@ -328,7 +329,7 @@ public sealed class ClassicGridTests
             ControlPaint.DrawBorder3D(graphics, bounds, style);
             Assert.Equal(Color.Red.ToArgb(), bitmap.GetPixel(7, 7).ToArgb());
             ControlPaint.DrawBorder3D(graphics, bounds, style, Border3DSide.All);
-            Assert.Equal(SystemColors.Control.ToArgb(), bitmap.GetPixel(7, 7).ToArgb());
+            Assert.Equal(HermeticRendering.WindowsDefaultPalette[KnownColor.Control].ToArgb(), bitmap.GetPixel(7, 7).ToArgb());
         }
     }
 

@@ -130,7 +130,7 @@ internal sealed class DesktopClipboard(IClipboard clipboard, Func<IStorageProvid
                 foreach (var item in transfer.GetItems(format))
                     if ((value = await item.TryGetRawAsync(format)) != null) break;
                 if (value is byte[] bytes && name is "Rich Text Format" or "HTML Format" or "Csv")
-                    value = Decode(name, bytes);
+                    value = Decode(name, bytes, format.Identifier);
             }
             if (value != null) entries.Add(name, value);
         }

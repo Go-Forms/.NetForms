@@ -294,6 +294,20 @@ public sealed class ClipboardTests : IDisposable
     }
 
     [Fact]
+    public void CsvPreservesLegacyBytesWhenLosslessAndUsesUtf8ForUnrepresentableText()
+    {
+        var western = CodePagesEncodingProvider.Instance.GetEncoding(1252)!;
+        Assert.Equal(new byte[] { 0xE9, 0x2C, 0x42 }, TransferFormats.EncodeCsv("é,B", western));
+        const string text = "ёж,東京,😀";
+        var encoded = TransferFormats.EncodeCsv(text, western);
+        Assert.True(encoded.AsSpan().StartsWith(Encoding.UTF8.Preamble));
+        Assert.Equal(text, TransferFormats.Decode("Csv", [.. encoded, 0], "Csv"));
+        Assert.Equal(Encoding.UTF8.GetBytes(text), TransferFormats.EncodeCsv(text, Encoding.UTF8));
+        Assert.Equal(text, TransferFormats.Decode("Csv", Encoding.UTF8.GetBytes(text), "text/csv; charset=utf-8"));
+        Assert.Same(encoded, TransferFormats.Encode("Csv", encoded));
+    }
+
+    [Fact]
     public void AvaloniaTransferCarriesGridTextCsvAndHtmlTogetherAndReadsOtherApps()
     {
         var memory = new MemoryClipboard();
@@ -316,16 +330,19 @@ public sealed class ClipboardTests : IDisposable
         var external = new DataTransfer();
         var values = DataTransferItem.CreateText("other");
         values.Set(DataFormat.CreateBytesPlatformFormat("text/html;charset=utf-8"), Encoding.UTF8.GetBytes("<p>внешний</p>"));
+        values.Set(DataFormat.CreateBytesPlatformFormat("text/csv;charset=utf-8"), Encoding.UTF8.GetBytes("внешний,東京"));
         values.Set(DataFormat.CreateBytesPlatformFormat("text/rtf"), Encoding.UTF8.GetBytes(@"{\rtf1 external}"));
         external.Add(values);
         var drag = DragDropManager.ToDataObject(FormSurface.ReadDragData(external));
         Assert.Equal("other", drag.GetText());
         Assert.Equal("<p>внешний</p>", drag.GetText(TextDataFormat.Html));
+        Assert.Equal("внешний,東京", drag.GetText(TextDataFormat.CommaSeparatedValue));
         Assert.Equal(@"{\rtf1 external}", drag.GetText(TextDataFormat.Rtf));
         memory.External = external;
         var content = Clipboard.GetDataObject()!;
         Assert.Equal("other", content.GetData(DataFormats.Text));
         Assert.Equal("<p>внешний</p>", content.GetData(DataFormats.Html));
+        Assert.Equal("внешний,東京", content.GetData(DataFormats.CommaSeparatedValue));
         Assert.Equal(@"{\rtf1 external}", content.GetData(DataFormats.Rtf));
         Clipboard.SetDataAsJson("application/x-test-values", new[] { "one", "два" });
         Assert.True(Clipboard.TryGetData<string[]>("application/x-test-values", out var strings));

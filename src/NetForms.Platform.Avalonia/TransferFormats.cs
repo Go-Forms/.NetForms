@@ -8,6 +8,8 @@ internal static class TransferFormats
 {
     internal static byte[] Encode(string name, object value)
     {
+        if (name == "Csv" && value is string csv)
+            return EncodeCsv(csv, EncodingFor(name));
         byte[] bytes = value is byte[] binary ? binary : EncodingFor(name).GetBytes((string)value);
         // CF_HTML contains a byte-offset header. Other platforms expect the HTML document.
         if (name == "HTML Format" && !OperatingSystem.IsWindows() && bytes.AsSpan().StartsWith("Version:"u8))
@@ -23,7 +25,39 @@ internal static class TransferFormats
             ? CodePagesEncodingProvider.Instance.GetEncoding(0) ?? Encoding.UTF8
             : Encoding.UTF8;
 
-    internal static string Decode(string name, byte[] bytes) => EncodingFor(name).GetString(bytes).TrimEnd('\0');
+    // Keep the native Csv format for legacy Windows readers when the active code page
+    // can represent every character. A best-fit substitution also loses information.
+    internal static byte[] EncodeCsv(string text, Encoding encoding)
+    {
+        byte[] bytes = encoding.GetBytes(text);
+        if (encoding.CodePage == Encoding.UTF8.CodePage || encoding.GetString(bytes) == text)
+            return bytes;
+
+        var utf8 = Encoding.UTF8;
+        var result = new byte[utf8.Preamble.Length + utf8.GetByteCount(text)];
+        utf8.Preamble.CopyTo(result);
+        utf8.GetBytes(text, result.AsSpan(utf8.Preamble.Length));
+        return result;
+    }
+
+    internal static string Decode(string name, byte[] bytes, string? nativeName = null)
+    {
+        ReadOnlySpan<byte> payload = bytes;
+        var encoding = EncodingFor(name);
+        if (name == "Csv")
+        {
+            if (payload.StartsWith(Encoding.UTF8.Preamble))
+            {
+                payload = payload[Encoding.UTF8.Preamble.Length..];
+                encoding = Encoding.UTF8;
+            }
+            // ManagedName maps MIME and macOS CSV identifiers to Csv as well.
+            // Only the Windows "Csv" identifier uses the local ANSI code page.
+            else if (nativeName is not (null or "Csv"))
+                encoding = Encoding.UTF8;
+        }
+        return encoding.GetString(payload).TrimEnd('\0');
+    }
 
     internal static string Canonical(string name) => name switch
     {

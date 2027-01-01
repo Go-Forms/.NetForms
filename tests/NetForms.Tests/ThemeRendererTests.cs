@@ -102,8 +102,10 @@ public class ThemeRendererTests
         Assert.Equal(Color.Red.ToArgb(), bmp.GetPixel(10, 11).ToArgb());
         Assert.Equal(bmp.GetPixel(12, 45).ToArgb(), bmp.GetPixel(12, 25).ToArgb());
         Assert.Equal(Theme.ButtonFaceHot.ToArgb(), bmp.GetPixel(78, 13).ToArgb());
-        Assert.Equal(SystemColors.Control.ToArgb(), bmp.GetPixel(10, 72).ToArgb());
-        Assert.Contains(Enumerable.Range(70, 45), x => bmp.GetPixel(x, 71).ToArgb() != SystemColors.Control.ToArgb());
+        // The module fixes the rendered palette across platforms. The host's SystemColors can differ.
+        int background = HermeticRendering.WindowsDefaultPalette[KnownColor.Control].ToArgb();
+        Assert.Equal(background, bmp.GetPixel(10, 72).ToArgb());
+        Assert.Contains(Enumerable.Range(70, 45), x => bmp.GetPixel(x, 71).ToArgb() != background);
         Assert.Equal(Color.Magenta.ToArgb(), bmp.GetPixel(155, 90).ToArgb());
     }
 
